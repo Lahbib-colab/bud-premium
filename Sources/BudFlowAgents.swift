@@ -753,7 +753,7 @@ final class SecurityAgent: BudAgent {
                 for u in order {
                     let target = resolved[u] ?? u
                     if let c = LinkVerdictCache.shared.get(target), let m = c.vtMalicious {
-                        if m > 0 { flagged += 1; mark(&analyzed, u, m, c.vtEngines ?? 0) }
+                        if m > 0 { flagged += 1; Self.mark(&analyzed, u, m, c.vtEngines ?? 0) }
                         continue
                     }
                     switch VirusTotal.lookup(target) {
@@ -761,7 +761,7 @@ final class SecurityAgent: BudAgent {
                         var e = LinkVerdictCache.shared.get(target) ?? LinkVerdictCache.Entry(date: Date())
                         e.vtMalicious = m; e.vtSuspicious = s; e.vtEngines = n; e.date = Date()
                         LinkVerdictCache.shared.put(target, e)
-                        if m > 0 { flagged += 1; mark(&analyzed, u, m, n) }
+                        if m > 0 { flagged += 1; Self.mark(&analyzed, u, m, n) }
                     case .unknown: unknown += 1
                     case .failed(let why): failure = why
                     }
@@ -776,7 +776,7 @@ final class SecurityAgent: BudAgent {
         }
     }
 
-    private func mark(_ a: inout [(String, MailThreat)], _ u: String, _ m: Int, _ n: Int) {
+    private static func mark(_ a: inout [(String, MailThreat)], _ u: String, _ m: Int, _ n: Int) {
         guard let i = a.firstIndex(where: { $0.0 == u }) else { return }
         a[i].1.add(min(90, 40 + m * 10), "\(m) moteur\(m > 1 ? "s" : "") sur \(n) le signalent (VirusTotal)")
     }
