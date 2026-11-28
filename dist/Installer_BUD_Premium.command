@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 25.8 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 25.9 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -6536,7 +6536,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "25.8"
+let budVersion = "25.9"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -20120,6 +20120,44 @@ enum BudToolCatalog {
                              phrases: []))
 
         // ── Plus ──
+        m.register(BudTool(id: "update", title: "Mises à jour",
+                           subtitle: "Chercher une nouvelle version de BUD", icon: "arrow.down.circle", tint: teal,
+                           category: .more,
+                           phrases: ["mets a jour bud", "mise a jour de bud", "met a jour bud", "mets toi a jour",
+                                     "verifie les mises a jour", "nouvelle version de bud", "y a t il une mise a jour"],
+                           working: "Je regarde s'il existe une nouvelle version…") { _, done in
+            let u = BudUpdateManager.shared
+            // Une installation déjà en cours : on la montre, on n'en lance
+            // pas une seconde.
+            if u.busy && u.phase != .checking {
+                done(ToolOutcome(ok: true, text: "Mise à jour en cours : \(u.message.lowercased())",
+                                 expression: .neutral, expressionHandled: true))
+                return
+            }
+            u.check(silent: true)
+            var ticks = 0
+            Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { tm in
+                ticks += 1
+                if u.phase == .checking && ticks < 120 { return }
+                tm.invalidate()
+                switch u.phase {
+                case .available:
+                    let f = u.found
+                    let head = f?.headline ?? ""
+                    // L'installation passe par la même confirmation que la
+                    // bannière : BUD va quitter, cela se dit avant.
+                    done(ToolOutcome(ok: true,
+                                     text: "BUD \(f?.version ?? "") est disponible." + (head.isEmpty ? "" : "\n\(head)"),
+                                     tapLabel: "Installer et redémarrer",
+                                     tap: { BudUpdateView.confirmAndInstall() },
+                                     expressionHandled: true))
+                case .upToDate:
+                    done(ToolOutcome(ok: true, text: "BUD \(BudUpdater.currentVersion) est à jour."))
+                default:
+                    done(ToolOutcome(ok: false, text: u.message))
+                }
+            }
+        })
         m.register(BudTool(id: "keys", title: "Raccourcis clavier…",
                            subtitle: "Et les pastilles de l'aperçu", icon: "keyboard", tint: violet,
                            category: .more) { _, done in
@@ -22799,25 +22837,33 @@ final class BudUpdateView: NSView {
         let m = BudUpdateManager.shared
         switch m.phase {
         case .downloading: m.cancel()
-        case .available, .failed:
-            // Une confirmation courte : BUD va quitter et revenir.
-            let pre = m.preflight()
-            if let e = pre.error {
-                let a = NSAlert(); a.messageText = "Mise à jour impossible ici"; a.informativeText = e
-                a.runModal()
-                return
-            }
-            let a = NSAlert()
-            a.messageText = "Installer BUD \(m.found?.version ?? "") ?"
-            a.informativeText = "BUD va télécharger la nouvelle version, se fermer, se remplacer et se rouvrir. "
-                + "Vos réglages, notes et rappels sont conservés."
-                + (pre.admin ? "\n\nCe dossier est protégé : macOS vous demandera votre mot de passe." : "")
-            a.addButton(withTitle: "Installer et redémarrer")
-            a.addButton(withTitle: "Plus tard")
-            NSApp.activate(ignoringOtherApps: true)
-            if a.runModal() == .alertFirstButtonReturn { m.install() }
+        case .available, .failed: BudUpdateView.confirmAndInstall()
         default: break
         }
+    }
+
+    /// La confirmation commune à la bannière, à la carte « À propos » et
+    /// au chat : BUD va quitter et revenir, cela se dit avant. Un dossier
+    /// impossible à remplacer est annoncé ici, pas à mi-chemin.
+    static func confirmAndInstall() {
+        let m = BudUpdateManager.shared
+        guard let f = m.found, !m.busy else { return }
+        let pre = m.preflight()
+        if let e = pre.error {
+            let a = NSAlert(); a.messageText = "Mise à jour impossible ici"; a.informativeText = e
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+            return
+        }
+        let a = NSAlert()
+        a.messageText = "Installer BUD \(f.version) ?"
+        a.informativeText = "BUD va télécharger la nouvelle version, se fermer, se remplacer et se rouvrir. "
+            + "Vos réglages, notes et rappels sont conservés."
+            + (pre.admin ? "\n\nCe dossier est protégé : macOS vous demandera votre mot de passe." : "")
+        a.addButton(withTitle: "Installer et redémarrer")
+        a.addButton(withTitle: "Plus tard")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { m.install() }
     }
 
     /// Les notes, dans BUD : la page web n'est plus nécessaire pour savoir
@@ -22910,7 +22956,7 @@ final class UpdateCardView: NSView {
     private func primaryAction() {
         let m = BudUpdateManager.shared
         switch m.phase {
-        case .available:   m.install()
+        case .available:   BudUpdateView.confirmAndInstall()
         case .downloading: m.cancel()
         default:           m.check()
         }

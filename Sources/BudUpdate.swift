@@ -821,25 +821,33 @@ final class BudUpdateView: NSView {
         let m = BudUpdateManager.shared
         switch m.phase {
         case .downloading: m.cancel()
-        case .available, .failed:
-            // Une confirmation courte : BUD va quitter et revenir.
-            let pre = m.preflight()
-            if let e = pre.error {
-                let a = NSAlert(); a.messageText = "Mise à jour impossible ici"; a.informativeText = e
-                a.runModal()
-                return
-            }
-            let a = NSAlert()
-            a.messageText = "Installer BUD \(m.found?.version ?? "") ?"
-            a.informativeText = "BUD va télécharger la nouvelle version, se fermer, se remplacer et se rouvrir. "
-                + "Vos réglages, notes et rappels sont conservés."
-                + (pre.admin ? "\n\nCe dossier est protégé : macOS vous demandera votre mot de passe." : "")
-            a.addButton(withTitle: "Installer et redémarrer")
-            a.addButton(withTitle: "Plus tard")
-            NSApp.activate(ignoringOtherApps: true)
-            if a.runModal() == .alertFirstButtonReturn { m.install() }
+        case .available, .failed: BudUpdateView.confirmAndInstall()
         default: break
         }
+    }
+
+    /// La confirmation commune à la bannière, à la carte « À propos » et
+    /// au chat : BUD va quitter et revenir, cela se dit avant. Un dossier
+    /// impossible à remplacer est annoncé ici, pas à mi-chemin.
+    static func confirmAndInstall() {
+        let m = BudUpdateManager.shared
+        guard let f = m.found, !m.busy else { return }
+        let pre = m.preflight()
+        if let e = pre.error {
+            let a = NSAlert(); a.messageText = "Mise à jour impossible ici"; a.informativeText = e
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+            return
+        }
+        let a = NSAlert()
+        a.messageText = "Installer BUD \(f.version) ?"
+        a.informativeText = "BUD va télécharger la nouvelle version, se fermer, se remplacer et se rouvrir. "
+            + "Vos réglages, notes et rappels sont conservés."
+            + (pre.admin ? "\n\nCe dossier est protégé : macOS vous demandera votre mot de passe." : "")
+        a.addButton(withTitle: "Installer et redémarrer")
+        a.addButton(withTitle: "Plus tard")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { m.install() }
     }
 
     /// Les notes, dans BUD : la page web n'est plus nécessaire pour savoir
@@ -932,7 +940,7 @@ final class UpdateCardView: NSView {
     private func primaryAction() {
         let m = BudUpdateManager.shared
         switch m.phase {
-        case .available:   m.install()
+        case .available:   BudUpdateView.confirmAndInstall()
         case .downloading: m.cancel()
         default:           m.check()
         }

@@ -2,6 +2,12 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 25.9 — la mise à jour, aussi depuis le chat
+
+**« Mets à jour BUD »**, ou *Outils → Mises à jour* : BUD interroge les releases et répond dans le fil. Une version trouvée devient une bulle avec « Installer et redémarrer », qui passe par la même confirmation que la bannière. BUD à jour : il le dit, l'air content. Canal injoignable : il le dit aussi, l'air déçu. Une installation déjà en cours n'en déclenche pas une seconde.
+
+**Une seule confirmation pour tous les chemins.** La carte « À propos » installait au clic, sans prévenir que BUD allait quitter ; elle passe désormais, comme la bannière et le chat, par la même question — qui annonce aussi le mot de passe quand le dossier est protégé, et refuse d'emblée l'image disque ou la translocation.
+
 ## 25.8 — un libellé qui tient
 
 Le bouton de la bannière disait « Mettre à jour maintenant » dans 118 points : le texte débordait. Il dit « Mettre à jour » ; la confirmation qui suit dit le reste.

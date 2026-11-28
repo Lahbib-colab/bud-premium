@@ -288,6 +288,44 @@ enum BudToolCatalog {
                              phrases: []))
 
         // ── Plus ──
+        m.register(BudTool(id: "update", title: "Mises à jour",
+                           subtitle: "Chercher une nouvelle version de BUD", icon: "arrow.down.circle", tint: teal,
+                           category: .more,
+                           phrases: ["mets a jour bud", "mise a jour de bud", "met a jour bud", "mets toi a jour",
+                                     "verifie les mises a jour", "nouvelle version de bud", "y a t il une mise a jour"],
+                           working: "Je regarde s'il existe une nouvelle version…") { _, done in
+            let u = BudUpdateManager.shared
+            // Une installation déjà en cours : on la montre, on n'en lance
+            // pas une seconde.
+            if u.busy && u.phase != .checking {
+                done(ToolOutcome(ok: true, text: "Mise à jour en cours : \(u.message.lowercased())",
+                                 expression: .neutral, expressionHandled: true))
+                return
+            }
+            u.check(silent: true)
+            var ticks = 0
+            Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { tm in
+                ticks += 1
+                if u.phase == .checking && ticks < 120 { return }
+                tm.invalidate()
+                switch u.phase {
+                case .available:
+                    let f = u.found
+                    let head = f?.headline ?? ""
+                    // L'installation passe par la même confirmation que la
+                    // bannière : BUD va quitter, cela se dit avant.
+                    done(ToolOutcome(ok: true,
+                                     text: "BUD \(f?.version ?? "") est disponible." + (head.isEmpty ? "" : "\n\(head)"),
+                                     tapLabel: "Installer et redémarrer",
+                                     tap: { BudUpdateView.confirmAndInstall() },
+                                     expressionHandled: true))
+                case .upToDate:
+                    done(ToolOutcome(ok: true, text: "BUD \(BudUpdater.currentVersion) est à jour."))
+                default:
+                    done(ToolOutcome(ok: false, text: u.message))
+                }
+            }
+        })
         m.register(BudTool(id: "keys", title: "Raccourcis clavier…",
                            subtitle: "Et les pastilles de l'aperçu", icon: "keyboard", tint: violet,
                            category: .more) { _, done in
