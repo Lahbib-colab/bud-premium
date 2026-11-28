@@ -333,11 +333,11 @@ final class FileToolkitAgent: BudAgent {
 
     static func compressPDF(_ u: URL, to out: URL) -> Bool {
         guard let doc = PDFDocument(url: u), !doc.isLocked else { return false }
-        if #available(macOS 13.0, *) {
+        if #available(macOS 13.4, *) {
             return doc.write(to: out, withOptions: [.saveImagesAsJPEGOption: true,
                                                     .optimizeImagesForScreenOption: true])
         }
-        // Monterey : le filtre Quartz « Réduire la taille du fichier », celui
+        // Avant 13.4 — Monterey compris : le filtre Quartz « Réduire la taille du fichier », celui
         // d'Aperçu.
         let path = "/System/Library/Filters/Reduce File Size.qfilter"
         let qf: QuartzFilter? = QuartzFilter(url: URL(fileURLWithPath: path))
