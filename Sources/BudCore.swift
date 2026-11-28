@@ -64,6 +64,8 @@ struct BudState: Codable {
     var weatherCity: String = "Paris"
     /// Le dossier de Raccourcis où BUD cherche les commandes de la maison.
     var homeFolder: String = "BUD Maison"
+    /// La ville météo choisie dans les suggestions, avec ses coordonnées.
+    var weatherPlace: WeatherPlace? = nil
     var budPremium: Bool = false      // v17 : conservé pour la migration
     /// 0 à plat · 1 nacré-or · 2 métal · 3 logo.
     ///
@@ -143,6 +145,7 @@ struct BudState: Codable {
         wakeWord = try c.decodeIfPresent(Bool.self, forKey: .wakeWord) ?? z.wakeWord
         weatherCity = try c.decodeIfPresent(String.self, forKey: .weatherCity) ?? z.weatherCity
         homeFolder = try c.decodeIfPresent(String.self, forKey: .homeFolder) ?? z.homeFolder
+        weatherPlace = try c.decodeIfPresent(WeatherPlace.self, forKey: .weatherPlace)
         // Un état écrit par la v17 ne connaît que budPremium : on le reporte.
         if budSkin == 0 && budPremium { budSkin = 1 }
         // La borne était à 2, héritée d'avant le logo : elle ramenait
@@ -656,7 +659,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.0"
+let budVersion = "26.1"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult

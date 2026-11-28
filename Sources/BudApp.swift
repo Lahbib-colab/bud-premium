@@ -69,7 +69,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var musicPanel: MusicPanelView!
     private var weatherPanel: WeatherPanelView!
     private var flowPanel: FlowPanelView!
-    private var homePanel: HomePanelView!
+    private var homePanel: HomeHubView!
     private var capture: CaptureWindow!
 
     // Panneaux maison
@@ -739,7 +739,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         remindersPanel = RemindersPanelView(frame: pf)
         musicPanel = MusicPanelView(frame: pf)
         weatherPanel = WeatherPanelView(frame: pf)
-        homePanel = HomePanelView(frame: pf)
+        homePanel = HomeHubView(frame: pf)
         storagePanel = StoragePanelView(frame: pf)
         cleanPanel = CleanupPanelView(frame: pf)
         let focus = NSView(frame: pf)
@@ -1219,16 +1219,24 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// sans qu'on ait ouvert le panneau.
     private func wireWeatherAndHome() {
         let w = WeatherService.shared
+        w.pinned = state.weatherPlace
+        let hub = SmartHomeHub.shared
         w.onUpdate = { [weak self] r in
             guard let s = self else { return }
             s.weatherPanel.apply(r, city: s.state.weatherCity, trouble: w.trouble)
+            s.weatherChanged(r, trouble: w.trouble)
         }
+        weatherPanel.outdoorSensor = { hub.outdoorTemperature }
         weatherPanel.apply(w.report, city: state.weatherCity, trouble: w.trouble)
-        weatherPanel.onCity = { [weak self] city in
+        // Une ville choisie dans les suggestions : on garde ses coordonnées,
+        // elle ne sera plus jamais géocodée.
+        weatherPanel.onPlace = { [weak self] p in
             guard let s = self else { return }
-            s.state.weatherCity = city
+            s.state.weatherCity = p.name
+            s.state.weatherPlace = p
             BudStore.shared.save(s.state)
-            w.refresh(city: city, force: true)
+            w.pinned = p
+            w.refresh(place: p, force: true)
         }
         weatherPanel.onRefresh = { [weak self] in
             guard let s = self else { return }
@@ -1236,18 +1244,53 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
         w.start { [weak self] in self?.state.weatherCity ?? "Paris" }
 
-        homePanel.folder = { [weak self] in self?.state.homeFolder ?? "BUD Maison" }
-        homePanel.onFolder = { [weak self] f in
+        // La maison : les ponts se lisent au lancement, pour que le chat et
+        // la voix trouvent les appareils sans ouvrir le panneau.
+        hub.onMood = { [weak self] e, hold in
             guard let s = self else { return }
-            s.state.homeFolder = f
-            BudStore.shared.save(s.state)
+            s.mood(e.mood, hold)
+            s.flowPanel?.show(e, hold: hold)
         }
-        homePanel.onRan = { [weak self] _, ok in
-            self?.mood(ok ? .proud : .confused, 2.5)
+        hub.onStatus = { [weak self] line in self?.setStatus(line) }
+        let previous = hub.onChange
+        hub.onChange = { [weak self] in
+            previous?()
+            guard let s = self else { return }
+            // Le capteur extérieur peut avoir changé : la carte Météo le suit.
+            s.weatherPanel.apply(w.report, city: s.state.weatherCity, trouble: w.trouble)
+            if let a = BudAgentManager.shared.agent("weatherhome") as? WeatherHomeAgent, !hub.refreshing {
+                BudAgentManager.shared.publish(a.id, a.build(w.report))
+            }
         }
-        homePanel.reload()
+        hub.refresh()
         wireFlow()
         wireTools()
+    }
+
+    private var lastSky: WeatherScene?
+
+    /// La météo réelle se lit sur le visage de BUDs : lunettes au soleil,
+    /// réfléchi sous les nuages, déçu sous la pluie. Seulement quand le ciel
+    /// change, pour ne pas lui faire refaire la même tête toutes les
+    /// trente minutes. Le nœud Météo du Flux reçoit le même relevé.
+    private func weatherChanged(_ r: WeatherReport?, trouble: String) {
+        if let a = BudAgentManager.shared.agent("weatherhome") as? WeatherHomeAgent {
+            BudAgentManager.shared.publish(a.id, a.build(r, error: trouble.isEmpty ? nil : trouble))
+        }
+        guard let r = r, trouble.isEmpty else { return }
+        let scene = r.condition.scene
+        guard scene != lastSky else { return }
+        lastSky = scene
+        let e: BudExpression
+        switch scene {
+        case .clear:                 e = r.isDay ? .cool : .happy
+        case .partly:                e = .happy
+        case .cloudy, .fog:          e = .reflection
+        case .drizzle, .rain, .snow: e = .sad
+        case .storm:                 e = .dizzy
+        }
+        mood(e.mood, 4)
+        flowPanel?.show(e, hold: 4)
     }
 
     /// Les outils du chat reçoivent quelques gestes de l'application, et
@@ -1288,9 +1331,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         BudAgentCatalog.registerDefaults(
             mail: { [weak self] in self?.mailPanel.recentMessages ?? [] },
             city: { [weak self] in self?.state.weatherCity ?? "Paris" },
-            runHome: { [weak self] name, done in
-                guard let s = self else { done(false, "Indisponible."); return }
-                s.homePanel.launch(named: name, done: done)
+            openHome: { [weak self] in
+                guard let s = self else { return }
+                s.openPanel()
+                s.selectTab(s.tabHome)
             })
         let m = BudAgentManager.shared
         m.onExpression = { [weak self] e, hold in
@@ -1473,14 +1517,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             }
             return "Je regarde le ciel de \(s.state.weatherCity)…"
         }
-        a.home = { [weak self] phrase, late in
-            guard let s = self, let scene = HomeShortcuts.shared.match(phrase) else { return nil }
-            s.homePanel.launch(named: scene.name) { ok, msg in
-                late(ok ? (msg.isEmpty ? "C'est fait : \(scene.name)." : msg)
-                        : "« \(scene.name) » n'a pas abouti : \(msg)")
-            }
-            return "Je lance « \(scene.name) »…"
-        }
+        // La maison en direct : volets, chauffage, prises, scènes.
+        a.home = { phrase, late in SmartHomeHub.shared.handle(phrase, late: late) }
         a.tellJoke = { budJokes.randomElement() ?? "" }
         a.giveTip = { [weak self] in
             let pool = tipsFor(self?.state.personality ?? 0)

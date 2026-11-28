@@ -25,6 +25,11 @@ struct WeatherPlace: Codable, Equatable {
     var country: String
     var latitude: Double
     var longitude: Double
+    /// La région, pour distinguer deux villes du même nom dans les
+    /// suggestions : « Saint-Denis — Île-de-France » et « — La Réunion ».
+    var region: String? = nil
+
+    var subtitle: String { [region, country].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ") }
 }
 
 struct WeatherHour: Codable {
@@ -32,6 +37,8 @@ struct WeatherHour: Codable {
     var temp: Double
     var code: Int
     var isDay: Bool
+    var rain: Int? = nil       // probabilité de précipitation, %
+    var uv: Double? = nil
 }
 
 struct WeatherDay: Codable {
@@ -40,6 +47,7 @@ struct WeatherDay: Codable {
     var tmin: Double
     var tmax: Double
     var rain: Int          // probabilité maximale de précipitation, %
+    var uv: Double? = nil
 }
 
 struct WeatherReport: Codable {
@@ -53,6 +61,9 @@ struct WeatherReport: Codable {
     var humidity: Int
     var hours: [WeatherHour]
     var days: [WeatherDay]
+    var windDir: Int? = nil
+    var gusts: Double? = nil
+    var precipitation: Double? = nil   // mm, l'heure en cours
 
     var condition: WeatherCondition { WeatherCondition(code: code, isDay: isDay) }
 }
@@ -191,9 +202,50 @@ final class WeatherService {
         timer = t
     }
 
+    /// Le lieu choisi dans les suggestions, coordonnées comprises. Tant que
+    /// la ville demandée porte son nom, on ne repasse plus par le géocodage :
+    /// une ville choisie ne peut plus être « introuvable ».
+    var pinned: WeatherPlace?
+
+    /// Relevé direct sur des coordonnées.
+    func refresh(place: WeatherPlace, force: Bool = false) {
+        guard !inFlight else { return }
+        if !force, let r = report, r.place == place, Date().timeIntervalSince(r.fetchedAt) < 25 * 60 { return }
+        inFlight = true
+        forecast(place) { [weak self] rep in
+            self?.finish(rep, trouble: rep == nil ? "Open-Meteo ne répond pas (réseau ou service)." : "")
+        }
+    }
+
+    /// Les suggestions du champ de ville : jusqu'à six lieux, en français.
+    /// Rend une liste vide en cas d'échec, et le motif.
+    func search(_ q: String, done: @escaping ([WeatherPlace], String?) -> Void) {
+        let name = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name.count >= 2 else { done([], nil); return }
+        var c = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
+        c.queryItems = [URLQueryItem(name: "name", value: name),
+                        URLQueryItem(name: "count", value: "6"),
+                        URLQueryItem(name: "language", value: "fr"),
+                        URLQueryItem(name: "format", value: "json")]
+        guard let url = c.url else { done([], "recherche impossible"); return }
+        get(url) { obj in
+            let list = (obj?["results"] as? [[String: Any]] ?? []).compactMap { r -> WeatherPlace? in
+                guard let lat = (r["latitude"] as? NSNumber)?.doubleValue,
+                      let lon = (r["longitude"] as? NSNumber)?.doubleValue else { return nil }
+                return WeatherPlace(name: r["name"] as? String ?? name, country: r["country"] as? String ?? "",
+                                    latitude: lat, longitude: lon, region: r["admin1"] as? String)
+            }
+            DispatchQueue.main.async { done(list, obj == nil ? "service de recherche injoignable" : nil) }
+        }
+    }
+
     /// `force` ignore la fraîcheur du relevé gardé.
     func refresh(city: String, force: Bool = false) {
         let name = city.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let p = pinned, p.name.lowercased() == name.lowercased() {
+            refresh(place: p, force: force)
+            return
+        }
         guard !name.isEmpty, !inFlight else { return }
         if !force, let r = report,
            r.place.name.lowercased() == name.lowercased() || placeKey == name.lowercased(),
@@ -261,7 +313,7 @@ final class WeatherService {
             else { done(nil); return }
             done(WeatherPlace(name: r["name"] as? String ?? name,
                               country: r["country"] as? String ?? "",
-                              latitude: lat, longitude: lon))
+                              latitude: lat, longitude: lon, region: r["admin1"] as? String))
         }
     }
 
@@ -275,10 +327,12 @@ final class WeatherService {
             URLQueryItem(name: "latitude", value: String(lat)),
             URLQueryItem(name: "longitude", value: String(lon)),
             URLQueryItem(name: "current", value: "temperature_2m,relative_humidity_2m,"
-                         + "apparent_temperature,is_day,weather_code,wind_speed_10m"),
-            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,is_day"),
+                         + "apparent_temperature,is_day,weather_code,wind_speed_10m,"
+                         + "wind_direction_10m,wind_gusts_10m,precipitation"),
+            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,is_day,"
+                         + "precipitation_probability,uv_index"),
             URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,"
-                         + "temperature_2m_min,precipitation_probability_max"),
+                         + "temperature_2m_min,precipitation_probability_max,uv_index_max"),
             URLQueryItem(name: "timezone", value: "auto"),
             URLQueryItem(name: "forecast_days", value: "7")
         ]
@@ -309,12 +363,16 @@ final class WeatherService {
            let temps = h["temperature_2m"] as? [Any],
            let codes = h["weather_code"] as? [Any] {
             let days = h["is_day"] as? [Any] ?? []
+            let rain = h["precipitation_probability"] as? [Any] ?? []
+            let uv = h["uv_index"] as? [Any] ?? []
             let now = Date().addingTimeInterval(-3600)
             for i in times.indices where i < temps.count && i < codes.count {
                 guard let t = date(times[i], "yyyy-MM-dd'T'HH:mm"), t >= now else { continue }
                 hours.append(WeatherHour(time: t, temp: num(temps[i]), code: Int(num(codes[i])),
-                                         isDay: i < days.count ? num(days[i]) > 0 : true))
-                if hours.count >= 24 { break }
+                                         isDay: i < days.count ? num(days[i]) > 0 : true,
+                                         rain: i < rain.count && !(rain[i] is NSNull) ? Int(num(rain[i])) : nil,
+                                         uv: i < uv.count && !(uv[i] is NSNull) ? num(uv[i]) : nil))
+                if hours.count >= 25 { break }
             }
         }
 
@@ -325,11 +383,13 @@ final class WeatherService {
            let tmax = d["temperature_2m_max"] as? [Any],
            let tmin = d["temperature_2m_min"] as? [Any] {
             let rain = d["precipitation_probability_max"] as? [Any] ?? []
+            let uv = d["uv_index_max"] as? [Any] ?? []
             for i in times.indices where i < codes.count && i < tmax.count && i < tmin.count {
                 guard let t = date(times[i], "yyyy-MM-dd") else { continue }
                 days.append(WeatherDay(date: t, code: Int(num(codes[i])),
                                        tmin: num(tmin[i]), tmax: num(tmax[i]),
-                                       rain: i < rain.count ? Int(num(rain[i])) : 0))
+                                       rain: i < rain.count ? Int(num(rain[i])) : 0,
+                                       uv: i < uv.count && !(uv[i] is NSNull) ? num(uv[i]) : nil))
             }
         }
 
@@ -340,7 +400,10 @@ final class WeatherService {
                              isDay: num(cur["is_day"]) > 0,
                              wind: num(cur["wind_speed_10m"]),
                              humidity: Int(num(cur["relative_humidity_2m"])),
-                             hours: hours, days: days)
+                             hours: hours, days: days,
+                             windDir: cur["wind_direction_10m"] == nil ? nil : Int(num(cur["wind_direction_10m"])),
+                             gusts: cur["wind_gusts_10m"] == nil ? nil : num(cur["wind_gusts_10m"]),
+                             precipitation: cur["precipitation"] == nil ? nil : num(cur["precipitation"]))
     }
 
     /// Une phrase pour le chat et pour la pastille.
@@ -687,249 +750,20 @@ struct SeededRandom {
     }
 }
 
-// ═══════════════════════════════════════════════════════════
-//  Le panneau Météo
-//
-//  La disposition de l'application Météo : la ville, la
-//  température en grand et en léger, le ciel en mots, le
-//  maximum et le minimum. Puis les heures qui viennent, en
-//  bande. Puis la semaine, avec pour chaque jour une barre
-//  qui situe ses températures dans celles de toute la
-//  semaine — c'est ce qui permet de voir d'un coup d'œil
-//  qu'il fera froid jeudi.
-// ═══════════════════════════════════════════════════════════
-
-final class WeatherPanelView: NSView {
-
-    private let scene: WeatherSceneView
-    private let overlay: WeatherOverlay
-    private var cityField: NSTextField!
-    var onCity: ((String) -> Void)?
-    var onRefresh: (() -> Void)?
-
-    override init(frame: NSRect) {
-        scene = WeatherSceneView(frame: NSRect(origin: .zero, size: frame.size))
-        overlay = WeatherOverlay(frame: NSRect(origin: .zero, size: frame.size))
-        super.init(frame: frame)
-        scene.autoresizingMask = [.width, .height]
-        overlay.autoresizingMask = [.width, .height]
-        addSubview(scene)
-        addSubview(overlay)
-
-        let W = frame.width
-        cityField = NSTextField(frame: NSRect(x: W - 252, y: 12, width: 150, height: 24))
-        cityField.placeholderString = "Ville"
-        cityField.bezelStyle = .roundedBezel
-        cityField.font = NSFont.systemFont(ofSize: 12)
-        cityField.target = self
-        cityField.action = #selector(cityEntered)
-        addSubview(cityField)
-
-        let refresh = GlassButton(frame: NSRect(x: W - 94, y: 10, width: 80, height: 28),
-                                  title: "Actualiser", icon: "arrow.clockwise", compact: true)
-        refresh.onClick = { [weak self] _ in self?.onRefresh?() }
-        addSubview(refresh)
+/// Du bleu froid au orange chaud, comme les barres de l'application
+/// Météo : −5° bleu, 10° vert d'eau, 20° jaune, 30° orange.
+func weatherTempColor(_ c: Double) -> NSColor {
+    let stops: [(Double, (CGFloat, CGFloat, CGFloat))] = [
+        (-5, (0.35, 0.60, 1.00)), (5, (0.38, 0.82, 0.95)), (12, (0.55, 0.88, 0.62)),
+        (20, (0.98, 0.84, 0.30)), (28, (1.00, 0.58, 0.22)), (36, (0.96, 0.32, 0.24))
+    ]
+    if c <= stops[0].0 { let v = stops[0].1; return NSColor(srgbRed: v.0, green: v.1, blue: v.2, alpha: 1) }
+    for i in 1..<stops.count where c <= stops[i].0 {
+        let (a0, c0) = stops[i - 1], (a1, c1) = stops[i]
+        let f = CGFloat((c - a0) / (a1 - a0))
+        return NSColor(srgbRed: c0.0 + (c1.0 - c0.0) * f, green: c0.1 + (c1.1 - c0.1) * f,
+                       blue: c0.2 + (c1.2 - c0.2) * f, alpha: 1)
     }
-    required init?(coder: NSCoder) { fatalError() }
-
-    @objc private func cityEntered() {
-        let c = cityField.stringValue.trimmingCharacters(in: .whitespaces)
-        if !c.isEmpty { onCity?(c) }
-    }
-
-    func apply(_ r: WeatherReport?, city: String, trouble: String) {
-        if cityField.currentEditor() == nil { cityField.stringValue = city }
-        overlay.report = r
-        overlay.trouble = trouble
-        if let r = r { scene.condition = r.condition }
-        overlay.needsDisplay = true
-        scene.updateClock()
-    }
-
-    override func viewDidUnhide() { super.viewDidUnhide(); scene.updateClock() }
-    override func viewDidHide() { super.viewDidHide(); scene.updateClock() }
-}
-
-/// Le texte et les cartes, posés sur la scène. Une vue à part : la scène
-/// se redessine trente fois par seconde, le texte une fois par relevé.
-final class WeatherOverlay: NSView {
-    var report: WeatherReport?
-    var trouble = ""
-
-    override func hitTest(_ p: NSPoint) -> NSView? { nil }
-
-    private let white = NSColor.white
-    private func soft(_ a: CGFloat) -> NSColor { NSColor.white.withAlphaComponent(a) }
-
-    override func draw(_ dirty: NSRect) {
-        let b = bounds
-        guard let r = report else {
-            drawString(trouble.isEmpty ? "Relevé en cours…" : trouble,
-                       in: NSRect(x: 0, y: b.midY - 10, width: b.width, height: 20),
-                       size: 14, weight: .semibold, color: soft(0.85), align: .center)
-            return
-        }
-        NSGraphicsContext.current?.saveGraphicsState()
-        let sh = NSShadow()
-        sh.shadowColor = NSColor.black.withAlphaComponent(0.25)
-        sh.shadowBlurRadius = 6
-        sh.shadowOffset = NSSize(width: 0, height: -1)
-        sh.set()
-
-        // ── L'en-tête ──
-        let top = b.maxY
-        drawString(r.place.name, in: NSRect(x: 0, y: top - 44, width: b.width, height: 26),
-                   size: 22, weight: .semibold, color: white, align: .center)
-        drawString("\(Int(r.temp.rounded()))°",
-                   in: NSRect(x: 0, y: top - 112, width: b.width + 12, height: 70),
-                   size: 64, weight: .thin, color: white, align: .center)
-        drawString(r.condition.label, in: NSRect(x: 0, y: top - 136, width: b.width, height: 20),
-                   size: 15, weight: .medium, color: soft(0.92), align: .center)
-        if let d = r.days.first {
-            drawString("Max. \(Int(d.tmax.rounded()))°  Min. \(Int(d.tmin.rounded()))°",
-                       in: NSRect(x: 0, y: top - 158, width: b.width, height: 18),
-                       size: 13, weight: .medium, color: soft(0.85), align: .center)
-        }
-        NSGraphicsContext.current?.restoreGraphicsState()
-
-        // ── Les heures ──
-        let hourCard = NSRect(x: 16, y: top - 270, width: b.width - 32, height: 100)
-        card(hourCard)
-        let feels = Int(r.feels.rounded())
-        drawString("Ressenti \(feels)° · vent \(Int(r.wind.rounded())) km/h · humidité \(r.humidity) %",
-                   in: NSRect(x: hourCard.minX + 14, y: hourCard.maxY - 22,
-                              width: hourCard.width - 28, height: 15),
-                   size: 11, weight: .medium, color: soft(0.70))
-        NSColor.white.withAlphaComponent(0.15).setFill()
-        NSRect(x: hourCard.minX + 14, y: hourCard.maxY - 27, width: hourCard.width - 28, height: 0.5).fill()
-
-        let hours = Array(r.hours.prefix(12))
-        if !hours.isEmpty {
-            let cw = (hourCard.width - 20) / CGFloat(hours.count)
-            let hf = DateFormatter()
-            hf.locale = Locale(identifier: "fr_FR")
-            hf.dateFormat = "HH"
-            for (i, h) in hours.enumerated() {
-                let cx = hourCard.minX + 10 + cw * (CGFloat(i) + 0.5)
-                let label = i == 0 ? "Maint." : hf.string(from: h.time) + " h"
-                drawString(label, in: NSRect(x: cx - cw / 2, y: hourCard.minY + 50, width: cw, height: 14),
-                           size: 10.5, weight: .semibold, color: soft(0.85), align: .center)
-                drawWeatherSymbol(WeatherCondition(code: h.code, isDay: h.isDay).symbol,
-                                  center: NSPoint(x: cx, y: hourCard.minY + 36), size: 15)
-                drawString("\(Int(h.temp.rounded()))°",
-                           in: NSRect(x: cx - cw / 2, y: hourCard.minY + 8, width: cw + 4, height: 16),
-                           size: 12.5, weight: .semibold, color: white, align: .center)
-            }
-        }
-
-        // ── La semaine ──
-        let dayCard = NSRect(x: 16, y: 48, width: b.width - 32, height: hourCard.minY - 58)
-        card(dayCard)
-        drawSymbol("calendar", center: NSPoint(x: dayCard.minX + 20, y: dayCard.maxY - 15),
-                   size: 10, weight: .semibold, color: soft(0.6))
-        drawString("PRÉVISIONS SUR 7 JOURS",
-                   in: NSRect(x: dayCard.minX + 30, y: dayCard.maxY - 22, width: 220, height: 14),
-                   size: 10, weight: .semibold, color: soft(0.6))
-
-        let days = Array(r.days.prefix(7))
-        guard !days.isEmpty else { return }
-        let lo = days.map { $0.tmin }.min() ?? 0
-        let hi = days.map { $0.tmax }.max() ?? 1
-        let span = max(1, hi - lo)
-        let rowH = (dayCard.height - 30) / CGFloat(days.count)
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "fr_FR")
-        df.dateFormat = "EEE"
-        let barX = dayCard.minX + dayCard.width * 0.50
-        let barW = dayCard.width * 0.30
-
-        for (i, d) in days.enumerated() {
-            let y = dayCard.maxY - 30 - rowH * CGFloat(i + 1)
-            let mid = y + rowH / 2
-            if i > 0 {
-                NSColor.white.withAlphaComponent(0.12).setFill()
-                NSRect(x: dayCard.minX + 14, y: y + rowH - 0.5, width: dayCard.width - 28, height: 0.5).fill()
-            }
-            let name = i == 0 ? "Auj." : df.string(from: d.date).capitalized
-            drawString(name, in: NSRect(x: dayCard.minX + 14, y: mid - 9, width: 60, height: 18),
-                       size: 13.5, weight: .semibold, color: white)
-            let cond = WeatherCondition(code: d.code, isDay: true)
-            drawWeatherSymbol(cond.symbol, center: NSPoint(x: dayCard.minX + 96, y: mid + (d.rain >= 20 ? 4 : 0)),
-                              size: 15)
-            // La probabilité de pluie sous le symbole, en bleu clair, et
-            // seulement quand elle compte : à dix pour cent, l'afficher
-            // inquiéterait pour rien.
-            if d.rain >= 20 {
-                drawString("\(d.rain) %", in: NSRect(x: dayCard.minX + 76, y: mid - 16, width: 40, height: 12),
-                           size: 9.5, weight: .bold,
-                           color: NSColor(srgbRed: 0.55, green: 0.80, blue: 1, alpha: 1), align: .center)
-            }
-            drawString("\(Int(d.tmin.rounded()))°",
-                       in: NSRect(x: barX - 46, y: mid - 9, width: 38, height: 18),
-                       size: 13.5, weight: .medium, color: soft(0.6), align: .right)
-            drawString("\(Int(d.tmax.rounded()))°",
-                       in: NSRect(x: barX + barW + 8, y: mid - 9, width: 38, height: 18),
-                       size: 13.5, weight: .semibold, color: white)
-
-            // La barre de la semaine : la piste couvre toute l'amplitude
-            // des sept jours, le segment coloré celle du jour.
-            let track = NSRect(x: barX, y: mid - 2.5, width: barW, height: 5)
-            NSColor.black.withAlphaComponent(0.22).setFill()
-            NSBezierPath(roundedRect: track, xRadius: 2.5, yRadius: 2.5).fill()
-            let x0 = barX + barW * CGFloat((d.tmin - lo) / span)
-            let x1 = barX + barW * CGFloat((d.tmax - lo) / span)
-            let seg = NSRect(x: x0, y: track.minY, width: max(5, x1 - x0), height: 5)
-            NSGraphicsContext.current?.saveGraphicsState()
-            NSBezierPath(roundedRect: seg, xRadius: 2.5, yRadius: 2.5).addClip()
-            // Le dégradé est celui de toute la semaine, découpé par le
-            // segment : un jour froid est bleu, un jour doux jaune.
-            NSGradient(colors: [tempColor(lo), tempColor((lo + hi) / 2), tempColor(hi)])?
-                .draw(in: track, angle: 0)
-            NSGraphicsContext.current?.restoreGraphicsState()
-
-            // Aujourd'hui : un point blanc à la température actuelle.
-            if i == 0 {
-                let xn = barX + barW * CGFloat(max(0, min(1, (r.temp - lo) / span)))
-                NSColor.black.withAlphaComponent(0.35).setFill()
-                NSBezierPath(ovalIn: NSRect(x: xn - 4.5, y: mid - 4.5, width: 9, height: 9)).fill()
-                NSColor.white.setFill()
-                NSBezierPath(ovalIn: NSRect(x: xn - 3, y: mid - 3, width: 6, height: 6)).fill()
-            }
-        }
-
-        // ── La source ──
-        let ago = Int(Date().timeIntervalSince(r.fetchedAt) / 60)
-        let when = ago < 1 ? "à l'instant" : (ago < 60 ? "il y a \(ago) min" : "il y a \(ago / 60) h")
-        drawString("Données Open-Meteo · CC BY 4.0 · mis à jour \(when)",
-                   in: NSRect(x: 18, y: 16, width: b.width - 290, height: 14),
-                   size: 9.5, weight: .medium, color: soft(0.55))
-    }
-
-    /// Une carte de verre : fond sombre translucide et liseré clair.
-    private func card(_ r: NSRect) {
-        let p = NSBezierPath(roundedRect: r, xRadius: 14, yRadius: 14)
-        NSColor.black.withAlphaComponent(0.20).setFill()
-        p.fill()
-        NSColor.white.withAlphaComponent(0.14).setStroke()
-        p.lineWidth = 0.8
-        p.stroke()
-    }
-
-    /// Du bleu froid au orange chaud, comme les barres de l'application
-    /// Météo : −5° bleu, 10° vert d'eau, 20° jaune, 30° orange.
-    private func tempColor(_ c: Double) -> NSColor {
-        let stops: [(Double, (CGFloat, CGFloat, CGFloat))] = [
-            (-5, (0.35, 0.60, 1.00)), (5, (0.38, 0.82, 0.95)), (12, (0.55, 0.88, 0.62)),
-            (20, (0.98, 0.84, 0.30)), (28, (1.00, 0.58, 0.22)), (36, (0.96, 0.32, 0.24))
-        ]
-        if c <= stops[0].0 { let v = stops[0].1; return NSColor(srgbRed: v.0, green: v.1, blue: v.2, alpha: 1) }
-        for i in 1..<stops.count where c <= stops[i].0 {
-            let (a0, c0) = stops[i - 1], (a1, c1) = stops[i]
-            let f = CGFloat((c - a0) / (a1 - a0))
-            return NSColor(srgbRed: c0.0 + (c1.0 - c0.0) * f, green: c0.1 + (c1.1 - c0.1) * f,
-                           blue: c0.2 + (c1.2 - c0.2) * f, alpha: 1)
-        }
-        let v = stops[stops.count - 1].1
-        return NSColor(srgbRed: v.0, green: v.1, blue: v.2, alpha: 1)
-    }
+    let v = stops[stops.count - 1].1
+    return NSColor(srgbRed: v.0, green: v.1, blue: v.2, alpha: 1)
 }

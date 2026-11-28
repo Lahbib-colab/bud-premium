@@ -290,6 +290,19 @@ final class BudAgentManager {
 
     func agent(_ id: String) -> BudAgent? { agents.first { $0.id == id } }
 
+    /// Pose un résultat réel arrivé hors exécution — un relevé météo
+    /// automatique —, sans repasser par l'agent.
+    func publish(_ id: String, _ r: AgentResult) {
+        guard states[id] != nil, states[id]?.status != .running else { return }
+        var st = states[id]!
+        st.status = r.status
+        st.line = r.headline
+        st.lastRun = Date()
+        st.result = r
+        states[id] = st
+        changed(id)
+    }
+
     /// Prévient la vue qu'un agent a changé hors exécution : fichiers
     /// reçus, clé enregistrée.
     func touch(_ id: String) { changed(id) }
@@ -412,11 +425,11 @@ final class BudAgentManager {
 enum BudAgentCatalog {
     static func registerDefaults(mail: @escaping () -> [MailMessage],
                                  city: @escaping () -> String,
-                                 runHome: @escaping (String, @escaping (Bool, String) -> Void) -> Void) {
+                                 openHome: @escaping () -> Void) {
         let m = BudAgentManager.shared
         m.register(CleanupAgent())
         m.register(SecurityAgent(mail: mail))
-        m.register(WeatherHomeAgent(city: city, runHome: runHome))
+        m.register(WeatherHomeAgent(city: city, openHome: openHome))
         m.register(FileToolkitAgent.shared)
         // Prochains agents : m.register(MonNouvelAgent())
     }

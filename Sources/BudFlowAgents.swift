@@ -863,23 +863,23 @@ final class WeatherHomeAgent: BudAgent {
     let sources = [
         FlowSource(id: "sky", title: "Open-Meteo", icon: "cloud.sun.fill", tint: tintSky,
                    note: "Seules les coordonnées de la ville partent, arrondies au kilomètre."),
-        FlowSource(id: "home", title: "Raccourcis", icon: "house.fill",
+        FlowSource(id: "home", title: "Ponts maison", icon: "house.fill",
                    tint: NSColor(calibratedRed: 1.00, green: 0.62, blue: 0.25, alpha: 1),
-                   note: "Les raccourcis de votre dossier Maison. BUD ne voit pas vos appareils.")
+                   note: "TaHoma en local, Aqara et Netatmo par leurs API, la caméra G3 en RTSP. Secrets au trousseau.")
     ]
 
     private let city: () -> String
-    private let runHome: (String, @escaping (Bool, String) -> Void) -> Void
+    private let openHome: () -> Void
 
-    init(city: @escaping () -> String, runHome: @escaping (String, @escaping (Bool, String) -> Void) -> Void) {
+    init(city: @escaping () -> String, openHome: @escaping () -> Void) {
         self.city = city
-        self.runHome = runHome
+        self.openHome = openHome
     }
 
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
         let w = WeatherService.shared
         if let r = w.report, Date().timeIntervalSince(r.fetchedAt) < 35 * 60 {
-            done(build(r, scenes: HomeShortcuts.shared.scenes.map { $0.name }))
+            done(build(r))
             return
         }
         ctx.progress("Relevé du ciel…")
@@ -896,23 +896,13 @@ final class WeatherHomeAgent: BudAgent {
                 // raison — jamais l'ancien relevé présenté comme frais.
                 let why: String? = updated ? nil
                     : (w.trouble.isEmpty ? "Le service météo n'a pas répondu en 15 s." : w.trouble)
-                done(s.build(w.report, scenes: HomeShortcuts.shared.scenes.map { $0.name }, error: why))
+                done(s.build(w.report, error: why))
             }
         }
     }
 
 
-    /// Les trois familles de commandes et les mots qui les désignent.
-    private static let controls: [(title: String, icon: String, keys: [String], tint: NSColor, fallback: String)] = [
-        ("CHAUFFAGE", "thermometer", ["chauffage", "thermostat", "radiateur", "clim"],
-         NSColor(calibratedRed: 1.00, green: 0.45, blue: 0.30, alpha: 1), "com.apple.shortcuts"),
-        ("LUMIÈRES", "lightbulb.fill", ["lumiere", "lampe", "eclairage", "ampoule", "led"],
-         NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.26, alpha: 1), "com.apple.shortcuts"),
-        ("CAMÉRA", "video.fill", ["camera", "alarme", "securite"],
-         NSColor(calibratedRed: 0.95, green: 0.40, blue: 0.45, alpha: 1), "com.apple.Home")
-    ]
-
-    private func build(_ r: WeatherReport?, scenes: [String], error: String? = nil) -> AgentResult {
+    func build(_ r: WeatherReport?, error: String? = nil) -> AgentResult {
         var cards: [BudCard] = []
         var expr: BudExpression
         var headline: String
@@ -948,35 +938,47 @@ final class WeatherHomeAgent: BudAgent {
             cards.append(BudCard(icon: "cloud.fill", title: "MÉTÉO", value: "—", detail: headline, tint: tintSky))
         }
 
-        for k in Self.controls {
-            let matches = scenes.filter { n in
-                let f = MailGuard.fold(n)
-                return k.keys.contains { f.contains($0) }
-            }
-            let runHome = self.runHome
-            if let first = matches.first {
-                cards.append(BudCard(style: .control, icon: k.icon, title: k.title,
-                                     value: matches.count == 1 ? first : "\(matches.count) commandes",
-                                     detail: "Toucher : « \(first) »",
-                                     tint: k.tint,
-                                     action: { finish in
-                                        runHome(first, finish)
-                                     }))
-            } else {
-                let bundle = k.fallback
-                cards.append(BudCard(style: .control, icon: k.icon, title: k.title, value: "À configurer",
-                                     detail: bundle == "com.apple.Home" ? "Ouvrir Maison" : "Ajouter un raccourci",
-                                     tint: k.tint.withAlphaComponent(0.55),
-                                     action: { finish in
-                                        if let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) {
-                                            NSWorkspace.shared.openApplication(at: u, configuration: NSWorkspace.OpenConfiguration(),
-                                                                               completionHandler: nil)
-                                            finish(true, "Ouvert.")
-                                        } else {
-                                            finish(false, "Application introuvable.")
-                                        }
-                                     }))
-            }
+        // La maison, telle que les ponts l'ont réellement rendue.
+        let hub = SmartHomeHub.shared
+        let open: (@escaping (Bool, String) -> Void) -> Void = { [weak self] finish in
+            self?.openHome()
+            finish(true, "Maison ouverte.")
+        }
+        let heat = hub.devices.filter { $0.kind == .thermostat }
+        if let t = heat.first {
+            cards.append(BudCard(style: .control, icon: "thermometer", title: "CHAUFFAGE",
+                                 value: t.measured.map { String(format: "%.1f°", $0) } ?? "—",
+                                 detail: "\(t.room) · consigne \(t.setpoint.map { String(format: "%.1f°", $0) } ?? "—")"
+                                     + (heat.count > 1 ? " · +\(heat.count - 1)" : ""),
+                                 tint: NSColor(calibratedRed: 1.00, green: 0.45, blue: 0.30, alpha: 1), action: open))
+        }
+        let shutters = hub.devices.filter { $0.kind == .shutter }
+        if !shutters.isEmpty {
+            let openN = shutters.filter { ($0.position ?? 0) > 0 }.count
+            cards.append(BudCard(style: .control, icon: "rectangle.split.3x1.fill", title: "VOLETS",
+                                 value: "\(openN)/\(shutters.count) ouverts", detail: "Somfy TaHoma",
+                                 tint: NSColor(calibratedRed: 0.45, green: 0.72, blue: 1, alpha: 1), action: open))
+        }
+        let sensors = hub.devices.filter { $0.kind == .sensor || $0.kind == .contact || $0.kind == .plug }
+        if !sensors.isEmpty {
+            let openDoors = sensors.filter { $0.isOpen == true }.count
+            cards.append(BudCard(style: .control, icon: "dot.radiowaves.left.and.right", title: "CAPTEURS",
+                                 value: "\(sensors.count)", detail: openDoors > 0 ? "\(openDoors) ouverture\(openDoors > 1 ? "s" : "")" : "Aqara",
+                                 tint: NSColor(calibratedRed: 0.40, green: 0.80, blue: 0.85, alpha: 1), action: open))
+        }
+        if hub.devices.contains(where: { $0.kind == .camera }) {
+            cards.append(BudCard(style: .control, icon: "video.fill", title: "CAMÉRA", value: "G3",
+                                 detail: "Image et flux dans Maison",
+                                 tint: NSColor(calibratedRed: 0.95, green: 0.40, blue: 0.45, alpha: 1), action: open))
+        }
+        if hub.bridges.isEmpty {
+            cards.append(BudCard(style: .control, icon: "plus.circle.fill", title: "MAISON", value: "Aucun pont",
+                                 detail: "Ajouter TaHoma, Aqara, Netatmo…",
+                                 tint: NSColor(calibratedWhite: 0.6, alpha: 1), action: open))
+        } else if let e = hub.errors.first {
+            let n = hub.bridges.first { $0.id == e.key }?.name ?? "Pont"
+            cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: n.uppercased(), value: "Échec",
+                                 detail: e.value, tint: dangerColor))
         }
         let failed = error != nil || r == nil
         return AgentResult(status: failed ? .failure : .success, expression: expr,

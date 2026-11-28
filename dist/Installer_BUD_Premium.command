@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.0 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.1 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -334,7 +334,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var musicPanel: MusicPanelView!
     private var weatherPanel: WeatherPanelView!
     private var flowPanel: FlowPanelView!
-    private var homePanel: HomePanelView!
+    private var homePanel: HomeHubView!
     private var capture: CaptureWindow!
 
     // Panneaux maison
@@ -1004,7 +1004,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         remindersPanel = RemindersPanelView(frame: pf)
         musicPanel = MusicPanelView(frame: pf)
         weatherPanel = WeatherPanelView(frame: pf)
-        homePanel = HomePanelView(frame: pf)
+        homePanel = HomeHubView(frame: pf)
         storagePanel = StoragePanelView(frame: pf)
         cleanPanel = CleanupPanelView(frame: pf)
         let focus = NSView(frame: pf)
@@ -1484,16 +1484,24 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// sans qu'on ait ouvert le panneau.
     private func wireWeatherAndHome() {
         let w = WeatherService.shared
+        w.pinned = state.weatherPlace
+        let hub = SmartHomeHub.shared
         w.onUpdate = { [weak self] r in
             guard let s = self else { return }
             s.weatherPanel.apply(r, city: s.state.weatherCity, trouble: w.trouble)
+            s.weatherChanged(r, trouble: w.trouble)
         }
+        weatherPanel.outdoorSensor = { hub.outdoorTemperature }
         weatherPanel.apply(w.report, city: state.weatherCity, trouble: w.trouble)
-        weatherPanel.onCity = { [weak self] city in
+        // Une ville choisie dans les suggestions : on garde ses coordonnées,
+        // elle ne sera plus jamais géocodée.
+        weatherPanel.onPlace = { [weak self] p in
             guard let s = self else { return }
-            s.state.weatherCity = city
+            s.state.weatherCity = p.name
+            s.state.weatherPlace = p
             BudStore.shared.save(s.state)
-            w.refresh(city: city, force: true)
+            w.pinned = p
+            w.refresh(place: p, force: true)
         }
         weatherPanel.onRefresh = { [weak self] in
             guard let s = self else { return }
@@ -1501,18 +1509,53 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
         w.start { [weak self] in self?.state.weatherCity ?? "Paris" }
 
-        homePanel.folder = { [weak self] in self?.state.homeFolder ?? "BUD Maison" }
-        homePanel.onFolder = { [weak self] f in
+        // La maison : les ponts se lisent au lancement, pour que le chat et
+        // la voix trouvent les appareils sans ouvrir le panneau.
+        hub.onMood = { [weak self] e, hold in
             guard let s = self else { return }
-            s.state.homeFolder = f
-            BudStore.shared.save(s.state)
+            s.mood(e.mood, hold)
+            s.flowPanel?.show(e, hold: hold)
         }
-        homePanel.onRan = { [weak self] _, ok in
-            self?.mood(ok ? .proud : .confused, 2.5)
+        hub.onStatus = { [weak self] line in self?.setStatus(line) }
+        let previous = hub.onChange
+        hub.onChange = { [weak self] in
+            previous?()
+            guard let s = self else { return }
+            // Le capteur extérieur peut avoir changé : la carte Météo le suit.
+            s.weatherPanel.apply(w.report, city: s.state.weatherCity, trouble: w.trouble)
+            if let a = BudAgentManager.shared.agent("weatherhome") as? WeatherHomeAgent, !hub.refreshing {
+                BudAgentManager.shared.publish(a.id, a.build(w.report))
+            }
         }
-        homePanel.reload()
+        hub.refresh()
         wireFlow()
         wireTools()
+    }
+
+    private var lastSky: WeatherScene?
+
+    /// La météo réelle se lit sur le visage de BUDs : lunettes au soleil,
+    /// réfléchi sous les nuages, déçu sous la pluie. Seulement quand le ciel
+    /// change, pour ne pas lui faire refaire la même tête toutes les
+    /// trente minutes. Le nœud Météo du Flux reçoit le même relevé.
+    private func weatherChanged(_ r: WeatherReport?, trouble: String) {
+        if let a = BudAgentManager.shared.agent("weatherhome") as? WeatherHomeAgent {
+            BudAgentManager.shared.publish(a.id, a.build(r, error: trouble.isEmpty ? nil : trouble))
+        }
+        guard let r = r, trouble.isEmpty else { return }
+        let scene = r.condition.scene
+        guard scene != lastSky else { return }
+        lastSky = scene
+        let e: BudExpression
+        switch scene {
+        case .clear:                 e = r.isDay ? .cool : .happy
+        case .partly:                e = .happy
+        case .cloudy, .fog:          e = .reflection
+        case .drizzle, .rain, .snow: e = .sad
+        case .storm:                 e = .dizzy
+        }
+        mood(e.mood, 4)
+        flowPanel?.show(e, hold: 4)
     }
 
     /// Les outils du chat reçoivent quelques gestes de l'application, et
@@ -1553,9 +1596,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         BudAgentCatalog.registerDefaults(
             mail: { [weak self] in self?.mailPanel.recentMessages ?? [] },
             city: { [weak self] in self?.state.weatherCity ?? "Paris" },
-            runHome: { [weak self] name, done in
-                guard let s = self else { done(false, "Indisponible."); return }
-                s.homePanel.launch(named: name, done: done)
+            openHome: { [weak self] in
+                guard let s = self else { return }
+                s.openPanel()
+                s.selectTab(s.tabHome)
             })
         let m = BudAgentManager.shared
         m.onExpression = { [weak self] e, hold in
@@ -1738,14 +1782,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             }
             return "Je regarde le ciel de \(s.state.weatherCity)…"
         }
-        a.home = { [weak self] phrase, late in
-            guard let s = self, let scene = HomeShortcuts.shared.match(phrase) else { return nil }
-            s.homePanel.launch(named: scene.name) { ok, msg in
-                late(ok ? (msg.isEmpty ? "C'est fait : \(scene.name)." : msg)
-                        : "« \(scene.name) » n'a pas abouti : \(msg)")
-            }
-            return "Je lance « \(scene.name) »…"
-        }
+        // La maison en direct : volets, chauffage, prises, scènes.
+        a.home = { phrase, late in SmartHomeHub.shared.handle(phrase, late: late) }
         a.tellJoke = { budJokes.randomElement() ?? "" }
         a.giveTip = { [weak self] in
             let pool = tipsFor(self?.state.personality ?? 0)
@@ -6017,6 +6055,8 @@ struct BudState: Codable {
     var weatherCity: String = "Paris"
     /// Le dossier de Raccourcis où BUD cherche les commandes de la maison.
     var homeFolder: String = "BUD Maison"
+    /// La ville météo choisie dans les suggestions, avec ses coordonnées.
+    var weatherPlace: WeatherPlace? = nil
     var budPremium: Bool = false      // v17 : conservé pour la migration
     /// 0 à plat · 1 nacré-or · 2 métal · 3 logo.
     ///
@@ -6096,6 +6136,7 @@ struct BudState: Codable {
         wakeWord = try c.decodeIfPresent(Bool.self, forKey: .wakeWord) ?? z.wakeWord
         weatherCity = try c.decodeIfPresent(String.self, forKey: .weatherCity) ?? z.weatherCity
         homeFolder = try c.decodeIfPresent(String.self, forKey: .homeFolder) ?? z.homeFolder
+        weatherPlace = try c.decodeIfPresent(WeatherPlace.self, forKey: .weatherPlace)
         // Un état écrit par la v17 ne connaît que budPremium : on le reporte.
         if budSkin == 0 && budPremium { budSkin = 1 }
         // La borne était à 2, héritée d'avant le logo : elle ramenait
@@ -6609,7 +6650,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.0"
+let budVersion = "26.1"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -9059,6 +9100,19 @@ final class BudAgentManager {
 
     func agent(_ id: String) -> BudAgent? { agents.first { $0.id == id } }
 
+    /// Pose un résultat réel arrivé hors exécution — un relevé météo
+    /// automatique —, sans repasser par l'agent.
+    func publish(_ id: String, _ r: AgentResult) {
+        guard states[id] != nil, states[id]?.status != .running else { return }
+        var st = states[id]!
+        st.status = r.status
+        st.line = r.headline
+        st.lastRun = Date()
+        st.result = r
+        states[id] = st
+        changed(id)
+    }
+
     /// Prévient la vue qu'un agent a changé hors exécution : fichiers
     /// reçus, clé enregistrée.
     func touch(_ id: String) { changed(id) }
@@ -9181,11 +9235,11 @@ final class BudAgentManager {
 enum BudAgentCatalog {
     static func registerDefaults(mail: @escaping () -> [MailMessage],
                                  city: @escaping () -> String,
-                                 runHome: @escaping (String, @escaping (Bool, String) -> Void) -> Void) {
+                                 openHome: @escaping () -> Void) {
         let m = BudAgentManager.shared
         m.register(CleanupAgent())
         m.register(SecurityAgent(mail: mail))
-        m.register(WeatherHomeAgent(city: city, runHome: runHome))
+        m.register(WeatherHomeAgent(city: city, openHome: openHome))
         m.register(FileToolkitAgent.shared)
         // Prochains agents : m.register(MonNouvelAgent())
     }
@@ -10058,23 +10112,23 @@ final class WeatherHomeAgent: BudAgent {
     let sources = [
         FlowSource(id: "sky", title: "Open-Meteo", icon: "cloud.sun.fill", tint: tintSky,
                    note: "Seules les coordonnées de la ville partent, arrondies au kilomètre."),
-        FlowSource(id: "home", title: "Raccourcis", icon: "house.fill",
+        FlowSource(id: "home", title: "Ponts maison", icon: "house.fill",
                    tint: NSColor(calibratedRed: 1.00, green: 0.62, blue: 0.25, alpha: 1),
-                   note: "Les raccourcis de votre dossier Maison. BUD ne voit pas vos appareils.")
+                   note: "TaHoma en local, Aqara et Netatmo par leurs API, la caméra G3 en RTSP. Secrets au trousseau.")
     ]
 
     private let city: () -> String
-    private let runHome: (String, @escaping (Bool, String) -> Void) -> Void
+    private let openHome: () -> Void
 
-    init(city: @escaping () -> String, runHome: @escaping (String, @escaping (Bool, String) -> Void) -> Void) {
+    init(city: @escaping () -> String, openHome: @escaping () -> Void) {
         self.city = city
-        self.runHome = runHome
+        self.openHome = openHome
     }
 
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
         let w = WeatherService.shared
         if let r = w.report, Date().timeIntervalSince(r.fetchedAt) < 35 * 60 {
-            done(build(r, scenes: HomeShortcuts.shared.scenes.map { $0.name }))
+            done(build(r))
             return
         }
         ctx.progress("Relevé du ciel…")
@@ -10091,23 +10145,13 @@ final class WeatherHomeAgent: BudAgent {
                 // raison — jamais l'ancien relevé présenté comme frais.
                 let why: String? = updated ? nil
                     : (w.trouble.isEmpty ? "Le service météo n'a pas répondu en 15 s." : w.trouble)
-                done(s.build(w.report, scenes: HomeShortcuts.shared.scenes.map { $0.name }, error: why))
+                done(s.build(w.report, error: why))
             }
         }
     }
 
 
-    /// Les trois familles de commandes et les mots qui les désignent.
-    private static let controls: [(title: String, icon: String, keys: [String], tint: NSColor, fallback: String)] = [
-        ("CHAUFFAGE", "thermometer", ["chauffage", "thermostat", "radiateur", "clim"],
-         NSColor(calibratedRed: 1.00, green: 0.45, blue: 0.30, alpha: 1), "com.apple.shortcuts"),
-        ("LUMIÈRES", "lightbulb.fill", ["lumiere", "lampe", "eclairage", "ampoule", "led"],
-         NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.26, alpha: 1), "com.apple.shortcuts"),
-        ("CAMÉRA", "video.fill", ["camera", "alarme", "securite"],
-         NSColor(calibratedRed: 0.95, green: 0.40, blue: 0.45, alpha: 1), "com.apple.Home")
-    ]
-
-    private func build(_ r: WeatherReport?, scenes: [String], error: String? = nil) -> AgentResult {
+    func build(_ r: WeatherReport?, error: String? = nil) -> AgentResult {
         var cards: [BudCard] = []
         var expr: BudExpression
         var headline: String
@@ -10143,35 +10187,47 @@ final class WeatherHomeAgent: BudAgent {
             cards.append(BudCard(icon: "cloud.fill", title: "MÉTÉO", value: "—", detail: headline, tint: tintSky))
         }
 
-        for k in Self.controls {
-            let matches = scenes.filter { n in
-                let f = MailGuard.fold(n)
-                return k.keys.contains { f.contains($0) }
-            }
-            let runHome = self.runHome
-            if let first = matches.first {
-                cards.append(BudCard(style: .control, icon: k.icon, title: k.title,
-                                     value: matches.count == 1 ? first : "\(matches.count) commandes",
-                                     detail: "Toucher : « \(first) »",
-                                     tint: k.tint,
-                                     action: { finish in
-                                        runHome(first, finish)
-                                     }))
-            } else {
-                let bundle = k.fallback
-                cards.append(BudCard(style: .control, icon: k.icon, title: k.title, value: "À configurer",
-                                     detail: bundle == "com.apple.Home" ? "Ouvrir Maison" : "Ajouter un raccourci",
-                                     tint: k.tint.withAlphaComponent(0.55),
-                                     action: { finish in
-                                        if let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) {
-                                            NSWorkspace.shared.openApplication(at: u, configuration: NSWorkspace.OpenConfiguration(),
-                                                                               completionHandler: nil)
-                                            finish(true, "Ouvert.")
-                                        } else {
-                                            finish(false, "Application introuvable.")
-                                        }
-                                     }))
-            }
+        // La maison, telle que les ponts l'ont réellement rendue.
+        let hub = SmartHomeHub.shared
+        let open: (@escaping (Bool, String) -> Void) -> Void = { [weak self] finish in
+            self?.openHome()
+            finish(true, "Maison ouverte.")
+        }
+        let heat = hub.devices.filter { $0.kind == .thermostat }
+        if let t = heat.first {
+            cards.append(BudCard(style: .control, icon: "thermometer", title: "CHAUFFAGE",
+                                 value: t.measured.map { String(format: "%.1f°", $0) } ?? "—",
+                                 detail: "\(t.room) · consigne \(t.setpoint.map { String(format: "%.1f°", $0) } ?? "—")"
+                                     + (heat.count > 1 ? " · +\(heat.count - 1)" : ""),
+                                 tint: NSColor(calibratedRed: 1.00, green: 0.45, blue: 0.30, alpha: 1), action: open))
+        }
+        let shutters = hub.devices.filter { $0.kind == .shutter }
+        if !shutters.isEmpty {
+            let openN = shutters.filter { ($0.position ?? 0) > 0 }.count
+            cards.append(BudCard(style: .control, icon: "rectangle.split.3x1.fill", title: "VOLETS",
+                                 value: "\(openN)/\(shutters.count) ouverts", detail: "Somfy TaHoma",
+                                 tint: NSColor(calibratedRed: 0.45, green: 0.72, blue: 1, alpha: 1), action: open))
+        }
+        let sensors = hub.devices.filter { $0.kind == .sensor || $0.kind == .contact || $0.kind == .plug }
+        if !sensors.isEmpty {
+            let openDoors = sensors.filter { $0.isOpen == true }.count
+            cards.append(BudCard(style: .control, icon: "dot.radiowaves.left.and.right", title: "CAPTEURS",
+                                 value: "\(sensors.count)", detail: openDoors > 0 ? "\(openDoors) ouverture\(openDoors > 1 ? "s" : "")" : "Aqara",
+                                 tint: NSColor(calibratedRed: 0.40, green: 0.80, blue: 0.85, alpha: 1), action: open))
+        }
+        if hub.devices.contains(where: { $0.kind == .camera }) {
+            cards.append(BudCard(style: .control, icon: "video.fill", title: "CAMÉRA", value: "G3",
+                                 detail: "Image et flux dans Maison",
+                                 tint: NSColor(calibratedRed: 0.95, green: 0.40, blue: 0.45, alpha: 1), action: open))
+        }
+        if hub.bridges.isEmpty {
+            cards.append(BudCard(style: .control, icon: "plus.circle.fill", title: "MAISON", value: "Aucun pont",
+                                 detail: "Ajouter TaHoma, Aqara, Netatmo…",
+                                 tint: NSColor(calibratedWhite: 0.6, alpha: 1), action: open))
+        } else if let e = hub.errors.first {
+            let n = hub.bridges.first { $0.id == e.key }?.name ?? "Pont"
+            cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: n.uppercased(), value: "Échec",
+                                 detail: e.value, tint: dangerColor))
         }
         let failed = error != nil || r == nil
         return AgentResult(status: failed ? .failure : .success, expression: expr,
@@ -12628,507 +12684,764 @@ enum MailGuard {
 }
 EOF_BUDGUARD_SWIFT
 
-cat << 'EOF_BUDHOME_SWIFT' > "$SRC_DIR/BudHome.swift"
+cat << 'EOF_BUDHOMEHUBVIEW_SWIFT' > "$SRC_DIR/BudHomeHubView.swift"
 import Cocoa
-
-// ═══════════════════════════════════════════════════════════
-//  La maison
-//
-//  Pourquoi Raccourcis et pas HomeKit directement : le cadre
-//  HomeKit n'est pas ouvert aux applications AppKit. Apple
-//  ne le permet sur Mac qu'aux applications Catalyst, avec
-//  un droit spécial délivré à un compte développeur payant.
-//  BUD n'a ni l'un ni l'autre.
-//
-//  Raccourcis, lui, a l'action « Contrôler la maison », et
-//  macOS fournit `/usr/bin/shortcuts` pour lancer un
-//  raccourci depuis n'importe quel programme. Donc : on crée
-//  dans Raccourcis un dossier « BUD Maison », un raccourci
-//  par commande (« Lumière salon », « Bonne nuit »…), et BUD
-//  les présente en tuiles, comme l'application Maison.
-//
-//  L'avantage caché : chaque commande a été construite par
-//  vous, dans l'application d'Apple. BUD ne voit jamais vos
-//  appareils, ne reçoit aucun accès à HomeKit, et ne peut
-//  faire que ce que vous avez mis dans le dossier.
-// ═══════════════════════════════════════════════════════════
-
-struct HomeScene {
-    let name: String
-    var symbol: String { HomeShortcuts.symbol(for: name) }
-    var tint: NSColor { HomeShortcuts.tint(for: name) }
-}
-
-final class HomeShortcuts {
-    static let shared = HomeShortcuts()
-    static let tool = "/usr/bin/shortcuts"
-
-    private(set) var scenes: [HomeScene] = []
-    /// Vrai quand le dossier n'existe pas encore dans Raccourcis.
-    private(set) var folderMissing = false
-    private(set) var loaded = false
-    private(set) var trouble = ""
-    var onChange: (() -> Void)?
-
-    private let q = DispatchQueue(label: "fr.lahbib.bud.home")
-
-    static var available: Bool { FileManager.default.isExecutableFile(atPath: tool) }
-
-    /// Relit le dossier. La commande prend une demi-seconde : jamais sur
-    /// le fil principal.
-    func reload(folder: String) {
-        let f = folder.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard HomeShortcuts.available else {
-            DispatchQueue.main.async {
-                self.loaded = true
-                self.trouble = "Raccourcis n'est pas disponible sur ce Mac."
-                self.onChange?()
-            }
-            return
-        }
-        q.async {
-            let folders = runShellDetailed(HomeShortcuts.tool, ["list", "--folders"])
-            let names = folders.out.split(separator: "\n").map {
-                $0.trimmingCharacters(in: .whitespaces)
-            }
-            let missing = !names.contains { $0.lowercased() == f.lowercased() }
-            var scenes: [HomeScene] = []
-            var trouble = ""
-            if !missing {
-                // Le nom exact du dossier, tel que Raccourcis l'écrit.
-                let exact = names.first { $0.lowercased() == f.lowercased() } ?? f
-                let r = runShellDetailed(HomeShortcuts.tool, ["list", "--folder-name", exact])
-                if r.status != 0 { trouble = "Lecture du dossier impossible." }
-                scenes = r.out.split(separator: "\n")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                    .map { HomeScene(name: $0) }
-            } else if folders.status != 0 {
-                trouble = "Raccourcis ne répond pas."
-            }
-            DispatchQueue.main.async {
-                self.scenes = scenes
-                self.folderMissing = missing && trouble.isEmpty
-                self.trouble = trouble
-                self.loaded = true
-                self.onChange?()
-            }
-        }
-    }
-
-    /// Lance un raccourci. `done` reçoit, sur le fil principal, vrai si
-    /// tout s'est bien passé et la sortie éventuelle du raccourci — un
-    /// raccourci qui se termine par « Afficher le résultat » peut ainsi
-    /// répondre « Salon allumé ».
-    ///
-    /// Un raccourci peut attendre une réponse qu'on ne lui donnera jamais :
-    /// au bout de vingt secondes, on l'arrête.
-    func run(_ name: String, done: @escaping (Bool, String) -> Void) {
-        q.async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: HomeShortcuts.tool)
-            p.arguments = ["run", name, "--output-path", "-"]
-            let out = Pipe(), err = Pipe()
-            p.standardOutput = out
-            p.standardError = err
-            do { try p.run() } catch {
-                DispatchQueue.main.async { done(false, "Lancement impossible.") }
-                return
-            }
-            let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: killer)
-            let o = out.fileHandleForReading.readDataToEndOfFile()
-            let e = err.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            killer.cancel()
-            let text = (String(data: o, encoding: .utf8) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let errText = (String(data: e, encoding: .utf8) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let ok = p.terminationStatus == 0
-            DispatchQueue.main.async {
-                done(ok, ok ? String(text.prefix(140))
-                            : (p.terminationReason == .uncaughtSignal ? "Délai dépassé."
-                                                                       : HomeShortcuts.clean(errText)))
-            }
-        }
-    }
-
-    /// Les messages de `shortcuts` sont en anglais et techniques ; on en
-    /// garde l'idée.
-    private static func clean(_ e: String) -> String {
-        let l = e.lowercased()
-        if l.contains("couldn’t find") || l.contains("couldn't find") || l.contains("not found") {
-            return "Raccourci introuvable."
-        }
-        if l.contains("permission") || l.contains("not allowed") { return "Autorisation refusée." }
-        return "Le raccourci a échoué."
-    }
-
-    // ─────────────────────────────────────────────────────────
-    //  Retrouver une commande dite à voix haute
-    //
-    //  « Allume le salon » doit trouver « Lumière salon ». On ne
-    //  compare pas des phrases mais des mots : celui qui
-    //  partage le plus de mots significatifs gagne, et il faut
-    //  au moins tous les mots du nom ou deux mots communs. Un
-    //  seul mot vague comme « lumière » ne suffit pas quand
-    //  trois raccourcis le contiennent.
-    // ─────────────────────────────────────────────────────────
-
-    private static let filler: Set<String> = [
-        "le", "la", "les", "l", "de", "du", "des", "d", "un", "une", "et", "a", "au", "aux",
-        "mets", "met", "lance", "active", "allume", "eteins", "ferme", "ouvre", "baisse",
-        "monte", "en", "mode", "scene", "stp", "s", "il", "te", "plait", "bud", "hey", "dans"
-    ]
-
-    private static func words(_ s: String) -> [String] {
-        s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "fr_FR"))
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-    }
-
-    func match(_ phrase: String) -> HomeScene? {
-        let said = Set(HomeShortcuts.words(phrase))
-        let saidKey = said.subtracting(HomeShortcuts.filler)
-        var best: (HomeScene, Int)? = nil
-        var tie = false
-        for s in scenes {
-            let all = HomeShortcuts.words(s.name)
-            let key = Set(all).subtracting(HomeShortcuts.filler)
-            // Le nom en entier, verbe compris : « Allume salon » dit tel quel.
-            if !all.isEmpty && Set(all).isSubset(of: said) {
-                let score = 100 + all.count
-                if best == nil || score > best!.1 { best = (s, score); tie = false }
-                continue
-            }
-            let common = key.intersection(saidKey).count
-            guard common > 0, common == key.count || common >= 2 else { continue }
-            if best == nil || common > best!.1 { best = (s, common); tie = false }
-            else if common == best!.1 { tie = true }
-        }
-        return tie ? nil : best?.0
-    }
-
-    // ─────────────────────────────────────────────────────────
-    //  L'apparence d'une tuile, d'après son nom
-    //
-    //  Raccourcis ne dit pas ce que fait un raccourci ; son nom,
-    //  si. Symboles présents depuis macOS 12.
-    // ─────────────────────────────────────────────────────────
-
-    private static let kinds: [([String], String, NSColor)] = [
-        (["bonne nuit", "coucher", "nuit", "dodo"], "moon.fill",
-         NSColor(srgbRed: 0.48, green: 0.45, blue: 0.98, alpha: 1)),
-        (["bonjour", "reveil", "matin"], "sun.max.fill",
-         NSColor(srgbRed: 1.00, green: 0.72, blue: 0.20, alpha: 1)),
-        (["depart", "je pars", "absent", "quitte"], "figure.walk",
-         NSColor(srgbRed: 0.30, green: 0.70, blue: 1.00, alpha: 1)),
-        (["arrivee", "rentre", "maison", "retour"], "house.fill",
-         NSColor(srgbRed: 1.00, green: 0.60, blue: 0.22, alpha: 1)),
-        (["film", "cinema", "tele", "tv"], "tv.fill",
-         NSColor(srgbRed: 0.56, green: 0.40, blue: 1.00, alpha: 1)),
-        (["chauffage", "thermostat", "temperature", "radiateur", "clim"], "thermometer",
-         NSColor(srgbRed: 1.00, green: 0.45, blue: 0.30, alpha: 1)),
-        (["ventilateur", "ventilo", "air"], "fan.fill",
-         NSColor(srgbRed: 0.30, green: 0.80, blue: 0.85, alpha: 1)),
-        (["serrure", "porte", "verrou", "garage"], "lock.fill",
-         NSColor(srgbRed: 0.35, green: 0.75, blue: 1.00, alpha: 1)),
-        (["volet", "store", "rideau"], "arrow.up.and.down.square.fill",
-         NSColor(srgbRed: 0.55, green: 0.70, blue: 0.85, alpha: 1)),
-        (["prise", "multiprise"], "powerplug.fill",
-         NSColor(srgbRed: 0.35, green: 0.85, blue: 0.55, alpha: 1)),
-        (["camera", "alarme", "securite"], "video.fill",
-         NSColor(srgbRed: 1.00, green: 0.40, blue: 0.40, alpha: 1)),
-        (["musique", "enceinte", "homepod"], "hifispeaker.fill",
-         NSColor(srgbRed: 0.98, green: 0.40, blue: 0.62, alpha: 1)),
-        (["lumiere", "lampe", "eclairage", "ampoule", "allume", "eteins", "led"], "lightbulb.fill",
-         NSColor(srgbRed: 1.00, green: 0.80, blue: 0.26, alpha: 1))
-    ]
-
-    private static func kind(for name: String) -> (String, NSColor)? {
-        let n = words(name).joined(separator: " ")
-        for (keys, sym, col) in kinds where keys.contains(where: { n.contains($0) }) {
-            return (sym, col)
-        }
-        return nil
-    }
-    static func symbol(for name: String) -> String { kind(for: name)?.0 ?? "house.fill" }
-    static func tint(for name: String) -> NSColor { kind(for: name)?.1 ?? TH.accent }
-}
 
 // ═══════════════════════════════════════════════════════════
 //  Le panneau Maison
 //
-//  Des tuiles carrées arrondies, comme l'application Maison :
-//  une pastille de couleur avec le symbole, le nom dessous.
-//  Un clic lance la commande ; la tuile tourne pendant
-//  l'exécution, puis montre une coche ou une croix deux
-//  secondes, avec le message rendu par le raccourci.
+//  En haut, les ponts — une pastille par pont, verte quand il
+//  répond, rouge avec la raison quand il ne répond pas —, et
+//  « + Ajouter un pont ». Puis les pièces en filtres, les
+//  scènes en un clic, et la grille des tuiles : volets, chauffage,
+//  caméra, capteurs, prises.
+//
+//  Une tuile qui commande affiche la vraie réponse : la box a
+//  accepté, Netatmo a confirmé, ou la raison du refus.
 // ═══════════════════════════════════════════════════════════
 
-final class HomeTile: NSView {
-    enum State { case idle, running, done, failed }
-    let scene: HomeScene
-    var state: State = .idle { didSet { needsDisplay = true; animate() } }
-    var note = "" { didSet { needsDisplay = true } }
-    var onClick: ((HomeTile) -> Void)?
+/// Une vue dont l'origine est en haut : les grilles se remplissent de haut
+/// en bas, comme on les lit.
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
 
-    private var hover = false
-    private var spin: CGFloat = 0
-    private var timer: Timer?
+// ─────────────────────────────────────────────────────────
+//  Les tuiles
+// ─────────────────────────────────────────────────────────
 
-    init(frame: NSRect, scene: HomeScene) {
-        self.scene = scene
+class HomeTileBase: NSView {
+    var device: HomeDevice
+    var busy = false { didSet { needsDisplay = true } }
+    var note: (Bool, String)? { didSet { needsDisplay = true } }
+
+    init(frame: NSRect, device: HomeDevice) {
+        self.device = device
         super.init(frame: frame)
         wantsLayer = true
-        toolTip = scene.name
+        menu = makeMenu()
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach { removeTrackingArea($0) }
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                       owner: self, userInfo: nil))
-    }
-    override func mouseEntered(with e: NSEvent) { hover = true; needsDisplay = true }
-    override func mouseExited(with e: NSEvent) { hover = false; needsDisplay = true }
-    override func mouseUp(with e: NSEvent) {
-        guard state != .running, bounds.contains(convert(e.locationInWindow, from: nil)) else { return }
-        onClick?(self)
-    }
-
-    private func animate() {
-        if state == .running, timer == nil {
-            let t = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-                self?.spin += 0.22; self?.needsDisplay = true
-            }
-            RunLoop.main.add(t, forMode: .common)
-            timer = t
-        } else if state != .running {
-            timer?.invalidate(); timer = nil
+    var tint: NSColor {
+        switch device.kind {
+        case .shutter:    return NSColor(srgbRed: 0.45, green: 0.72, blue: 1, alpha: 1)
+        case .thermostat: return NSColor(srgbRed: 1, green: 0.55, blue: 0.30, alpha: 1)
+        case .camera:     return NSColor(srgbRed: 0.95, green: 0.42, blue: 0.48, alpha: 1)
+        case .plug:       return NSColor(srgbRed: 0.35, green: 0.85, blue: 0.55, alpha: 1)
+        case .contact:    return NSColor(srgbRed: 0.75, green: 0.55, blue: 1, alpha: 1)
+        default:          return NSColor(srgbRed: 0.40, green: 0.80, blue: 0.85, alpha: 1)
         }
     }
+    var icon: String {
+        switch device.kind {
+        case .shutter:    return "rectangle.split.3x1.fill"
+        case .thermostat: return "thermometer"
+        case .camera:     return "video.fill"
+        case .plug:       return "powerplug.fill"
+        case .contact:    return device.isOpen == true ? "door.left.hand.open" : "door.left.hand.closed"
+        default:          return "thermometer.sun.fill"
+        }
+    }
+
+    /// Clic droit : la pièce, et pour un capteur, « dehors ».
+    private func makeMenu() -> NSMenu {
+        let m = NSMenu()
+        let r = NSMenuItem(title: "Changer de pièce…", action: #selector(renameRoom), keyEquivalent: "")
+        r.target = self
+        m.addItem(r)
+        if device.measured != nil && device.kind != .thermostat {
+            let o = NSMenuItem(title: device.outdoor ? "Ne plus utiliser comme capteur extérieur"
+                                                     : "Capteur extérieur (carte Météo)",
+                               action: #selector(toggleOutdoor), keyEquivalent: "")
+            o.target = self
+            m.addItem(o)
+        }
+        return m
+    }
+    @objc private func renameRoom() {
+        let a = NSAlert()
+        a.messageText = "Pièce de « \(device.name) »"
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        f.stringValue = device.room
+        a.accessoryView = f
+        a.addButton(withTitle: "Enregistrer")
+        a.addButton(withTitle: "Annuler")
+        if a.runModal() == .alertFirstButtonReturn { SmartHomeHub.shared.setRoom(f.stringValue, for: device.id) }
+    }
+    @objc private func toggleOutdoor() { SmartHomeHub.shared.toggleOutdoor(device.id) }
+
+    /// Lance une commande et affiche la vraie réponse quelques secondes.
+    func send(_ c: HomeCommand) {
+        busy = true
+        note = nil
+        SmartHomeHub.shared.run(c, on: device.id) { [weak self] r in
+            guard let s = self else { return }
+            s.busy = false
+            switch r {
+            case .success(let m): s.note = (true, m)
+            case .failure(let e): s.note = (false, e.message)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak s] in s?.note = nil }
+        }
+    }
+
+    /// Le fond, l'en-tête et la ligne d'état communs.
+    func drawChrome() {
+        let b = bounds
+        let on = (device.kind == .plug && device.isOn == true) || (device.kind == .thermostat && device.heating == true)
+        let p = NSBezierPath(roundedRect: b.insetBy(dx: 0.5, dy: 0.5), xRadius: 18, yRadius: 18)
+        if on && TH.dark {
+            NSGradient(colors: [tint.withAlphaComponent(0.22), TH.fill(0.06)])?.draw(in: p, angle: -90)
+        } else {
+            TH.fill(TH.dark ? 0.07 : 0.05).setFill()
+            p.fill()
+        }
+        (device.reachable ? TH.fill(0.10) : dangerColor.withAlphaComponent(0.5)).setStroke()
+        p.lineWidth = 0.8
+        p.stroke()
+
+        let disc = NSRect(x: 12, y: b.maxY - 38, width: 26, height: 26)
+        tint.setFill()
+        NSBezierPath(ovalIn: disc).fill()
+        drawSymbol(icon, center: NSPoint(x: disc.midX, y: disc.midY), size: 11, weight: .semibold, color: .white)
+        drawString(device.name, in: NSRect(x: 44, y: b.maxY - 26, width: b.width - 52, height: 16),
+                   size: 12, weight: .semibold, color: TH.text)
+        drawString(device.room + (device.reachable ? "" : " · injoignable"),
+                   in: NSRect(x: 44, y: b.maxY - 40, width: b.width - 52, height: 13),
+                   size: 10, weight: .medium, color: device.reachable ? TH.dim(0.5) : dangerColor)
+        if busy {
+            drawString("Envoi…", in: NSRect(x: 12, y: 6, width: b.width - 24, height: 13),
+                       size: 10, weight: .semibold, color: TH.accent)
+        } else if let n = note {
+            drawString(n.1, in: NSRect(x: 12, y: 6, width: b.width - 24, height: 13),
+                       size: 10, weight: .semibold, color: n.0 ? NSColor.systemGreen : dangerColor)
+        }
+    }
+
+    override func draw(_ dirty: NSRect) { drawChrome() }
+}
+
+/// Volet : ouverture en grand, curseur, ↑ My ↓.
+final class ShutterTile: HomeTileBase {
+    private let slider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
+
+    override init(frame: NSRect, device: HomeDevice) {
+        super.init(frame: frame, device: device)
+        slider.frame = NSRect(x: 12, y: 56, width: frame.width - 24, height: 20)
+        slider.doubleValue = Double(device.position ?? 0)
+        slider.isContinuous = false
+        slider.target = self
+        slider.action = #selector(slid)
+        slider.controlSize = .small
+        addSubview(slider)
+        let w = (frame.width - 24 - 12) / 3
+        let hasMy = device.native["favorite"] == "1"
+        for (i, (t, ic, c)) in [("", "chevron.up", HomeCommand.open),
+                                (hasMy ? "My" : "Stop", hasMy ? "star.fill" : "stop.fill", hasMy ? HomeCommand.my : HomeCommand.stop),
+                                ("", "chevron.down", HomeCommand.close)].enumerated() {
+            let b = GlassButton(frame: NSRect(x: 12 + CGFloat(i) * (w + 6), y: 22, width: w, height: 28),
+                                title: t, icon: ic, compact: true)
+            b.onClick = { [weak self] _ in self?.send(c) }
+            addSubview(b)
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func slid() { send(.setPosition(Int(slider.doubleValue.rounded()))) }
 
     override func draw(_ dirty: NSRect) {
-        let b = bounds.insetBy(dx: 1, dy: 1)
-        let active = state == .running || state == .done
-        let shape = NSBezierPath(roundedRect: b, xRadius: 18, yRadius: 18)
-        // Une tuile active s'éclaire, comme un accessoire allumé dans
-        // l'application Maison : fond presque blanc, texte sombre.
-        if active && TH.dark {
-            NSColor(white: 0.96, alpha: 0.95).setFill()
-        } else {
-            TH.fill(hover ? 0.13 : 0.08).setFill()
-        }
-        shape.fill()
-        TH.fill(0.10).setStroke()
-        shape.lineWidth = 0.8
-        shape.stroke()
-
-        let ink: NSColor = (active && TH.dark) ? NSColor(white: 0.1, alpha: 1) : TH.text
-        let c = NSPoint(x: b.minX + 30, y: b.maxY - 30)
-        let disc = NSRect(x: c.x - 17, y: c.y - 17, width: 34, height: 34)
-        scene.tint.withAlphaComponent(active ? 1 : 0.9).setFill()
-        NSBezierPath(ovalIn: disc).fill()
-
-        switch state {
-        case .running:
-            let p = NSBezierPath()
-            p.appendArc(withCenter: c, radius: 10, startAngle: spin * 57.3, endAngle: spin * 57.3 + 260)
-            p.lineWidth = 2.4
-            p.lineCapStyle = .round
-            NSColor.white.setStroke()
-            p.stroke()
-        case .done:
-            drawSymbol("checkmark", center: c, size: 15, weight: .bold, color: .white)
-        case .failed:
-            drawSymbol("exclamationmark", center: c, size: 15, weight: .bold, color: .white)
-        case .idle:
-            drawSymbol(scene.symbol, center: c, size: 15, weight: .semibold, color: .white)
-        }
-
-        drawString(scene.name, in: NSRect(x: b.minX + 14, y: b.minY + 28, width: b.width - 24, height: 17),
-                   size: 13, weight: .semibold, color: ink)
-        let sub: String
-        switch state {
-        case .idle: sub = "Toucher pour lancer"
-        case .running: sub = "En cours…"
-        case .done: sub = note.isEmpty ? "Fait" : note
-        case .failed: sub = note.isEmpty ? "Échec" : note
-        }
-        drawString(sub, in: NSRect(x: b.minX + 14, y: b.minY + 12, width: b.width - 24, height: 15),
-                   size: 11, weight: .medium,
-                   color: state == .failed ? dangerColor : ink.withAlphaComponent(0.55))
+        drawChrome()
+        let b = bounds
+        let p = device.position
+        let text = p.map { $0 == 0 ? "Fermé" : ($0 == 100 ? "Ouvert" : "Ouvert à \($0) %") } ?? "Position inconnue"
+        drawString(text, in: NSRect(x: 12, y: b.maxY - 70, width: b.width - 24, height: 22),
+                   size: 17, weight: .semibold, color: TH.text)
     }
 }
 
-final class HomePanelView: NSView {
-    private let scroll: NSScrollView
-    private let grid = FlippedView()
-    private var tiles: [HomeTile] = []
-    private var info: NSTextField!
-    private var folderField: NSTextField!
-    private var emptyView: NSView?
+/// Chauffage : la mesure en grand, la consigne avec − et +, le mode.
+final class ThermostatTile: HomeTileBase {
+    private var pending: Double?
+    private var debounce: DispatchWorkItem?
+    private let modes = NSPopUpButton(frame: .zero, pullsDown: false)
 
-    var folder: () -> String = { "BUD Maison" }
-    var onFolder: ((String) -> Void)?
-    /// Prévient l'application qu'une commande a tourné, pour BUDs.
-    var onRan: ((String, Bool) -> Void)?
+    override init(frame: NSRect, device: HomeDevice) {
+        super.init(frame: frame, device: device)
+        let minus = GlassButton(frame: NSRect(x: 12, y: 22, width: 34, height: 28), title: "", icon: "minus", compact: true)
+        minus.onClick = { [weak self] _ in self?.nudge(-0.5) }
+        let plus = GlassButton(frame: NSRect(x: 50, y: 22, width: 34, height: 28), title: "", icon: "plus", compact: true)
+        plus.onClick = { [weak self] _ in self?.nudge(0.5) }
+        addSubview(minus)
+        addSubview(plus)
+        modes.frame = NSRect(x: 90, y: 22, width: frame.width - 102, height: 26)
+        modes.controlSize = .small
+        modes.font = NSFont.systemFont(ofSize: 11)
+        for m in ["schedule", "away", "hg"] {
+            modes.addItem(withTitle: NetatmoHeatingProvider.modeLabel(m))
+            modes.lastItem?.representedObject = m
+        }
+        if let cur = device.mode, let i = ["schedule", "away", "hg"].firstIndex(of: cur) { modes.selectItem(at: i) }
+        modes.target = self
+        modes.action = #selector(modeChanged)
+        addSubview(modes)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Les clics rapides s'additionnent : une seule consigne part, 1,2 s
+    /// après le dernier.
+    private func nudge(_ d: Double) {
+        let base = pending ?? device.setpoint ?? device.measured ?? 19
+        pending = max(7, min(30, base + d))
+        needsDisplay = true
+        debounce?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let s = self, let v = s.pending else { return }
+            s.pending = nil
+            s.send(.setpoint(v))
+        }
+        debounce = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: w)
+    }
+
+    @objc private func modeChanged() {
+        guard let m = modes.selectedItem?.representedObject as? String else { return }
+        send(.setMode(m))
+    }
+
+    override func draw(_ dirty: NSRect) {
+        drawChrome()
+        let b = bounds
+        let t = device.measured.map { String(format: "%.1f°", $0) } ?? "—"
+        drawString(t, in: NSRect(x: 12, y: b.maxY - 84, width: 110, height: 38),
+                   size: 32, weight: .light, color: TH.text)
+        let sp = pending ?? device.setpoint
+        drawString("Consigne " + (sp.map { String(format: "%.1f°", $0) } ?? "—"),
+                   in: NSRect(x: 12, y: b.maxY - 100, width: b.width - 24, height: 15),
+                   size: 11, weight: .semibold, color: pending != nil ? TH.accent : TH.dim(0.6))
+        if device.heating == true {
+            drawSymbol("flame.fill", center: NSPoint(x: b.maxX - 24, y: b.maxY - 66), size: 16, weight: .semibold, color: tint)
+        }
+    }
+}
+
+/// Caméra : une image du flux, rafraîchie à la demande.
+final class CameraTile: HomeTileBase {
+    private var image: NSImage?
+
+    override init(frame: NSRect, device: HomeDevice) {
+        super.init(frame: frame, device: device)
+        let w = (frame.width - 30) / 2
+        let shot = GlassButton(frame: NSRect(x: 12, y: 22, width: w, height: 28), title: "Image", icon: "camera.fill", compact: true)
+        shot.onClick = { [weak self] _ in self?.snapshot() }
+        let open = GlassButton(frame: NSRect(x: 18 + w, y: 22, width: w, height: 28), title: "Flux", icon: "play.rectangle.fill", compact: true)
+        open.onClick = { [weak self] _ in self?.openStream() }
+        addSubview(shot)
+        addSubview(open)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var g3: AqaraG3Provider? { SmartHomeHub.shared.provider(device.bridgeID) as? AqaraG3Provider }
+
+    func snapshot() {
+        guard let p = g3 else { note = (false, "caméra Aqara sans flux RTSP configuré"); return }
+        busy = true
+        SmartHomeHub.shared.onMood?(.working, 15)
+        p.snapshot { [weak self] r in
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.busy = false
+                switch r {
+                case .success(let img): s.image = img; s.note = (true, "image du flux")
+                    SmartHomeHub.shared.onMood?(.happy, 2)
+                case .failure(let e): s.note = (false, e.message)
+                    SmartHomeHub.shared.onMood?(.sad, 3)
+                }
+            }
+        }
+    }
+
+    private func openStream() {
+        guard let p = g3 else { note = (false, "caméra Aqara sans flux RTSP configuré"); return }
+        if let why = p.openStream() { note = (false, why) }
+    }
+
+    override func draw(_ dirty: NSRect) {
+        drawChrome()
+        let b = bounds
+        let r = NSRect(x: 12, y: 56, width: b.width - 24, height: b.height - 56 - 46)
+        let clip = NSBezierPath(roundedRect: r, xRadius: 10, yRadius: 10)
+        NSColor.black.withAlphaComponent(0.5).setFill()
+        clip.fill()
+        if let img = image {
+            NSGraphicsContext.current?.saveGraphicsState()
+            clip.addClip()
+            img.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1)
+            NSGraphicsContext.current?.restoreGraphicsState()
+        } else {
+            drawString(device.reachable ? "Toucher « Image »" : "Caméra injoignable",
+                       in: NSRect(x: r.minX, y: r.midY - 7, width: r.width, height: 14),
+                       size: 10.5, weight: .medium, color: NSColor.white.withAlphaComponent(0.6), align: .center)
+        }
+    }
+}
+
+/// Capteur, contact ou prise.
+final class SensorTile: HomeTileBase {
+    private var toggle: NSSwitch?
+
+    override init(frame: NSRect, device: HomeDevice) {
+        super.init(frame: frame, device: device)
+        if device.kind == .plug {
+            let s = NSSwitch(frame: NSRect(x: frame.width - 56, y: 22, width: 44, height: 24))
+            s.state = device.isOn == true ? .on : .off
+            s.target = self
+            s.action = #selector(flipped)
+            addSubview(s)
+            toggle = s
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func flipped() { send(.power(toggle?.state == .on)) }
+
+    override func draw(_ dirty: NSRect) {
+        drawChrome()
+        let b = bounds
+        var main = "—"
+        if device.kind == .plug { main = device.isOn == true ? "Allumée" : "Éteinte" }
+        else if device.kind == .contact { main = device.isOpen == true ? "Ouvert" : "Fermé" }
+        else if let t = device.measured { main = String(format: "%.1f°", t) }
+        drawString(main, in: NSRect(x: 12, y: b.maxY - 82, width: b.width - 24, height: 34),
+                   size: device.kind == .sensor ? 28 : 18, weight: device.kind == .sensor ? .light : .semibold, color: TH.text)
+        // Les badges : humidité, batterie, dehors.
+        var x: CGFloat = 12
+        var badges: [(String, String)] = []
+        if let h = device.humidity { badges.append(("humidity.fill", "\(Int(h.rounded())) %")) }
+        if let bat = device.battery { badges.append((bat < 20 ? "battery.25" : "battery.75", "\(bat) %")) }
+        if device.outdoor { badges.append(("sun.max.fill", "Dehors")) }
+        for (ic, txt) in badges {
+            let w = textWidth(txt, size: 10, weight: .semibold) + 26
+            let r = NSRect(x: x, y: 26, width: w, height: 18)
+            TH.fill(0.10).setFill()
+            capsule(r).fill()
+            drawSymbol(ic, center: NSPoint(x: r.minX + 10, y: r.midY), size: 8.5, weight: .semibold, color: tint)
+            drawString(txt, in: NSRect(x: r.minX + 19, y: r.minY + 2, width: w - 20, height: 14), size: 10, weight: .semibold, color: TH.text)
+            x += w + 6
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  La feuille « Ajouter un pont »
+// ─────────────────────────────────────────────────────────
+
+final class BridgeSheet: NSView {
+    private var kind: BridgeKind
+    private var existing: BridgeConfig?
+    private let card = NSView()
+    private var fields: [String: NSTextField] = [:]
+    private let status = NSTextField(labelWithString: "")
+    private var regionPop: NSPopUpButton?
+    private var bid: String
+    var onClose: (() -> Void)?
+
+    init(frame: NSRect, editing: BridgeConfig? = nil) {
+        existing = editing
+        kind = editing?.kind ?? .tahoma
+        bid = editing?.id ?? UUID().uuidString
+        super.init(frame: frame)
+        wantsLayer = true
+        build()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseDown(with e: NSEvent) {}
+    override func draw(_ dirty: NSRect) {
+        NSColor.black.withAlphaComponent(TH.dark ? 0.55 : 0.3).setFill()
+        bounds.fill()
+    }
+
+    private func build() {
+        subviews.forEach { $0.removeFromSuperview() }
+        card.subviews.forEach { $0.removeFromSuperview() }
+        fields = [:]
+        let W: CGFloat = min(520, bounds.width - 30), H: CGFloat = min(470, bounds.height - 30)
+        card.frame = NSRect(x: (bounds.width - W) / 2, y: (bounds.height - H) / 2, width: W, height: H)
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 20
+        card.layer?.backgroundColor = (TH.dark ? NSColor(calibratedWhite: 0.10, alpha: 0.98) : NSColor(calibratedWhite: 0.98, alpha: 0.98)).cgColor
+        card.layer?.borderWidth = 0.8
+        card.layer?.borderColor = TH.fill(0.18).cgColor
+        addSubview(card)
+
+        card.addSubview(mkLabel(existing == nil ? "Ajouter un pont" : "Modifier « \(existing!.name) »",
+                                NSRect(x: 20, y: H - 40, width: W - 40, height: 22), 16, .bold))
+        // Le type, en segments, seulement à la création.
+        if existing == nil {
+            let seg = SegmentedBar(frame: NSRect(x: 20, y: H - 84, width: W - 40, height: 34),
+                                   items: BridgeKind.allCases.map { SegmentedBar.Item(title: $0.title, icon: $0.safeIcon) },
+                                   selected: BridgeKind.allCases.firstIndex(of: kind) ?? 0)
+            seg.onSelect = { [weak self] i in self?.kind = BridgeKind.allCases[i]; self?.build() }
+            card.addSubview(seg)
+        }
+        var y = H - 112
+        func note(_ t: String) {
+            let l = mkLabel(t, NSRect(x: 20, y: y - 30, width: W - 40, height: 34), 10.5, .medium, alpha: 0.6)
+            l.cell?.wraps = true
+            l.cell?.usesSingleLineMode = false
+            l.maximumNumberOfLines = 3
+            card.addSubview(l)
+            y -= 40
+        }
+        func field(_ key: String, _ label: String, secure: Bool = false, value: String = "", placeholder: String = "") {
+            card.addSubview(mkLabel(label, NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+            let f: NSTextField = secure ? NSSecureTextField(frame: .zero) : NSTextField(frame: .zero)
+            f.frame = NSRect(x: 170, y: y - 22, width: W - 190, height: 24)
+            f.stringValue = value
+            f.placeholderString = placeholder
+            f.bezelStyle = .roundedBezel
+            f.font = NSFont.systemFont(ofSize: 12)
+            card.addSubview(f)
+            fields[key] = f
+            y -= 32
+        }
+        let p = existing?.params ?? [:]
+        let hasSecret = !KeychainHelper.secrets(bid).isEmpty
+        let kept = hasSecret ? "•••• enregistré — laisser vide pour garder" : ""
+        field("name", "Nom", value: existing?.name ?? kind.title)
+
+        switch kind {
+        case .tahoma:
+            note("Activez le mode développeur dans l'app TaHoma (Paramètres → touchez le PIN 7 fois), générez un jeton, puis collez-le ici. Les volets se pilotent ensuite en local, sans Internet.")
+            field("pin", "Code PIN de la box", value: p["pin"] ?? "", placeholder: "1234-5678-9012")
+            field("host", "Adresse (facultatif)", value: p["host"] ?? "", placeholder: "gateway-…local ou 192.168.1.x")
+            field("token", "Jeton local", secure: true, placeholder: kept)
+            let scan = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 200, height: 28),
+                                   title: "Rechercher sur le réseau", icon: "dot.radiowaves.left.and.right", compact: true)
+            scan.onClick = { [weak self] _ in self?.scanTaHoma() }
+            card.addSubview(scan)
+            y -= 36
+        case .aqara:
+            note("Créez un projet sur developer.aqara.com pour obtenir Appid, Keyid et AppKey. Un hub chinois répond sur open-cn : choisissez bien la région.")
+            card.addSubview(mkLabel("Région", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+            let pop = NSPopUpButton(frame: NSRect(x: 168, y: y - 24, width: W - 188, height: 26), pullsDown: false)
+            for r in AqaraProvider.regions { pop.addItem(withTitle: r.label); pop.lastItem?.representedObject = r.code }
+            if let i = AqaraProvider.regions.firstIndex(where: { $0.code == (p["region"] ?? "cn") }) { pop.selectItem(at: i) }
+            card.addSubview(pop)
+            regionPop = pop
+            y -= 32
+            field("appId", "Appid", value: p["appId"] ?? "")
+            field("keyId", "Keyid", value: p["keyId"] ?? "")
+            field("appKey", "AppKey", secure: true, placeholder: kept)
+            field("account", "Compte Aqara", value: p["account"] ?? "", placeholder: "e-mail ou téléphone")
+            field("code", "Code reçu", placeholder: "après « Envoyer le code »")
+            let send = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 150, height: 28), title: "Envoyer le code", icon: "envelope.fill", compact: true)
+            send.onClick = { [weak self] _ in self?.aqaraCode() }
+            let ok = GlassButton(frame: NSRect(x: 326, y: y - 26, width: 150, height: 28), title: "Valider le code", icon: "checkmark", compact: true)
+            ok.onClick = { [weak self] _ in self?.aqaraConfirm() }
+            card.addSubview(send)
+            card.addSubview(ok)
+            y -= 36
+        case .aqaraG3:
+            note("Dans Aqara Home : caméra G3 → Paramètres → RTSP LAN, activez-le et copiez l'adresse rtsp://… L'aperçu utilise ffmpeg et VLC ou IINA s'ils sont installés : macOS ne lit pas le RTSP seul.")
+            field("rtsp", "Adresse RTSP", secure: true, placeholder: kept.isEmpty ? "rtsp://utilisateur:motdepasse@192.168.1.x:8554/360p" : kept)
+            field("room", "Pièce", value: p["room"] ?? "")
+            let test = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 140, height: 28), title: "Tester", icon: "network", compact: true)
+            test.onClick = { [weak self] _ in self?.testG3() }
+            card.addSubview(test)
+            y -= 36
+        case .netatmo:
+            note("Créez une application sur dev.netatmo.com et déclarez l'adresse de retour ci-dessous. La connexion se fait dans une fenêtre Netatmo : BUD ne voit pas votre mot de passe.")
+            field("clientId", "Client ID", value: p["clientId"] ?? "")
+            field("clientSecret", "Client secret", secure: true, placeholder: kept)
+            field("redirect", "Adresse de retour", value: p["redirect"] ?? NetatmoHeatingProvider.defaultRedirect)
+            let go = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 210, height: 28), title: "Se connecter à Netatmo", icon: "person.badge.key.fill", compact: true)
+            go.onClick = { [weak self] _ in self?.netatmoConnect() }
+            card.addSubview(go)
+            y -= 36
+        }
+
+        status.frame = NSRect(x: 20, y: 52, width: W - 40, height: 30)
+        status.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        status.lineBreakMode = .byWordWrapping
+        status.maximumNumberOfLines = 2
+        card.addSubview(status)
+
+        if existing != nil {
+            let del = GlassButton(frame: NSRect(x: 20, y: 14, width: 110, height: 30), title: "Retirer", icon: "trash")
+            del.destructive = true
+            del.onClick = { [weak self] _ in
+                guard let s = self else { return }
+                SmartHomeHub.shared.remove(s.bid)
+                s.close()
+            }
+            card.addSubview(del)
+        }
+        let cancel = GlassButton(frame: NSRect(x: W - 236, y: 14, width: 100, height: 30), title: "Fermer")
+        cancel.onClick = { [weak self] _ in self?.close() }
+        let save = GlassButton(frame: NSRect(x: W - 128, y: 14, width: 108, height: 30), title: "Enregistrer", icon: "checkmark", prominent: true)
+        save.onClick = { [weak self] _ in self?.saveBridge(); self?.close() }
+        card.addSubview(cancel)
+        card.addSubview(save)
+        ThemeRegistry.shared.prune()
+    }
+
+    private func v(_ k: String) -> String { fields[k]?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+
+    private func say(_ t: String, ok: Bool?) {
+        status.stringValue = t
+        status.textColor = ok == nil ? TH.dim(0.7) : (ok! ? NSColor.systemGreen : dangerColor)
+    }
+
+    /// Le pont tel que saisi : les paramètres en clair, les secrets à part.
+    @discardableResult
+    private func saveBridge() -> BridgeConfig {
+        var params: [String: String] = [:]
+        var secrets: [String: String] = [:]
+        switch kind {
+        case .tahoma:  params = ["pin": v("pin"), "host": v("host")]; secrets = ["token": v("token")]
+        case .aqara:   params = ["region": regionPop?.selectedItem?.representedObject as? String ?? "cn",
+                                 "appId": v("appId"), "keyId": v("keyId"), "account": v("account")]
+                       secrets = ["appKey": v("appKey")]
+        case .aqaraG3: params = ["room": v("room")]; secrets = ["rtsp": v("rtsp")]
+        case .netatmo: params = ["clientId": v("clientId"), "redirect": v("redirect")]; secrets = ["clientSecret": v("clientSecret")]
+        }
+        let b = BridgeConfig(id: bid, kind: kind, name: v("name").isEmpty ? kind.title : v("name"), params: params)
+        SmartHomeHub.shared.upsert(b, secrets: secrets)
+        existing = b
+        return b
+    }
+
+    private func scanTaHoma() {
+        say("Recherche des box en mode développeur…", ok: nil)
+        TaHomaLocalProvider.discover { [weak self] pins in
+            guard let s = self else { return }
+            if let first = pins.first {
+                s.fields["pin"]?.stringValue = first
+                s.say("Trouvée : \(pins.joined(separator: ", ")).", ok: true)
+            } else {
+                s.say("Aucune box trouvée : mode développeur actif ? Même réseau Wi-Fi ? Autorisation « Réseau local » accordée à BUD ?", ok: false)
+            }
+        }
+    }
+
+    private func aqaraCode() {
+        let b = saveBridge()
+        guard let p = SmartHomeHub.shared.provider(b.id) as? AqaraProvider else { return }
+        say("Envoi du code…", ok: nil)
+        p.requestCode(account: v("account")) { [weak self] r in
+            DispatchQueue.main.async {
+                switch r {
+                case .success: self?.say("Code envoyé : regardez vos e-mails ou SMS.", ok: true)
+                case .failure(let e): self?.say(e.message, ok: false)
+                }
+            }
+        }
+    }
+
+    private func aqaraConfirm() {
+        let b = saveBridge()
+        guard let p = SmartHomeHub.shared.provider(b.id) as? AqaraProvider else { return }
+        say("Validation…", ok: nil)
+        p.confirm(account: v("account"), code: v("code")) { [weak self] r in
+            DispatchQueue.main.async {
+                switch r {
+                case .success: self?.say("Connecté. Lecture des appareils…", ok: true); SmartHomeHub.shared.refresh()
+                case .failure(let e): self?.say(e.message, ok: false)
+                }
+            }
+        }
+    }
+
+    private func testG3() {
+        saveBridge()
+        let url = KeychainHelper.secrets(bid)["rtsp"] ?? ""
+        say("Test de la caméra…", ok: nil)
+        AqaraG3Provider.probe(url) { [weak self] ok in
+            DispatchQueue.main.async {
+                var t = ok ? "La caméra répond sur le réseau." : "La caméra ne répond pas : adresse, port ou RTSP désactivé ?"
+                if ok && AqaraG3Provider.ffmpeg == nil { t += " Pour l'image, installez ffmpeg." }
+                self?.say(t, ok: ok)
+            }
+        }
+    }
+
+    private func netatmoConnect() {
+        let b = saveBridge()
+        guard let p = SmartHomeHub.shared.provider(b.id) as? NetatmoHeatingProvider else { return }
+        say("Ouverture de la page Netatmo…", ok: nil)
+        p.connect { [weak self] r in
+            DispatchQueue.main.async {
+                switch r {
+                case .success: self?.say("Connecté à Netatmo. Lecture des pièces…", ok: true); SmartHomeHub.shared.refresh()
+                case .failure(let e): self?.say(e.message, ok: false)
+                }
+            }
+        }
+    }
+
+    private func close() {
+        removeFromSuperview()
+        onClose?()
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Le panneau
+// ─────────────────────────────────────────────────────────
+
+final class HomeHubView: NSView {
+    private let bridgesRow = NSView()
+    private let roomsRow = NSView()
+    private let scenesRow = NSView()
+    private let scroll = NSScrollView()
+    private let grid = FlippedView()
+    private var room = "Toutes"
+    private var timer: Timer?
+    private var sheet: BridgeSheet?
 
     override init(frame: NSRect) {
-        scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: frame.width, height: frame.height - 92))
         super.init(frame: frame)
         let W = frame.width, H = frame.height
+        addSubview(mkLabel("Maison", NSRect(x: 0, y: H - 34, width: 200, height: 28), 22, .bold))
+        let add = GlassButton(frame: NSRect(x: W - 172, y: H - 36, width: 136, height: 28),
+                              title: "Ajouter un pont", icon: "plus", prominent: true, compact: true)
+        add.onClick = { [weak self] _ in self?.openSheet(nil) }
+        addSubview(add)
+        let re = GlassButton(frame: NSRect(x: W - 30, y: H - 36, width: 30, height: 28), title: "", icon: "arrow.clockwise", compact: true)
+        re.toolTip = "Relire tous les ponts"
+        re.onClick = { _ in SmartHomeHub.shared.refresh() }
+        addSubview(re)
 
-        addSubview(mkLabel("Maison", NSRect(x: 0, y: H - 34, width: 300, height: 28), 22, .bold))
-        info = mkLabel("Vos commandes HomeKit, lancées par Raccourcis.",
-                       NSRect(x: 0, y: H - 58, width: W - 20, height: 18), 12, .medium, alpha: 0.55)
-        addSubview(info)
-
-        addSubview(mkLabel("Dossier", NSRect(x: 0, y: H - 86, width: 60, height: 18), 11.5, .semibold, alpha: 0.6))
-        folderField = NSTextField(frame: NSRect(x: 58, y: H - 89, width: 170, height: 24))
-        folderField.bezelStyle = .roundedBezel
-        folderField.font = NSFont.systemFont(ofSize: 12)
-        folderField.target = self
-        folderField.action = #selector(folderEntered)
-        addSubview(folderField)
-
-        let reload = GlassButton(frame: NSRect(x: 238, y: H - 91, width: 100, height: 28),
-                                 title: "Recharger", icon: "arrow.clockwise", compact: true)
-        reload.onClick = { [weak self] _ in self?.reload() }
-        addSubview(reload)
-        let open = GlassButton(frame: NSRect(x: 346, y: H - 91, width: 150, height: 28),
-                               title: "Ouvrir Raccourcis", icon: "square.on.square", compact: true)
-        open.onClick = { _ in HomePanelView.openShortcuts() }
-        addSubview(open)
-
+        bridgesRow.frame = NSRect(x: 0, y: H - 74, width: W, height: 28)
+        roomsRow.frame = NSRect(x: 0, y: H - 110, width: W, height: 28)
+        scenesRow.frame = NSRect(x: 0, y: H - 146, width: W, height: 28)
+        [bridgesRow, roomsRow, scenesRow].forEach { addSubview($0) }
+        scroll.frame = NSRect(x: 0, y: 0, width: W, height: H - 156)
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.documentView = grid
         addSubview(scroll)
 
-        HomeShortcuts.shared.onChange = { [weak self] in self?.rebuild() }
+        SmartHomeHub.shared.onChange = { [weak self] in self?.rebuild() }
+        rebuild()
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    static func openShortcuts() {
-        if let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.shortcuts") {
-            NSWorkspace.shared.openApplication(at: u, configuration: NSWorkspace.OpenConfiguration(),
-                                               completionHandler: nil)
+    /// Relit en arrivant, puis toutes les deux minutes tant que le panneau
+    /// est ouvert : les services en ligne comptent leurs requêtes.
+    func reload() {
+        SmartHomeHub.shared.refresh()
+        if timer == nil {
+            let t = Timer(timeInterval: 120, repeats: true) { [weak self] _ in
+                guard let s = self, !s.isHiddenOrHasHiddenAncestor, s.window?.isVisible == true else { return }
+                SmartHomeHub.shared.refresh()
+            }
+            t.tolerance = 15
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
         }
     }
 
-    @objc private func folderEntered() {
-        let f = folderField.stringValue.trimmingCharacters(in: .whitespaces)
-        guard !f.isEmpty else { return }
-        onFolder?(f)
-        reload()
+    private func openSheet(_ b: BridgeConfig?) {
+        guard sheet == nil else { return }
+        let s = BridgeSheet(frame: bounds, editing: b)
+        s.onClose = { [weak self] in self?.sheet = nil }
+        addSubview(s)
+        sheet = s
     }
 
-    func reload() {
-        if folderField.currentEditor() == nil { folderField.stringValue = folder() }
-        HomeShortcuts.shared.reload(folder: folder())
+    private func chip(_ title: String, icon: String?, x: inout CGFloat, in row: NSView, selected: Bool = false,
+                      tint: NSColor? = nil, action: @escaping () -> Void) -> GlassButton {
+        let b = GlassButton(frame: NSRect(x: x, y: 0, width: 100, height: 28), title: title, icon: icon, compact: true)
+        b.frame.size.width = b.idealWidth()
+        b.selected = selected
+        if let t = tint { b.accentTint = t }
+        b.onClick = { _ in action() }
+        row.addSubview(b)
+        x += b.frame.width + 6
+        return b
     }
 
     private func rebuild() {
-        tiles.forEach { $0.removeFromSuperview() }
-        tiles = []
-        emptyView?.removeFromSuperview()
-        emptyView = nil
-        let h = HomeShortcuts.shared
-        let W = scroll.frame.width - 14
+        let hub = SmartHomeHub.shared
+        [bridgesRow, roomsRow, scenesRow].forEach { r in r.subviews.forEach { $0.removeFromSuperview() } }
+        grid.subviews.forEach { $0.removeFromSuperview() }
 
-        if !h.trouble.isEmpty || h.folderMissing || h.scenes.isEmpty {
-            showEmpty(h)
-            grid.frame = NSRect(x: 0, y: 0, width: W, height: scroll.frame.height)
+        // Les ponts, avec leur état réel.
+        var x: CGFloat = 0
+        if hub.bridges.isEmpty {
+            bridgesRow.addSubview(mkLabel("Aucun pont : ajoutez votre TaHoma, votre hub Aqara, votre caméra G3 ou Netatmo.",
+                                          NSRect(x: 0, y: 6, width: bridgesRow.bounds.width, height: 16), 11.5, .medium, alpha: 0.55))
+        }
+        for b in hub.bridges {
+            let err = hub.errors[b.id]
+            let ok = err == nil && hub.lastRefresh != nil
+            let c = chip(b.name, icon: b.kind.safeIcon, x: &x, in: bridgesRow,
+                         tint: err != nil ? dangerColor : (ok ? NSColor.systemGreen : nil)) { [weak self] in self?.openSheet(b) }
+            c.selected = err != nil || ok
+            c.toolTip = err.map { "\(b.kind.title) : \($0)" } ?? (ok ? "\(b.kind.title) : répond" : "\(b.kind.title) : relevé en cours…")
+        }
+        if hub.refreshing {
+            bridgesRow.addSubview(mkLabel("Relevé…", NSRect(x: x + 4, y: 6, width: 80, height: 16), 11, .medium, alpha: 0.5))
+        }
+
+        // Les pièces.
+        x = 0
+        let rooms = hub.rooms
+        if !rooms.contains(room) && room != "Toutes" { room = "Toutes" }
+        if !rooms.isEmpty {
+            for r in ["Toutes"] + rooms {
+                _ = chip(r, icon: nil, x: &x, in: roomsRow, selected: r == room) { [weak self] in
+                    self?.room = r
+                    self?.rebuild()
+                }
+            }
+        }
+
+        // Les scènes multi-ponts.
+        x = 0
+        for sc in hub.scenes {
+            let b = chip(sc.title, icon: sc.icon, x: &x, in: scenesRow) {
+                hub.play(sc) { _, _ in }
+            }
+            b.toolTip = sc.steps.map { id, c in "\(hub.devices.first { $0.id == id }?.name ?? id) : \(c.label)" }.joined(separator: "\n")
+        }
+
+        // La grille.
+        let list = hub.devices.filter { room == "Toutes" || $0.room == room }
+            .sorted { ($0.kind.rawValue, $0.room, $0.name) < ($1.kind.rawValue, $1.room, $1.name) }
+        let W = scroll.contentSize.width
+        let cols = max(2, Int((W + 10) / 200))
+        let tw = (W - CGFloat(cols - 1) * 10) / CGFloat(cols)
+        let th: CGFloat = 150
+        if list.isEmpty {
+            let msg = hub.bridges.isEmpty ? "Ajoutez un pont pour voir vos volets, votre chauffage et vos capteurs ici."
+                : (hub.errors.isEmpty ? (hub.refreshing ? "Lecture des appareils…" : "Aucun appareil dans cette pièce.")
+                   : "Les ponts n'ont rien rendu : touchez une pastille rouge pour voir la raison.")
+            grid.frame = NSRect(x: 0, y: 0, width: W, height: scroll.contentSize.height)
+            grid.addSubview(mkLabel(msg, NSRect(x: 0, y: 40, width: W, height: 18), 12.5, .medium, alpha: 0.5, .center))
             return
         }
-        info.stringValue = "\(h.scenes.count) commande\(h.scenes.count > 1 ? "s" : "") dans « \(folder()) »."
-
-        let cols = max(2, Int((W + 12) / 168))
-        let tw = (W - CGFloat(cols - 1) * 12) / CGFloat(cols)
-        let th: CGFloat = 112
-        for (i, s) in h.scenes.enumerated() {
-            let r = i / cols, c = i % cols
-            let t = HomeTile(frame: NSRect(x: CGFloat(c) * (tw + 12), y: CGFloat(r) * (th + 12),
-                                           width: tw, height: th), scene: s)
-            t.onClick = { [weak self] tile in self?.launch(tile) }
-            grid.addSubview(t)
-            tiles.append(t)
-        }
-        let rows = (h.scenes.count + cols - 1) / cols
-        grid.frame = NSRect(x: 0, y: 0, width: W,
-                            height: max(scroll.frame.height, CGFloat(rows) * (th + 12)))
-    }
-
-    /// Lance par son nom : depuis le chat, la voix ou une tuile, le même
-    /// chemin, et la tuile montre ce qui se passe.
-    func launch(named name: String, done: ((Bool, String) -> Void)? = nil) {
-        if let t = tiles.first(where: { $0.scene.name == name }) {
-            launch(t, done: done)
-        } else {
-            HomeShortcuts.shared.run(name) { [weak self] ok, msg in
-                self?.onRan?(name, ok); done?(ok, msg)
+        for (i, d) in list.enumerated() {
+            let f = NSRect(x: CGFloat(i % cols) * (tw + 10), y: CGFloat(i / cols) * (th + 10), width: tw, height: th)
+            let tile: HomeTileBase
+            switch d.kind {
+            case .shutter:    tile = ShutterTile(frame: f, device: d)
+            case .thermostat: tile = ThermostatTile(frame: f, device: d)
+            case .camera:     tile = CameraTile(frame: f, device: d)
+            default:          tile = SensorTile(frame: f, device: d)
             }
+            grid.addSubview(tile)
         }
-    }
-
-    private func launch(_ t: HomeTile, done: ((Bool, String) -> Void)? = nil) {
-        t.state = .running
-        HomeShortcuts.shared.run(t.scene.name) { [weak self, weak t] ok, msg in
-            t?.note = msg
-            t?.state = ok ? .done : .failed
-            self?.onRan?(t?.scene.name ?? "", ok)
-            done?(ok, msg)
-            DispatchQueue.main.asyncAfter(deadline: .now() + (ok ? 2.2 : 4)) {
-                if t?.state != .running { t?.note = ""; t?.state = .idle }
-            }
-        }
-    }
-
-    /// Quand il n'y a rien à montrer, on explique comment faire — en
-    /// quatre étapes, dans les mots de Raccourcis.
-    private func showEmpty(_ h: HomeShortcuts) {
-        let v = FlippedView(frame: NSRect(x: 0, y: 0, width: scroll.frame.width - 14, height: 260))
-        let card = mkCard(v, NSRect(x: 0, y: 0, width: v.frame.width, height: 236), radius: Radius.l)
-        _ = card
-        let title: String
-        if !h.loaded { title = "Lecture de Raccourcis…" }
-        else if !h.trouble.isEmpty { title = h.trouble }
-        else if h.folderMissing { title = "Le dossier « \(folder()) » n'existe pas encore dans Raccourcis." }
-        else { title = "Le dossier « \(folder()) » est vide." }
-        info.stringValue = "Vos commandes HomeKit, lancées par Raccourcis."
-
-        let steps = [
-            "1. Ouvrez Raccourcis et créez un dossier nommé « \(folder()) ».",
-            "2. Dans ce dossier, créez un raccourci par commande : « Lumière salon », « Bonne nuit »…",
-            "3. Ajoutez-y l'action « Contrôler la maison » et choisissez la scène ou l'accessoire.",
-            "4. Revenez ici et cliquez sur Recharger. Dites ensuite « Hey Bud, lumière salon »."
-        ]
-        let lbl = mkLabel(title, NSRect(x: 20, y: 22, width: v.frame.width - 40, height: 20), 14, .semibold)
-        v.addSubview(lbl)
-        for (i, s) in steps.enumerated() {
-            let l = mkLabel(s, NSRect(x: 20, y: 60 + CGFloat(i) * 30, width: v.frame.width - 40, height: 18),
-                            12.5, .medium, alpha: 0.75)
-            v.addSubview(l)
-        }
-        let note = mkLabel("BUD ne voit jamais vos appareils : il ne lance que ce dossier.",
-                           NSRect(x: 20, y: 190, width: v.frame.width - 40, height: 16), 11, .medium, alpha: 0.45)
-        v.addSubview(note)
-        grid.addSubview(v)
-        emptyView = v
+        let rows = (list.count + cols - 1) / cols
+        grid.frame = NSRect(x: 0, y: 0, width: W, height: max(scroll.contentSize.height, CGFloat(rows) * (th + 10)))
+        ThemeRegistry.shared.prune()
     }
 }
-
-/// Une vue dont l'origine est en haut : la grille se remplit de haut en
-/// bas, comme on la lit.
-final class FlippedView: NSView {
-    override var isFlipped: Bool { true }
-}
-EOF_BUDHOME_SWIFT
+EOF_BUDHOMEHUBVIEW_SWIFT
 
 cat << 'EOF_BUDMAIL_SWIFT' > "$SRC_DIR/BudMail.swift"
 import Cocoa
@@ -19926,6 +20239,1195 @@ final class ScriptAgents {
 }
 EOF_BUDSCRIPTS_SWIFT
 
+cat << 'EOF_BUDSMARTHOME_SWIFT' > "$SRC_DIR/BudSmartHome.swift"
+import Cocoa
+import Network
+import CryptoKit
+import AuthenticationServices
+
+// ═══════════════════════════════════════════════════════════
+//  La maison, en direct
+//
+//  Plus de Raccourcis : BUD parle lui-même à chaque pont.
+//
+//    • Somfy TaHoma      API locale « Developer Mode », sur le
+//                        réseau de la maison, jeton Bearer,
+//                        certificat de l'autorité Overkiz.
+//    • Aqara (cloud)     Open API v3, région choisie — Chine
+//                        (open-cn) ou Europe (open-ger)… —,
+//                        requêtes signées MD5.
+//    • Caméra Aqara G3   flux RTSP local, activé dans Aqara
+//                        Home.
+//    • Netatmo Énergie   OAuth2 par ASWebAuthenticationSession,
+//                        homesdata / homestatus / consignes.
+//
+//  Ce qui est secret — jetons, clés, mots de passe, l'adresse
+//  RTSP qui contient l'identifiant de la caméra — vit dans le
+//  trousseau, jamais sur disque. Le reste — quels ponts, quelles
+//  pièces — dans `home-bridges.json`.
+//
+//  Chaque commande rend la vraie réponse de l'appareil ou du
+//  service ; BUDs passe au travail pendant, puis content ou
+//  déçu selon ce qui est revenu.
+// ═══════════════════════════════════════════════════════════
+
+// ─────────────────────────────────────────────────────────
+//  Le trousseau
+// ─────────────────────────────────────────────────────────
+
+enum KeychainHelper {
+    static let service = "fr.lahbib.bud.home"
+
+    @discardableResult
+    static func set(_ data: Data, account: String) -> Bool {
+        delete(account)
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            // Lisible seulement Mac déverrouillé, jamais synchronisé ailleurs.
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecValueData as String: data
+        ]
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func get(_ account: String) -> Data? {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
+        return out as? Data
+    }
+
+    static func delete(_ account: String) {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: service,
+                                kSecAttrAccount as String: account]
+        SecItemDelete(q as CFDictionary)
+    }
+
+    /// Les secrets d'un pont, en un seul élément JSON.
+    static func secrets(_ bridge: String) -> [String: String] {
+        guard let d = get("bridge." + bridge),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] else { return [:] }
+        return o
+    }
+    static func setSecrets(_ s: [String: String], for bridge: String) {
+        if let d = try? JSONSerialization.data(withJSONObject: s) { set(d, account: "bridge." + bridge) }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Le modèle
+// ─────────────────────────────────────────────────────────
+
+enum BridgeKind: String, Codable, CaseIterable {
+    case tahoma, aqara, aqaraG3, netatmo
+
+    var title: String {
+        switch self {
+        case .tahoma:  return "Somfy TaHoma"
+        case .aqara:   return "Hub Aqara"
+        case .aqaraG3: return "Caméra Aqara G3"
+        case .netatmo: return "Chauffage Netatmo"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .tahoma:  return "blinds.vertical.closed"
+        case .aqara:   return "sensor.tag.radiowaves.forward.fill"
+        case .aqaraG3: return "video.fill"
+        case .netatmo: return "thermometer"
+        }
+    }
+    /// Symboles présents dès macOS 12 : un symbole absent ne s'affiche pas.
+    var safeIcon: String {
+        switch self {
+        case .tahoma:  return "rectangle.split.3x1.fill"
+        case .aqara:   return "dot.radiowaves.left.and.right"
+        case .aqaraG3: return "video.fill"
+        case .netatmo: return "thermometer"
+        }
+    }
+}
+
+/// Un pont configuré. Rien de secret ici.
+struct BridgeConfig: Codable, Equatable {
+    var id: String
+    var kind: BridgeKind
+    var name: String
+    /// TaHoma : le code PIN de la box ; Aqara : la région (cn, ger…) ;
+    /// G3 : la pièce ; Netatmo : l'identifiant client.
+    var params: [String: String] = [:]
+}
+
+enum DeviceKind: String { case shutter, thermostat, camera, sensor, plug, contact, other }
+
+struct HomeDevice {
+    var id: String              // « pont:identifiant natif »
+    var bridgeID: String
+    var name: String
+    var room: String
+    var kind: DeviceKind
+    var position: Int? = nil    // volet : 0 fermé … 100 ouvert
+    var measured: Double? = nil
+    var setpoint: Double? = nil
+    var heating: Bool? = nil
+    var mode: String? = nil     // Netatmo : schedule, away, hg
+    var humidity: Double? = nil
+    var isOn: Bool? = nil
+    var isOpen: Bool? = nil
+    var battery: Int? = nil
+    var reachable = true
+    var outdoor = false
+    var native: [String: String] = [:]
+}
+
+enum HomeCommand {
+    case open, close, stop, my
+    case setPosition(Int)
+    case setpoint(Double)
+    case setMode(String)
+    case power(Bool)
+
+    var label: String {
+        switch self {
+        case .open: return "ouverture"
+        case .close: return "fermeture"
+        case .stop: return "arrêt"
+        case .my: return "position favorite"
+        case .setPosition(let p): return "ouverture à \(p) %"
+        case .setpoint(let t): return "consigne \(String(format: "%.1f", t))°"
+        case .setMode(let m): return "mode \(NetatmoHeatingProvider.modeLabel(m).lowercased())"
+        case .power(let on): return on ? "allumage" : "extinction"
+        }
+    }
+}
+
+struct HubError: Error { let message: String }
+
+protocol SmartHomeProvider: AnyObject {
+    var bridge: BridgeConfig { get set }
+    func refresh(_ done: @escaping (Result<[HomeDevice], HubError>) -> Void)
+    func perform(_ cmd: HomeCommand, on d: HomeDevice, _ done: @escaping (Result<String, HubError>) -> Void)
+}
+
+/// Une requête HTTP qui rend la vraie raison d'un échec, en français.
+func hubRequest(_ req: URLRequest, session: URLSession = .shared,
+                _ done: @escaping (Result<Any, HubError>) -> Void) {
+    session.dataTask(with: req) { data, resp, err in
+        if let e = err as NSError? {
+            let m: String
+            switch e.code {
+            case NSURLErrorNotConnectedToInternet: m = "pas de connexion"
+            case NSURLErrorTimedOut: m = "délai dépassé"
+            case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: m = "appareil introuvable sur le réseau"
+            case NSURLErrorCannotConnectToHost: m = "connexion refusée"
+            case NSURLErrorServerCertificateUntrusted, NSURLErrorSecureConnectionFailed,
+                 NSURLErrorServerCertificateHasUnknownRoot: m = "certificat refusé"
+            case NSURLErrorCancelled: m = "connexion refusée (certificat ou réseau)"
+            default: m = e.localizedDescription
+            }
+            return done(.failure(HubError(message: m)))
+        }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [:]
+        guard (200..<300).contains(code) else {
+            let detail = ((obj as? [String: Any])?["error"] as? [String: Any])?["message"] as? String
+                ?? (obj as? [String: Any])?["error"] as? String
+                ?? (obj as? [String: Any])?["errorCode"] as? String
+            let m = code == 401 || code == 403 ? "accès refusé (jeton ou droits)"
+                  : code == 429 ? "trop de requêtes, réessayez dans une minute"
+                  : "erreur \(code)" + (detail.map { " — \($0)" } ?? "")
+            return done(.failure(HubError(message: m)))
+        }
+        done(.success(obj))
+    }.resume()
+}
+
+func formBody(_ p: [String: String]) -> Data {
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-._~")
+    return p.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")" }
+        .joined(separator: "&").data(using: .utf8) ?? Data()
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Somfy TaHoma — API locale
+// ═══════════════════════════════════════════════════════════
+
+/// Fait confiance à la box, et à elle seule : le certificat doit descendre
+/// de l'autorité Overkiz et porter le nom de cette box, même quand on la
+/// joint par son adresse IP.
+final class OverkizTrust: NSObject, URLSessionDelegate {
+    let expectedHost: String
+    init(host: String) { expectedHost = host }
+
+    static let caURL = URL(string: "https://ca.overkiz.com/overkiz-root-ca-2048.crt")!
+    static var caFile: URL { budSupportDir.appendingPathComponent("overkiz-root-ca-2048.crt") }
+
+    /// L'autorité, téléchargée une fois depuis Overkiz en HTTPS — donc
+    /// vérifiée par le système —, puis gardée.
+    static func certificate() -> SecCertificate? {
+        var data = try? Data(contentsOf: caFile)
+        if data == nil {
+            let sem = DispatchSemaphore(value: 0)
+            URLSession.shared.dataTask(with: caURL) { d, r, _ in
+                if (r as? HTTPURLResponse)?.statusCode == 200, let d = d {
+                    data = d
+                    try? d.write(to: caFile, options: .atomic)
+                }
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 10)
+        }
+        guard var d = data else { return nil }
+        // Le fichier peut être en PEM : on en extrait le DER.
+        if let s = String(data: d, encoding: .utf8), s.contains("BEGIN CERTIFICATE") {
+            let b64 = s.components(separatedBy: "\n").filter { !$0.hasPrefix("-----") }.joined()
+            guard let der = Data(base64Encoded: b64) else { return nil }
+            d = der
+        }
+        return SecCertificateCreateWithData(nil, d as CFData)
+    }
+
+    func urlSession(_ s: URLSession, didReceive ch: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard ch.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = ch.protectionSpace.serverTrust, let ca = OverkizTrust.certificate() else {
+            return completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+        SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, expectedHost as CFString))
+        SecTrustSetAnchorCertificates(trust, [ca] as CFArray)
+        SecTrustSetAnchorCertificatesOnly(trust, true)
+        var err: CFError?
+        if SecTrustEvaluateWithError(trust, &err) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
+}
+
+final class TaHomaLocalProvider: SmartHomeProvider {
+    var bridge: BridgeConfig
+    private var session: URLSession
+
+    init(_ b: BridgeConfig) {
+        bridge = b
+        session = URLSession(configuration: .ephemeral, delegate: OverkizTrust(host: TaHomaLocalProvider.mdnsName(b)),
+                             delegateQueue: nil)
+    }
+
+    var pin: String { bridge.params["pin"] ?? "" }
+    static func mdnsName(_ b: BridgeConfig) -> String { "gateway-\(b.params["pin"] ?? "").local" }
+    /// L'adresse saisie à la main si le nom Bonjour ne se résout pas.
+    var host: String {
+        let h = (bridge.params["host"] ?? "").trimmingCharacters(in: .whitespaces)
+        return h.isEmpty ? TaHomaLocalProvider.mdnsName(bridge) : h
+    }
+
+    private func request(_ path: String, method: String = "GET", body: Any? = nil) -> URLRequest? {
+        guard let url = URL(string: "https://\(host):8443/enduser-mobile-web/1/enduserAPI/\(path)") else { return nil }
+        var r = URLRequest(url: url, timeoutInterval: 10)
+        r.httpMethod = method
+        r.setValue("Bearer \(KeychainHelper.secrets(bridge.id)["token"] ?? "")", forHTTPHeaderField: "Authorization")
+        if let b = body {
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try? JSONSerialization.data(withJSONObject: b)
+        }
+        return r
+    }
+
+    /// Cherche les box en Developer Mode sur le réseau local. Rend les codes
+    /// PIN annoncés dans leur enregistrement TXT.
+    static func discover(_ done: @escaping ([String]) -> Void) {
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_kizboxdev._tcp", domain: nil), using: .tcp)
+        var pins = Set<String>()
+        browser.browseResultsChangedHandler = { results, _ in
+            for r in results {
+                if case .bonjour(let txt) = r.metadata, let p = txt["gateway_pin"] { pins.insert(p) }
+            }
+        }
+        browser.start(queue: .main)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            browser.cancel()
+            done(Array(pins).sorted())
+        }
+    }
+
+    func refresh(_ done: @escaping (Result<[HomeDevice], HubError>) -> Void) {
+        guard !pin.isEmpty, KeychainHelper.secrets(bridge.id)["token"]?.isEmpty == false else {
+            return done(.failure(HubError(message: "PIN ou jeton manquant")))
+        }
+        guard let req = request("setup") else { return done(.failure(HubError(message: "adresse invalide"))) }
+        let bid = bridge.id
+        hubRequest(req, session: session) { r in
+            switch r {
+            case .failure(let e): done(.failure(e))
+            case .success(let obj):
+                guard let setup = obj as? [String: Any], let devs = setup["devices"] as? [[String: Any]] else {
+                    return done(.failure(HubError(message: "réponse inattendue de la box")))
+                }
+                // Les pièces de l'installation, telles que l'app TaHoma les nomme.
+                var places: [String: String] = [:]
+                func walk(_ p: [String: Any]) {
+                    if let oid = p["oid"] as? String, let label = p["label"] as? String { places[oid] = label }
+                    for sp in p["subPlaces"] as? [[String: Any]] ?? [] { walk(sp) }
+                }
+                if let root = setup["rootPlace"] as? [String: Any] { walk(root) }
+
+                var out: [HomeDevice] = []
+                for d in devs {
+                    guard let url = d["deviceURL"] as? String else { continue }
+                    let cmds = ((d["definition"] as? [String: Any])?["commands"] as? [[String: Any]] ?? [])
+                        .compactMap { $0["commandName"] as? String }
+                    // Un volet, un store, une porte : ce qui sait s'ouvrir.
+                    guard cmds.contains("open") || cmds.contains("setClosure") else { continue }
+                    let states = d["states"] as? [[String: Any]] ?? []
+                    func state(_ n: String) -> Any? { states.first { $0["name"] as? String == n }?["value"] }
+                    var dev = HomeDevice(id: "\(bid):\(url)", bridgeID: bid,
+                                         name: d["label"] as? String ?? "Volet",
+                                         room: (d["placeOID"] as? String).flatMap { places[$0] } ?? "Sans pièce",
+                                         kind: .shutter)
+                    if let c = (state("core:ClosureState") as? NSNumber)?.intValue { dev.position = 100 - c }
+                    else if let o = (state("core:OpenClosedState") as? String) { dev.position = o == "open" ? 100 : 0 }
+                    dev.reachable = (d["available"] as? Bool) ?? true
+                    dev.native = ["url": url, "cmds": cmds.joined(separator: ","),
+                                  "favorite": cmds.contains("my") ? "1" : "0"]
+                    out.append(dev)
+                }
+                done(.success(out))
+            }
+        }
+    }
+
+    func perform(_ cmd: HomeCommand, on d: HomeDevice, _ done: @escaping (Result<String, HubError>) -> Void) {
+        guard let url = d.native["url"] else { return done(.failure(HubError(message: "volet inconnu"))) }
+        let command: [String: Any]
+        switch cmd {
+        case .open:  command = ["name": "open", "parameters": []]
+        case .close: command = ["name": "close", "parameters": []]
+        case .stop:  command = ["name": "stop", "parameters": []]
+        case .my:    command = ["name": "my", "parameters": []]
+        // L'API compte en fermeture : 0 ouvert, 100 fermé.
+        case .setPosition(let p): command = ["name": "setClosure", "parameters": [100 - max(0, min(100, p))]]
+        default: return done(.failure(HubError(message: "commande impossible sur un volet")))
+        }
+        let body: [String: Any] = ["label": "BUD", "actions": [["deviceURL": url, "commands": [command]]]]
+        guard let req = request("exec/apply", method: "POST", body: body) else {
+            return done(.failure(HubError(message: "adresse invalide")))
+        }
+        hubRequest(req, session: session) { r in
+            switch r {
+            case .failure(let e): done(.failure(e))
+            case .success(let o):
+                // La box rend l'identifiant de l'exécution : la commande est
+                // acceptée et part vers le moteur radio.
+                let exec = (o as? [String: Any])?["execId"] as? String
+                done(exec != nil ? .success("commande acceptée par la box")
+                                 : .failure(HubError(message: "la box n'a pas pris la commande")))
+            }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Aqara — Open API, région au choix
+// ═══════════════════════════════════════════════════════════
+
+final class AqaraProvider: SmartHomeProvider {
+    var bridge: BridgeConfig
+    init(_ b: BridgeConfig) { bridge = b }
+
+    static let regions: [(code: String, label: String, host: String)] = [
+        ("cn", "Chine — open-cn.aqara.com", "open-cn.aqara.com"),
+        ("ger", "Europe — open-ger.aqara.com", "open-ger.aqara.com"),
+        ("usa", "États-Unis — open-usa.aqara.com", "open-usa.aqara.com"),
+        ("kr", "Corée — open-kr.aqara.com", "open-kr.aqara.com"),
+        ("ru", "Russie — open-ru.aqara.com", "open-ru.aqara.com"),
+        ("sg", "Singapour — open-sg.aqara.com", "open-sg.aqara.com")
+    ]
+    var host: String {
+        let code = bridge.params["region"] ?? "cn"
+        return AqaraProvider.regions.first { $0.code == code }?.host ?? "open-cn.aqara.com"
+    }
+
+    // Les ressources lues. Les identifiants sont ceux de la documentation
+    // Aqara ; les valeurs de température et d'humidité arrivent en
+    // centièmes.
+    static let rTemp = "0.1.85", rHumidity = "0.2.85", rContact = "3.1.85", rPlug = "4.1.85", rBattery = "8.0.2001"
+
+    /// Une requête signée : MD5 de « Accesstoken=…&Appid=…&Keyid=…&Nonce=…&Time=… »
+    /// suivi de la clé d'application, le tout en minuscules.
+    func call(_ intent: String, _ data: Any, auth: Bool = true,
+              _ done: @escaping (Result<Any, HubError>) -> Void) {
+        let sec = KeychainHelper.secrets(bridge.id)
+        let appId = bridge.params["appId"] ?? "", keyId = bridge.params["keyId"] ?? "", appKey = sec["appKey"] ?? ""
+        guard !appId.isEmpty, !keyId.isEmpty, !appKey.isEmpty else {
+            return done(.failure(HubError(message: "Appid, Keyid ou AppKey manquant")))
+        }
+        let token = auth ? (sec["accessToken"] ?? "") : ""
+        let nonce = String((0..<16).map { _ in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".randomElement()! })
+        let time = String(Int64(Date().timeIntervalSince1970 * 1000))
+        var base = "Appid=\(appId)&Keyid=\(keyId)&Nonce=\(nonce)&Time=\(time)"
+        if !token.isEmpty { base = "Accesstoken=\(token)&" + base }
+        let sign = Insecure.MD5.hash(data: Data((base + appKey).lowercased().utf8))
+            .map { String(format: "%02x", $0) }.joined()
+
+        guard let url = URL(string: "https://\(host)/v3.0/open/api") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(appId, forHTTPHeaderField: "Appid")
+        req.setValue(keyId, forHTTPHeaderField: "Keyid")
+        req.setValue(nonce, forHTTPHeaderField: "Nonce")
+        req.setValue(time, forHTTPHeaderField: "Time")
+        req.setValue(sign, forHTTPHeaderField: "Sign")
+        req.setValue("en", forHTTPHeaderField: "Lang")
+        if !token.isEmpty { req.setValue(token, forHTTPHeaderField: "Accesstoken") }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["intent": intent, "data": data])
+
+        hubRequest(req) { [weak self] r in
+            switch r {
+            case .failure(let e): done(.failure(e))
+            case .success(let o):
+                let j = o as? [String: Any] ?? [:]
+                let code = (j["code"] as? NSNumber)?.intValue ?? -1
+                if code == 0 { return done(.success(j["result"] ?? [:])) }
+                // Jeton expiré : on le renouvelle une fois, puis on rejoue.
+                if code == 108, auth, let s = self {
+                    return s.refreshToken { ok in
+                        if ok { s.call(intent, data, auth: auth, done) }
+                        else { done(.failure(HubError(message: "jeton Aqara expiré : reconnectez le pont"))) }
+                    }
+                }
+                let msg = (j["message"] as? String) ?? "code \(code)"
+                done(.failure(HubError(message: code == 106 ? "signature refusée (clés ou projet non validé)" : "Aqara : \(msg)")))
+            }
+        }
+    }
+
+    /// Envoie le code de vérification au compte Aqara (e-mail ou téléphone).
+    func requestCode(account: String, _ done: @escaping (Result<Void, HubError>) -> Void) {
+        call("config.auth.getAuthCode", ["account": account, "accountType": 0, "accessTokenValidity": "7d"], auth: false) {
+            done($0.map { _ in () })
+        }
+    }
+
+    /// Échange le code contre les jetons, rangés au trousseau.
+    func confirm(account: String, code: String, _ done: @escaping (Result<Void, HubError>) -> Void) {
+        call("config.auth.getToken", ["authCode": code, "account": account, "accountType": 0], auth: false) { [weak self] r in
+            guard let s = self else { return }
+            switch r {
+            case .failure(let e): done(.failure(e))
+            case .success(let o):
+                guard let j = o as? [String: Any], let at = j["accessToken"] as? String else {
+                    return done(.failure(HubError(message: "réponse sans jeton")))
+                }
+                var sec = KeychainHelper.secrets(s.bridge.id)
+                sec["accessToken"] = at
+                sec["refreshToken"] = j["refreshToken"] as? String ?? ""
+                KeychainHelper.setSecrets(sec, for: s.bridge.id)
+                done(.success(()))
+            }
+        }
+    }
+
+    private func refreshToken(_ done: @escaping (Bool) -> Void) {
+        let sec = KeychainHelper.secrets(bridge.id)
+        guard let rt = sec["refreshToken"], !rt.isEmpty else { return done(false) }
+        call("config.auth.refreshToken", ["refreshToken": rt], auth: false) { [weak self] r in
+            guard let s = self, case .success(let o) = r, let j = o as? [String: Any],
+                  let at = j["accessToken"] as? String else { return done(false) }
+            var sec = KeychainHelper.secrets(s.bridge.id)
+            sec["accessToken"] = at
+            if let n = j["refreshToken"] as? String { sec["refreshToken"] = n }
+            KeychainHelper.setSecrets(sec, for: s.bridge.id)
+            done(true)
+        }
+    }
+
+    func refresh(_ done: @escaping (Result<[HomeDevice], HubError>) -> Void) {
+        let bid = bridge.id
+        // 1. Les pièces, 2. les appareils, 3. leurs valeurs — en trois appels.
+        call("query.position.info", ["pageNum": 1, "pageSize": 100]) { [weak self] pr in
+            guard let s = self else { return }
+            var rooms: [String: String] = [:]
+            if case .success(let o) = pr {
+                for p in ((o as? [String: Any])?["data"] as? [[String: Any]] ?? []) {
+                    if let id = p["positionId"] as? String, let n = p["positionName"] as? String { rooms[id] = n }
+                }
+            }
+            s.call("query.device.info", ["pageNum": 1, "pageSize": 100]) { dr in
+                switch dr {
+                case .failure(let e): done(.failure(e))
+                case .success(let o):
+                    let list = (o as? [String: Any])?["data"] as? [[String: Any]] ?? []
+                    var devs: [HomeDevice] = list.compactMap { d in
+                        guard let did = d["did"] as? String else { return nil }
+                        let model = (d["model"] as? String ?? "").lowercased()
+                        var h = HomeDevice(id: "\(bid):\(did)", bridgeID: bid,
+                                           name: d["deviceName"] as? String ?? model,
+                                           room: (d["positionId"] as? String).flatMap { rooms[$0] } ?? "Sans pièce",
+                                           kind: model.contains("camera") ? .camera : .other)
+                        h.reachable = ((d["state"] as? NSNumber)?.intValue ?? 1) == 1
+                        h.native = ["did": did, "model": model]
+                        return h
+                    }
+                    guard !devs.isEmpty else { return done(.success([])) }
+                    let res = devs.map { ["subjectId": $0.native["did"]!] }
+                    s.call("query.resource.value", ["resources": res]) { vr in
+                        if case .success(let vo) = vr {
+                            for v in vo as? [[String: Any]] ?? [] {
+                                guard let sid = v["subjectId"] as? String, let rid = v["resourceId"] as? String,
+                                      let raw = v["value"] as? String, let i = devs.firstIndex(where: { $0.native["did"] == sid })
+                                else { continue }
+                                let n = Double(raw)
+                                switch rid {
+                                case AqaraProvider.rTemp:     devs[i].measured = n.map { $0 / 100 }
+                                case AqaraProvider.rHumidity: devs[i].humidity = n.map { $0 / 100 }
+                                case AqaraProvider.rContact:  devs[i].isOpen = raw == "1"
+                                case AqaraProvider.rPlug:     devs[i].isOn = raw == "1"
+                                case AqaraProvider.rBattery:  devs[i].battery = n.map { Int($0) }
+                                default: break
+                                }
+                            }
+                        }
+                        for i in devs.indices where devs[i].kind == .other {
+                            if devs[i].isOn != nil { devs[i].kind = .plug }
+                            else if devs[i].isOpen != nil { devs[i].kind = .contact }
+                            else if devs[i].measured != nil || devs[i].humidity != nil { devs[i].kind = .sensor }
+                        }
+                        // Ce qui n'expose aucune ressource connue n'a pas de
+                        // tuile : mieux vaut rien qu'une tuile muette.
+                        done(.success(devs.filter { $0.kind != .other }))
+                    }
+                }
+            }
+        }
+    }
+
+    func perform(_ cmd: HomeCommand, on d: HomeDevice, _ done: @escaping (Result<String, HubError>) -> Void) {
+        guard case .power(let on) = cmd, let did = d.native["did"] else {
+            return done(.failure(HubError(message: "commande impossible sur cet appareil")))
+        }
+        call("write.resource.device", [["subjectId": did, "resources": [["resourceId": AqaraProvider.rPlug, "value": on ? "1" : "0"]]]]) {
+            done($0.map { _ in on ? "allumé" : "éteint" })
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Caméra Aqara G3 — flux RTSP local
+//
+//  macOS ne sait pas lire le RTSP : ni AVFoundation ni WebKit.
+//  BUD ne livre pas de décodeur tiers. Il vérifie donc que la
+//  caméra répond sur le réseau, prend une image avec ffmpeg
+//  s'il est installé, et ouvre le flux dans VLC ou IINA s'ils
+//  le sont. Sinon, il le dit.
+// ═══════════════════════════════════════════════════════════
+
+final class AqaraG3Provider: SmartHomeProvider {
+    var bridge: BridgeConfig
+    init(_ b: BridgeConfig) { bridge = b }
+
+    var rtsp: String { KeychainHelper.secrets(bridge.id)["rtsp"] ?? "" }
+
+    static var ffmpeg: String? {
+        ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+    static var player: URL? {
+        ["org.videolan.vlc", "com.colliderli.iina"].lazy
+            .compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.first
+    }
+
+    /// La caméra répond-elle sur son port RTSP ?
+    static func probe(_ rtsp: String, _ done: @escaping (Bool) -> Void) {
+        guard let u = URL(string: rtsp), let h = u.host else { return done(false) }
+        let c = NWConnection(host: NWEndpoint.Host(h), port: NWEndpoint.Port(rawValue: UInt16(u.port ?? 554)) ?? 554, using: .tcp)
+        var answered = false
+        c.stateUpdateHandler = { st in
+            switch st {
+            case .ready: if !answered { answered = true; c.cancel(); done(true) }
+            case .failed, .waiting: if !answered { answered = true; c.cancel(); done(false) }
+            default: break
+            }
+        }
+        c.start(queue: .global())
+        DispatchQueue.global().asyncAfter(deadline: .now() + 4) {
+            if !answered { answered = true; c.cancel(); done(false) }
+        }
+    }
+
+    func refresh(_ done: @escaping (Result<[HomeDevice], HubError>) -> Void) {
+        guard !rtsp.isEmpty else { return done(.failure(HubError(message: "adresse RTSP manquante"))) }
+        let b = bridge
+        AqaraG3Provider.probe(rtsp) { ok in
+            var d = HomeDevice(id: "\(b.id):cam", bridgeID: b.id, name: b.name,
+                               room: b.params["room"] ?? "Sans pièce", kind: .camera)
+            d.reachable = ok
+            done(.success([d]))
+        }
+    }
+
+    /// Une image du flux, par ffmpeg. Le flux est lu en TCP, une seule image.
+    func snapshot(_ done: @escaping (Result<NSImage, HubError>) -> Void) {
+        guard let ff = AqaraG3Provider.ffmpeg else {
+            return done(.failure(HubError(message: "aperçu indisponible : installez ffmpeg (brew install ffmpeg)")))
+        }
+        let url = rtsp
+        DispatchQueue.global(qos: .userInitiated).async {
+            let out = FileManager.default.temporaryDirectory.appendingPathComponent("bud-g3-\(UUID().uuidString).jpg")
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: ff)
+            p.arguments = ["-loglevel", "error", "-rtsp_transport", "tcp", "-y", "-i", url,
+                           "-frames:v", "1", "-q:v", "4", out.path]
+            p.standardOutput = FileHandle.nullDevice
+            let err = Pipe()
+            p.standardError = err
+            do { try p.run() } catch { return done(.failure(HubError(message: "ffmpeg ne démarre pas"))) }
+            let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: killer)
+            p.waitUntilExit()
+            killer.cancel()
+            defer { try? FileManager.default.removeItem(at: out) }
+            if let img = NSImage(contentsOf: out) { return done(.success(img)) }
+            let e = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            done(.failure(HubError(message: e.lowercased().contains("401") ? "identifiants RTSP refusés"
+                                            : (p.terminationReason == .uncaughtSignal ? "la caméra ne répond pas" : "flux illisible"))))
+        }
+    }
+
+    func openStream() -> String? {
+        guard let app = AqaraG3Provider.player, let u = URL(string: rtsp) else {
+            return "Ni VLC ni IINA ne sont installés : macOS ne lit pas le RTSP seul."
+        }
+        NSWorkspace.shared.open([u], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+        return nil
+    }
+
+    func perform(_ cmd: HomeCommand, on d: HomeDevice, _ done: @escaping (Result<String, HubError>) -> Void) {
+        done(.failure(HubError(message: "la caméra se commande depuis Aqara Home")))
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Netatmo Énergie — OAuth2
+// ═══════════════════════════════════════════════════════════
+
+final class NetatmoHeatingProvider: NSObject, SmartHomeProvider, ASWebAuthenticationPresentationContextProviding {
+    var bridge: BridgeConfig
+    init(_ b: BridgeConfig) { bridge = b }
+
+    static let api = "https://api.netatmo.com"
+    static let defaultRedirect = "budpremium://netatmo"
+    private var auth: ASWebAuthenticationSession?
+
+    static func modeLabel(_ m: String) -> String {
+        switch m {
+        case "schedule": return "Planning"
+        case "away": return "Absent"
+        case "hg": return "Hors-gel"
+        case "manual": return "Manuel"
+        case "off": return "Arrêt"
+        case "max": return "Max"
+        default: return m
+        }
+    }
+
+    var clientId: String { bridge.params["clientId"] ?? "" }
+    var redirect: String { bridge.params["redirect"].flatMap { $0.isEmpty ? nil : $0 } ?? NetatmoHeatingProvider.defaultRedirect }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        NSApp.keyWindow ?? NSApp.windows.first ?? NSWindow()
+    }
+
+    /// La page de connexion Netatmo s'ouvre dans une fenêtre du système ;
+    /// BUD ne voit jamais le mot de passe, seulement le code de retour.
+    func connect(_ done: @escaping (Result<Void, HubError>) -> Void) {
+        let secret = KeychainHelper.secrets(bridge.id)["clientSecret"] ?? ""
+        guard !clientId.isEmpty, !secret.isEmpty else {
+            return done(.failure(HubError(message: "identifiant ou secret client manquant")))
+        }
+        let state = UUID().uuidString
+        var c = URLComponents(string: "\(NetatmoHeatingProvider.api)/oauth2/authorize")!
+        c.queryItems = [URLQueryItem(name: "client_id", value: clientId),
+                        URLQueryItem(name: "redirect_uri", value: redirect),
+                        URLQueryItem(name: "scope", value: "read_thermostat write_thermostat"),
+                        URLQueryItem(name: "state", value: state)]
+        guard let url = c.url, let scheme = URL(string: redirect)?.scheme else {
+            return done(.failure(HubError(message: "adresse de retour invalide")))
+        }
+        let s = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme) { [weak self] cb, err in
+            guard let me = self else { return }
+            if let e = err as? ASWebAuthenticationSessionError, e.code == .canceledLogin {
+                return done(.failure(HubError(message: "connexion annulée")))
+            }
+            guard let cb = cb, let q = URLComponents(url: cb, resolvingAgainstBaseURL: false)?.queryItems,
+                  q.first(where: { $0.name == "state" })?.value == state,
+                  let code = q.first(where: { $0.name == "code" })?.value else {
+                let why = URLComponents(url: cb ?? url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first { $0.name == "error" }?.value
+                return done(.failure(HubError(message: why.map { "Netatmo : \($0)" } ?? "pas de code de retour")))
+            }
+            me.token(["grant_type": "authorization_code", "client_id": me.clientId, "client_secret": secret,
+                      "code": code, "redirect_uri": me.redirect, "scope": "read_thermostat write_thermostat"], done)
+        }
+        s.presentationContextProvider = self
+        auth = s
+        if !s.start() { done(.failure(HubError(message: "fenêtre de connexion impossible"))) }
+    }
+
+    private func token(_ p: [String: String], _ done: @escaping (Result<Void, HubError>) -> Void) {
+        var req = URLRequest(url: URL(string: "\(NetatmoHeatingProvider.api)/oauth2/token")!, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = formBody(p)
+        let bid = bridge.id
+        hubRequest(req) { r in
+            switch r {
+            case .failure(let e): done(.failure(e))
+            case .success(let o):
+                guard let j = o as? [String: Any], let at = j["access_token"] as? String else {
+                    return done(.failure(HubError(message: "réponse sans jeton")))
+                }
+                var sec = KeychainHelper.secrets(bid)
+                sec["accessToken"] = at
+                if let rt = j["refresh_token"] as? String { sec["refreshToken"] = rt }
+                let exp = (j["expires_in"] as? NSNumber)?.doubleValue ?? 10_800
+                sec["expiry"] = String(Date().timeIntervalSince1970 + exp - 60)
+                KeychainHelper.setSecrets(sec, for: bid)
+                done(.success(()))
+            }
+        }
+    }
+
+    /// Un jeton valide : celui qu'on a, ou un renouvelé.
+    private func withToken(_ go: @escaping (Result<String, HubError>) -> Void) {
+        let sec = KeychainHelper.secrets(bridge.id)
+        if let at = sec["accessToken"], let e = Double(sec["expiry"] ?? ""), Date().timeIntervalSince1970 < e {
+            return go(.success(at))
+        }
+        guard let rt = sec["refreshToken"], let cs = sec["clientSecret"] else {
+            return go(.failure(HubError(message: "connexion Netatmo à refaire")))
+        }
+        token(["grant_type": "refresh_token", "refresh_token": rt, "client_id": clientId, "client_secret": cs]) { [weak self] r in
+            guard let s = self else { return }
+            switch r {
+            case .failure: go(.failure(HubError(message: "jeton Netatmo refusé : reconnectez le pont")))
+            case .success: go(.success(KeychainHelper.secrets(s.bridge.id)["accessToken"] ?? ""))
+            }
+        }
+    }
+
+    private func api(_ path: String, query: [String: String] = [:], form: [String: String]? = nil,
+                     _ done: @escaping (Result<[String: Any], HubError>) -> Void) {
+        withToken { t in
+            switch t {
+            case .failure(let e): done(.failure(e))
+            case .success(let token):
+                var c = URLComponents(string: "\(NetatmoHeatingProvider.api)/api/\(path)")!
+                if !query.isEmpty { c.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) } }
+                var req = URLRequest(url: c.url!, timeoutInterval: 12)
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                if let f = form {
+                    req.httpMethod = "POST"
+                    req.setValue("application/x-www-form-urlencoded;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = formBody(f)
+                }
+                hubRequest(req) { r in
+                    switch r {
+                    case .failure(let e): done(.failure(e))
+                    case .success(let o):
+                        let j = o as? [String: Any] ?? [:]
+                        if (j["status"] as? String) == "ok" || j["body"] != nil { done(.success(j)) }
+                        else { done(.failure(HubError(message: "Netatmo n'a pas confirmé"))) }
+                    }
+                }
+            }
+        }
+    }
+
+    func refresh(_ done: @escaping (Result<[HomeDevice], HubError>) -> Void) {
+        let bid = bridge.id
+        api("homesdata") { [weak self] r in
+            guard let s = self else { return }
+            switch r {
+            case .failure(let e): done(.failure(e))
+            case .success(let j):
+                let homes = (j["body"] as? [String: Any])?["homes"] as? [[String: Any]] ?? []
+                guard !homes.isEmpty else { return done(.success([])) }
+                var all: [HomeDevice] = []
+                let group = DispatchGroup()
+                var failure: HubError?
+                let lock = NSLock()
+                for h in homes {
+                    guard let hid = h["id"] as? String else { continue }
+                    let names = Dictionary((h["rooms"] as? [[String: Any]] ?? []).compactMap { r -> (String, String)? in
+                        guard let id = r["id"] as? String else { return nil }
+                        return (id, r["name"] as? String ?? "Pièce")
+                    }, uniquingKeysWith: { a, _ in a })
+                    let mode = h["therm_mode"] as? String ?? "schedule"
+                    group.enter()
+                    s.api("homestatus", query: ["home_id": hid]) { sr in
+                        defer { group.leave() }
+                        switch sr {
+                        case .failure(let e): lock.lock(); failure = e; lock.unlock()
+                        case .success(let sj):
+                            let rooms = ((sj["body"] as? [String: Any])?["home"] as? [String: Any])?["rooms"] as? [[String: Any]] ?? []
+                            var out: [HomeDevice] = []
+                            for room in rooms {
+                                // Une pièce sans mesure n'a pas de thermostat.
+                                guard let rid = room["id"] as? String,
+                                      let t = (room["therm_measured_temperature"] as? NSNumber)?.doubleValue else { continue }
+                                let name = names[rid] ?? "Pièce"
+                                var d = HomeDevice(id: "\(bid):\(hid):\(rid)", bridgeID: bid, name: "Chauffage \(name)",
+                                                   room: name, kind: .thermostat)
+                                d.measured = t
+                                d.setpoint = (room["therm_setpoint_temperature"] as? NSNumber)?.doubleValue
+                                d.heating = ((room["heating_power_request"] as? NSNumber)?.intValue ?? 0) > 0
+                                d.mode = mode
+                                d.reachable = (room["reachable"] as? Bool) ?? true
+                                d.native = ["home": hid, "room": rid, "roomMode": room["therm_setpoint_mode"] as? String ?? ""]
+                                out.append(d)
+                            }
+                            lock.lock(); all += out; lock.unlock()
+                        }
+                    }
+                }
+                group.notify(queue: .global()) {
+                    if all.isEmpty, let f = failure { done(.failure(f)) } else { done(.success(all)) }
+                }
+            }
+        }
+    }
+
+    func perform(_ cmd: HomeCommand, on d: HomeDevice, _ done: @escaping (Result<String, HubError>) -> Void) {
+        guard let hid = d.native["home"], let rid = d.native["room"] else {
+            return done(.failure(HubError(message: "pièce inconnue")))
+        }
+        switch cmd {
+        case .setpoint(let t):
+            let v = (max(7, min(30, t)) * 2).rounded() / 2
+            api("setroomthermpoint", form: ["home_id": hid, "room_id": rid, "mode": "manual",
+                                             "temp": String(format: "%.1f", v)]) {
+                done($0.map { _ in "consigne \(String(format: "%.1f", v))° acceptée" })
+            }
+        case .setMode(let m):
+            api("setthermmode", form: ["home_id": hid, "mode": m]) {
+                done($0.map { _ in "mode \(NetatmoHeatingProvider.modeLabel(m)) accepté" })
+            }
+        default:
+            done(.failure(HubError(message: "commande impossible sur un chauffage")))
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Le hub
+// ═══════════════════════════════════════════════════════════
+
+struct HomeScene {
+    let id: String
+    let title: String
+    let icon: String
+    let steps: [(String, HomeCommand)]   // identifiant d'appareil, commande
+}
+
+final class SmartHomeHub {
+    static let shared = SmartHomeHub()
+
+    private(set) var bridges: [BridgeConfig] = []
+    private(set) var providers: [String: SmartHomeProvider] = [:]
+    private(set) var devices: [HomeDevice] = []
+    private(set) var errors: [String: String] = [:]
+    private(set) var lastRefresh: Date?
+    private(set) var refreshing = false
+    /// Pièces et capteurs extérieurs choisis à la main, par appareil.
+    private var roomOverride: [String: String] = [:]
+    private var outdoorIDs = Set<String>()
+
+    var onChange: (() -> Void)?
+    var onMood: ((BudExpression, TimeInterval) -> Void)?
+    var onStatus: ((String) -> Void)?
+
+    private let file = budSupportDir.appendingPathComponent("home-bridges.json")
+    private struct Saved: Codable {
+        var bridges: [BridgeConfig]
+        var rooms: [String: String]
+        var outdoor: [String]
+    }
+
+    private init() {
+        if let d = try? Data(contentsOf: file), let s = try? JSONDecoder().decode(Saved.self, from: d) {
+            bridges = s.bridges
+            roomOverride = s.rooms
+            outdoorIDs = Set(s.outdoor)
+        }
+        bridges.forEach { providers[$0.id] = SmartHomeHub.make($0) }
+    }
+
+    private func save() {
+        let s = Saved(bridges: bridges, rooms: roomOverride, outdoor: Array(outdoorIDs))
+        if let d = try? JSONEncoder().encode(s) { try? d.write(to: file, options: .atomic) }
+    }
+
+    static func make(_ b: BridgeConfig) -> SmartHomeProvider {
+        switch b.kind {
+        case .tahoma:  return TaHomaLocalProvider(b)
+        case .aqara:   return AqaraProvider(b)
+        case .aqaraG3: return AqaraG3Provider(b)
+        case .netatmo: return NetatmoHeatingProvider(b)
+        }
+    }
+
+    func provider(_ id: String) -> SmartHomeProvider? { providers[id] }
+
+    /// Ajoute ou remplace un pont, et range ses secrets au trousseau.
+    func upsert(_ b: BridgeConfig, secrets: [String: String]) {
+        var merged = KeychainHelper.secrets(b.id)
+        for (k, v) in secrets where !v.isEmpty { merged[k] = v }
+        KeychainHelper.setSecrets(merged, for: b.id)
+        if let i = bridges.firstIndex(where: { $0.id == b.id }) { bridges[i] = b } else { bridges.append(b) }
+        if let p = providers[b.id] { p.bridge = b } else { providers[b.id] = SmartHomeHub.make(b) }
+        save()
+        refresh()
+    }
+
+    func remove(_ id: String) {
+        bridges.removeAll { $0.id == id }
+        providers[id] = nil
+        devices.removeAll { $0.bridgeID == id }
+        errors[id] = nil
+        KeychainHelper.delete("bridge." + id)
+        save()
+        onChange?()
+    }
+
+    func setRoom(_ room: String, for id: String) {
+        roomOverride[id] = room.isEmpty ? nil : room
+        save()
+        apply()
+    }
+
+    func toggleOutdoor(_ id: String) {
+        if outdoorIDs.contains(id) { outdoorIDs.remove(id) } else { outdoorIDs.insert(id) }
+        save()
+        apply()
+    }
+
+    private var raw: [String: [HomeDevice]] = [:]
+
+    private func apply() {
+        devices = bridges.flatMap { raw[$0.id] ?? [] }.map { d in
+            var d = d
+            if let r = roomOverride[d.id] { d.room = r }
+            d.outdoor = outdoorIDs.contains(d.id)
+                || ["exterieur", "extérieur", "jardin", "balcon", "terrasse", "dehors"].contains { d.room.lowercased().contains($0) }
+            return d
+        }
+        onChange?()
+    }
+
+    var rooms: [String] {
+        var seen = Set<String>()
+        return devices.map { $0.room }.filter { seen.insert($0).inserted }.sorted()
+    }
+
+    /// Relève tous les ponts, en parallèle. Chaque pont garde sa propre
+    /// erreur : un Netatmo injoignable n'efface pas les volets.
+    func refresh(_ done: (() -> Void)? = nil) {
+        guard !refreshing else { done?(); return }
+        refreshing = true
+        onChange?()
+        let group = DispatchGroup()
+        for b in bridges {
+            guard let p = providers[b.id] else { continue }
+            group.enter()
+            p.refresh { [weak self] r in
+                DispatchQueue.main.async {
+                    switch r {
+                    case .success(let list): self?.raw[b.id] = list; self?.errors[b.id] = nil
+                    case .failure(let e): self?.errors[b.id] = e.message
+                    }
+                    group.leave()
+                }
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            self?.refreshing = false
+            self?.lastRefresh = Date()
+            self?.apply()
+            done?()
+        }
+    }
+
+    /// Une commande, avec BUDs au travail pendant, puis la vraie réponse.
+    func run(_ cmd: HomeCommand, on id: String, quiet: Bool = false,
+             _ done: ((Result<String, HubError>) -> Void)? = nil) {
+        guard let d = devices.first(where: { $0.id == id }), let p = providers[d.bridgeID] else {
+            done?(.failure(HubError(message: "appareil introuvable")))
+            return
+        }
+        if !quiet { onMood?(.working, 30) }
+        p.perform(cmd, on: d) { [weak self] r in
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                switch r {
+                case .success(let m):
+                    if !quiet { s.onMood?(.happy, 2.5); s.onStatus?("\(d.name) : \(m)") }
+                case .failure(let e):
+                    if !quiet { s.onMood?(.sad, 4); s.onStatus?("\(d.name) : \(e.message)") }
+                }
+                done?(r)
+                // L'état réel, relu après que l'appareil a bougé.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { s.refresh() }
+            }
+        }
+    }
+
+    // ── Les scènes ──
+    //  Composées à partir de ce qui est réellement installé : une scène qui
+    //  n'aurait rien à faire n'est pas proposée.
+
+    var scenes: [HomeScene] {
+        let shutters = devices.filter { $0.kind == .shutter }
+        let heat = devices.filter { $0.kind == .thermostat }
+        var homes: [String: String] = [:]   // une commande de mode par maison Netatmo
+        for h in heat { if let home = h.native["home"], homes[home] == nil { homes[home] = h.id } }
+        var out: [HomeScene] = []
+        let away = shutters.map { ($0.id, HomeCommand.close) } + homes.values.map { ($0, HomeCommand.setMode("away")) }
+        if !away.isEmpty { out.append(HomeScene(id: "away", title: "Départ", icon: "figure.walk", steps: away)) }
+        let back = shutters.map { ($0.id, HomeCommand.open) } + homes.values.map { ($0, HomeCommand.setMode("schedule")) }
+        if !back.isEmpty { out.append(HomeScene(id: "back", title: "Retour", icon: "house.fill", steps: back)) }
+        if !shutters.isEmpty {
+            out.append(HomeScene(id: "night", title: "Nuit", icon: "moon.fill", steps: shutters.map { ($0.id, HomeCommand.close) }))
+        }
+        if !homes.isEmpty {
+            out.append(HomeScene(id: "frost", title: "Hors-gel", icon: "snowflake", steps: homes.values.map { ($0, HomeCommand.setMode("hg")) }))
+        }
+        return out
+    }
+
+    /// Joue une scène, étape par étape, et rend le compte réel.
+    func play(_ scene: HomeScene, _ done: @escaping (String, Bool) -> Void) {
+        onMood?(.working, 60)
+        let group = DispatchGroup()
+        var ok = 0, failed: [String] = []
+        for (id, cmd) in scene.steps {
+            group.enter()
+            run(cmd, on: id, quiet: true) { r in
+                if case .failure(let e) = r {
+                    failed.append("\(self.devices.first { $0.id == id }?.name ?? id) : \(e.message)")
+                } else { ok += 1 }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            let line = failed.isEmpty ? "« \(scene.title) » : \(ok) commande\(ok > 1 ? "s" : "") acceptée\(ok > 1 ? "s" : "")."
+                : "« \(scene.title) » : \(ok) réussie\(ok > 1 ? "s" : ""), \(failed.count) échec\(failed.count > 1 ? "s" : "") — \(failed[0])"
+            self?.onMood?(failed.isEmpty ? .happy : (ok == 0 ? .sad : .dizzy), 3.5)
+            self?.onStatus?(line)
+            done(line, failed.isEmpty)
+        }
+    }
+
+    /// La mesure d'un capteur dehors, pour la carte météo.
+    var outdoorTemperature: (temp: Double, source: String)? {
+        guard let d = devices.first(where: { $0.outdoor && $0.measured != nil && $0.kind != .thermostat }) else { return nil }
+        return (d.measured!, d.name)
+    }
+
+    // ── Le chat ──
+    //  Des tournures simples et précises : « ferme les volets du salon »,
+    //  « volets à 40 », « chauffage à 20 », « mode absent », « départ »,
+    //  « allume la prise ». Ce qui ne correspond à rien rend nil, et la
+    //  phrase continue son chemin dans le chat.
+
+    func handle(_ phrase: String, late: @escaping (String) -> Void) -> String? {
+        guard !devices.isEmpty else { return nil }
+        let t = BudToolManager.normalize(phrase)
+        let words = Set(t.split(separator: " ").map(String.init))
+        func has(_ any: [String]) -> Bool { any.contains { t.contains($0) } }
+        let number = t.split(separator: " ").compactMap { Double($0.replacingOccurrences(of: ",", with: ".")) }.first
+        let room = rooms.first { r in
+            let n = BudToolManager.normalize(r)
+            return !n.isEmpty && t.contains(n)
+        }
+        func inRoom(_ d: HomeDevice) -> Bool { room == nil || d.room == room }
+
+        for sc in scenes where words.contains(BudToolManager.normalize(sc.title)) || (sc.id == "away" && has(["je pars"])) || (sc.id == "back" && has(["je rentre"])) {
+            play(sc) { line, _ in late(line) }
+            return "Je lance « \(sc.title) »…"
+        }
+
+        if has(["volet", "store"]) {
+            let targets = devices.filter { $0.kind == .shutter && inRoom($0) }
+            guard !targets.isEmpty else { return "Aucun volet\(room.map { " dans « \($0) »" } ?? "")." }
+            let cmd: HomeCommand
+            if let n = number { cmd = .setPosition(Int(n)) }
+            else if has(["ferme", "baisse", "descend"]) { cmd = .close }
+            else if has(["ouvre", "monte", "leve"]) { cmd = .open }
+            else if has(["stop", "arrete"]) { cmd = .stop }
+            else { return nil }
+            return fanOut(cmd, targets, late)
+        }
+
+        if has(["chauffage", "thermostat", "degre", "consigne"]) || has(["mode absent", "hors gel", "planning"]) {
+            let targets = devices.filter { $0.kind == .thermostat && inRoom($0) }
+            guard !targets.isEmpty else { return "Aucun chauffage Netatmo connecté." }
+            if has(["absent"]) { return fanOut(.setMode("away"), homesOf(targets), late) }
+            if has(["hors gel"]) { return fanOut(.setMode("hg"), homesOf(targets), late) }
+            if has(["planning", "programme"]) { return fanOut(.setMode("schedule"), homesOf(targets), late) }
+            if let n = number { return fanOut(.setpoint(n), targets, late) }
+            let m = targets.map { "\($0.room) \(String(format: "%.1f", $0.measured ?? 0))° (consigne \(String(format: "%.1f", $0.setpoint ?? 0))°)" }
+            return "Chauffage : " + m.joined(separator: ", ") + "."
+        }
+
+        if has(["allume", "eteins", "eteint", "coupe"]) {
+            let on = has(["allume"])
+            let targets = devices.filter { d in
+                d.kind == .plug && (BudToolManager.normalize(d.name).split(separator: " ").contains { w in w.count > 2 && words.contains(String(w)) } || (room != nil && d.room == room))
+            }
+            guard !targets.isEmpty else { return nil }
+            return fanOut(.power(on), targets, late)
+        }
+        return nil
+    }
+
+    private func homesOf(_ list: [HomeDevice]) -> [HomeDevice] {
+        var seen = Set<String>()
+        return list.filter { seen.insert($0.native["home"] ?? $0.id).inserted }
+    }
+
+    private func fanOut(_ cmd: HomeCommand, _ targets: [HomeDevice], _ late: @escaping (String) -> Void) -> String {
+        onMood?(.working, 30)
+        let group = DispatchGroup()
+        var ok = 0, errs: [String] = []
+        for d in targets {
+            group.enter()
+            run(cmd, on: d.id, quiet: true) { r in
+                if case .failure(let e) = r { errs.append("\(d.name) : \(e.message)") } else { ok += 1 }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            self?.onMood?(errs.isEmpty ? .happy : (ok == 0 ? .sad : .dizzy), 3)
+            late(errs.isEmpty ? "C'est fait : \(cmd.label) sur \(ok) appareil\(ok > 1 ? "s" : "")."
+                              : "\(ok) réussi\(ok > 1 ? "s" : ""), \(errs.count) échec\(errs.count > 1 ? "s" : "") — \(errs[0])")
+        }
+        return "Je lance la \(cmd.label) sur \(targets.count) appareil\(targets.count > 1 ? "s" : "")…"
+    }
+}
+EOF_BUDSMARTHOME_SWIFT
+
 cat << 'EOF_BUDSNIPPETS_SWIFT' > "$SRC_DIR/BudSnippets.swift"
 import Cocoa
 import Carbon.HIToolbox
@@ -24411,6 +25913,11 @@ struct WeatherPlace: Codable, Equatable {
     var country: String
     var latitude: Double
     var longitude: Double
+    /// La région, pour distinguer deux villes du même nom dans les
+    /// suggestions : « Saint-Denis — Île-de-France » et « — La Réunion ».
+    var region: String? = nil
+
+    var subtitle: String { [region, country].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ") }
 }
 
 struct WeatherHour: Codable {
@@ -24418,6 +25925,8 @@ struct WeatherHour: Codable {
     var temp: Double
     var code: Int
     var isDay: Bool
+    var rain: Int? = nil       // probabilité de précipitation, %
+    var uv: Double? = nil
 }
 
 struct WeatherDay: Codable {
@@ -24426,6 +25935,7 @@ struct WeatherDay: Codable {
     var tmin: Double
     var tmax: Double
     var rain: Int          // probabilité maximale de précipitation, %
+    var uv: Double? = nil
 }
 
 struct WeatherReport: Codable {
@@ -24439,6 +25949,9 @@ struct WeatherReport: Codable {
     var humidity: Int
     var hours: [WeatherHour]
     var days: [WeatherDay]
+    var windDir: Int? = nil
+    var gusts: Double? = nil
+    var precipitation: Double? = nil   // mm, l'heure en cours
 
     var condition: WeatherCondition { WeatherCondition(code: code, isDay: isDay) }
 }
@@ -24577,9 +26090,50 @@ final class WeatherService {
         timer = t
     }
 
+    /// Le lieu choisi dans les suggestions, coordonnées comprises. Tant que
+    /// la ville demandée porte son nom, on ne repasse plus par le géocodage :
+    /// une ville choisie ne peut plus être « introuvable ».
+    var pinned: WeatherPlace?
+
+    /// Relevé direct sur des coordonnées.
+    func refresh(place: WeatherPlace, force: Bool = false) {
+        guard !inFlight else { return }
+        if !force, let r = report, r.place == place, Date().timeIntervalSince(r.fetchedAt) < 25 * 60 { return }
+        inFlight = true
+        forecast(place) { [weak self] rep in
+            self?.finish(rep, trouble: rep == nil ? "Open-Meteo ne répond pas (réseau ou service)." : "")
+        }
+    }
+
+    /// Les suggestions du champ de ville : jusqu'à six lieux, en français.
+    /// Rend une liste vide en cas d'échec, et le motif.
+    func search(_ q: String, done: @escaping ([WeatherPlace], String?) -> Void) {
+        let name = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name.count >= 2 else { done([], nil); return }
+        var c = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
+        c.queryItems = [URLQueryItem(name: "name", value: name),
+                        URLQueryItem(name: "count", value: "6"),
+                        URLQueryItem(name: "language", value: "fr"),
+                        URLQueryItem(name: "format", value: "json")]
+        guard let url = c.url else { done([], "recherche impossible"); return }
+        get(url) { obj in
+            let list = (obj?["results"] as? [[String: Any]] ?? []).compactMap { r -> WeatherPlace? in
+                guard let lat = (r["latitude"] as? NSNumber)?.doubleValue,
+                      let lon = (r["longitude"] as? NSNumber)?.doubleValue else { return nil }
+                return WeatherPlace(name: r["name"] as? String ?? name, country: r["country"] as? String ?? "",
+                                    latitude: lat, longitude: lon, region: r["admin1"] as? String)
+            }
+            DispatchQueue.main.async { done(list, obj == nil ? "service de recherche injoignable" : nil) }
+        }
+    }
+
     /// `force` ignore la fraîcheur du relevé gardé.
     func refresh(city: String, force: Bool = false) {
         let name = city.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let p = pinned, p.name.lowercased() == name.lowercased() {
+            refresh(place: p, force: force)
+            return
+        }
         guard !name.isEmpty, !inFlight else { return }
         if !force, let r = report,
            r.place.name.lowercased() == name.lowercased() || placeKey == name.lowercased(),
@@ -24647,7 +26201,7 @@ final class WeatherService {
             else { done(nil); return }
             done(WeatherPlace(name: r["name"] as? String ?? name,
                               country: r["country"] as? String ?? "",
-                              latitude: lat, longitude: lon))
+                              latitude: lat, longitude: lon, region: r["admin1"] as? String))
         }
     }
 
@@ -24661,10 +26215,12 @@ final class WeatherService {
             URLQueryItem(name: "latitude", value: String(lat)),
             URLQueryItem(name: "longitude", value: String(lon)),
             URLQueryItem(name: "current", value: "temperature_2m,relative_humidity_2m,"
-                         + "apparent_temperature,is_day,weather_code,wind_speed_10m"),
-            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,is_day"),
+                         + "apparent_temperature,is_day,weather_code,wind_speed_10m,"
+                         + "wind_direction_10m,wind_gusts_10m,precipitation"),
+            URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,is_day,"
+                         + "precipitation_probability,uv_index"),
             URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,"
-                         + "temperature_2m_min,precipitation_probability_max"),
+                         + "temperature_2m_min,precipitation_probability_max,uv_index_max"),
             URLQueryItem(name: "timezone", value: "auto"),
             URLQueryItem(name: "forecast_days", value: "7")
         ]
@@ -24695,12 +26251,16 @@ final class WeatherService {
            let temps = h["temperature_2m"] as? [Any],
            let codes = h["weather_code"] as? [Any] {
             let days = h["is_day"] as? [Any] ?? []
+            let rain = h["precipitation_probability"] as? [Any] ?? []
+            let uv = h["uv_index"] as? [Any] ?? []
             let now = Date().addingTimeInterval(-3600)
             for i in times.indices where i < temps.count && i < codes.count {
                 guard let t = date(times[i], "yyyy-MM-dd'T'HH:mm"), t >= now else { continue }
                 hours.append(WeatherHour(time: t, temp: num(temps[i]), code: Int(num(codes[i])),
-                                         isDay: i < days.count ? num(days[i]) > 0 : true))
-                if hours.count >= 24 { break }
+                                         isDay: i < days.count ? num(days[i]) > 0 : true,
+                                         rain: i < rain.count && !(rain[i] is NSNull) ? Int(num(rain[i])) : nil,
+                                         uv: i < uv.count && !(uv[i] is NSNull) ? num(uv[i]) : nil))
+                if hours.count >= 25 { break }
             }
         }
 
@@ -24711,11 +26271,13 @@ final class WeatherService {
            let tmax = d["temperature_2m_max"] as? [Any],
            let tmin = d["temperature_2m_min"] as? [Any] {
             let rain = d["precipitation_probability_max"] as? [Any] ?? []
+            let uv = d["uv_index_max"] as? [Any] ?? []
             for i in times.indices where i < codes.count && i < tmax.count && i < tmin.count {
                 guard let t = date(times[i], "yyyy-MM-dd") else { continue }
                 days.append(WeatherDay(date: t, code: Int(num(codes[i])),
                                        tmin: num(tmin[i]), tmax: num(tmax[i]),
-                                       rain: i < rain.count ? Int(num(rain[i])) : 0))
+                                       rain: i < rain.count ? Int(num(rain[i])) : 0,
+                                       uv: i < uv.count && !(uv[i] is NSNull) ? num(uv[i]) : nil))
             }
         }
 
@@ -24726,7 +26288,10 @@ final class WeatherService {
                              isDay: num(cur["is_day"]) > 0,
                              wind: num(cur["wind_speed_10m"]),
                              humidity: Int(num(cur["relative_humidity_2m"])),
-                             hours: hours, days: days)
+                             hours: hours, days: days,
+                             windDir: cur["wind_direction_10m"] == nil ? nil : Int(num(cur["wind_direction_10m"])),
+                             gusts: cur["wind_gusts_10m"] == nil ? nil : num(cur["wind_gusts_10m"]),
+                             precipitation: cur["precipitation"] == nil ? nil : num(cur["precipitation"]))
     }
 
     /// Une phrase pour le chat et pour la pastille.
@@ -25073,253 +26638,803 @@ struct SeededRandom {
     }
 }
 
+/// Du bleu froid au orange chaud, comme les barres de l'application
+/// Météo : −5° bleu, 10° vert d'eau, 20° jaune, 30° orange.
+func weatherTempColor(_ c: Double) -> NSColor {
+    let stops: [(Double, (CGFloat, CGFloat, CGFloat))] = [
+        (-5, (0.35, 0.60, 1.00)), (5, (0.38, 0.82, 0.95)), (12, (0.55, 0.88, 0.62)),
+        (20, (0.98, 0.84, 0.30)), (28, (1.00, 0.58, 0.22)), (36, (0.96, 0.32, 0.24))
+    ]
+    if c <= stops[0].0 { let v = stops[0].1; return NSColor(srgbRed: v.0, green: v.1, blue: v.2, alpha: 1) }
+    for i in 1..<stops.count where c <= stops[i].0 {
+        let (a0, c0) = stops[i - 1], (a1, c1) = stops[i]
+        let f = CGFloat((c - a0) / (a1 - a0))
+        return NSColor(srgbRed: c0.0 + (c1.0 - c0.0) * f, green: c0.1 + (c1.1 - c0.1) * f,
+                       blue: c0.2 + (c1.2 - c0.2) * f, alpha: 1)
+    }
+    let v = stops[stops.count - 1].1
+    return NSColor(srgbRed: v.0, green: v.1, blue: v.2, alpha: 1)
+}
+EOF_BUDWEATHER_SWIFT
+
+cat << 'EOF_BUDWEATHERPANEL_SWIFT' > "$SRC_DIR/BudWeatherPanel.swift"
+import Cocoa
+import QuartzCore
+
 // ═══════════════════════════════════════════════════════════
-//  Le panneau Météo
+//  Le panneau Météo, en bento
 //
-//  La disposition de l'application Météo : la ville, la
-//  température en grand et en léger, le ciel en mots, le
-//  maximum et le minimum. Puis les heures qui viennent, en
-//  bande. Puis la semaine, avec pour chaque jour une barre
-//  qui situe ses températures dans celles de toute la
-//  semaine — c'est ce qui permet de voir d'un coup d'œil
-//  qu'il fera froid jeudi.
+//      ┌──────────────────────────┬──────────────┐
+//      │ ville · recherche        │ Vent         │
+//      │                          ├──────────────┤
+//      │   12°   (ciel animé)     │ Humidité     │
+//      │ Éclaircies · 8° / 14°    ├──────────────┤
+//      │                          │ UV · Pluie   │
+//      ├──────────────────────────┴──────────────┤
+//      │ courbe des 24 prochaines heures         │
+//      ├─────────────────────────────────────────┤
+//      │ 5 jours, barres de plage thermique      │
+//      └─────────────────────────────────────────┘
+//
+//  Le ciel de la grande carte n'est plus redessiné image par
+//  image : c'est un empilement de calques Core Animation —
+//  dégradé, halo, émetteur de gouttes ou de flocons — que le
+//  serveur de fenêtres anime seul. Le processeur de BUD ne
+//  travaille qu'au changement de ciel.
+//
+//  La ville se choisit dans des suggestions Open-Meteo, avec
+//  leurs coordonnées : une fois choisie, elle n'est plus
+//  géocodée, et ne peut plus être « introuvable ».
 // ═══════════════════════════════════════════════════════════
 
-final class WeatherPanelView: NSView {
+/// Une petite image blanche pour les particules de l'émetteur.
+private func particle(_ w: CGFloat, _ h: CGFloat, round: Bool) -> CGImage? {
+    let img = NSImage(size: NSSize(width: w, height: h))
+    img.lockFocus()
+    NSColor.white.setFill()
+    let r = NSRect(x: 0, y: 0, width: w, height: h)
+    if round { NSBezierPath(ovalIn: r).fill() }
+    else { NSBezierPath(roundedRect: r, xRadius: w / 2, yRadius: w / 2).fill() }
+    img.unlockFocus()
+    var rect = r
+    return img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+}
 
-    private let scene: WeatherSceneView
-    private let overlay: WeatherOverlay
-    private var cityField: NSTextField!
-    var onCity: ((String) -> Void)?
-    var onRefresh: (() -> Void)?
+// ─────────────────────────────────────────────────────────
+//  Le ciel
+// ─────────────────────────────────────────────────────────
+
+final class AtmosphereView: NSView {
+    private let gradient = CAGradientLayer()
+    private let halo = CAGradientLayer()
+    private let mist = CAGradientLayer()
+    private let flash = CALayer()
+    private let emitter = CAEmitterLayer()
+    private var current: (WeatherScene, Bool)?
 
     override init(frame: NSRect) {
-        scene = WeatherSceneView(frame: NSRect(origin: .zero, size: frame.size))
-        overlay = WeatherOverlay(frame: NSRect(origin: .zero, size: frame.size))
         super.init(frame: frame)
-        scene.autoresizingMask = [.width, .height]
-        overlay.autoresizingMask = [.width, .height]
-        addSubview(scene)
-        addSubview(overlay)
-
-        let W = frame.width
-        cityField = NSTextField(frame: NSRect(x: W - 252, y: 12, width: 150, height: 24))
-        cityField.placeholderString = "Ville"
-        cityField.bezelStyle = .roundedBezel
-        cityField.font = NSFont.systemFont(ofSize: 12)
-        cityField.target = self
-        cityField.action = #selector(cityEntered)
-        addSubview(cityField)
-
-        let refresh = GlassButton(frame: NSRect(x: W - 94, y: 10, width: 80, height: 28),
-                                  title: "Actualiser", icon: "arrow.clockwise", compact: true)
-        refresh.onClick = { [weak self] _ in self?.onRefresh?() }
-        addSubview(refresh)
+        // Une vue qui héberge ses calques : AppKit ne les redessine pas.
+        layer = CALayer()
+        wantsLayer = true
+        layer?.cornerRadius = 22
+        layer?.masksToBounds = true
+        for l in [gradient, halo, mist, emitter, flash] as [CALayer] { layer?.addSublayer(l) }
+        halo.type = .radial
+        mist.type = .radial
+        flash.backgroundColor = NSColor.white.cgColor
+        flash.opacity = 0
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    @objc private func cityEntered() {
-        let c = cityField.stringValue.trimmingCharacters(in: .whitespaces)
-        if !c.isEmpty { onCity?(c) }
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradient.frame = bounds
+        flash.frame = bounds
+        emitter.frame = bounds
+        let s = min(bounds.width, bounds.height) * 1.1
+        halo.frame = NSRect(x: bounds.maxX - s * 0.75, y: bounds.maxY - s * 0.72, width: s, height: s)
+        mist.frame = NSRect(x: -bounds.width * 0.3, y: 0, width: bounds.width * 1.6, height: bounds.height * 0.7)
+        emitter.emitterPosition = CGPoint(x: bounds.midX, y: bounds.maxY + 8)
+        emitter.emitterSize = CGSize(width: bounds.width * 1.2, height: 1)
+        CATransaction.commit()
     }
 
-    func apply(_ r: WeatherReport?, city: String, trouble: String) {
-        if cityField.currentEditor() == nil { cityField.stringValue = city }
-        overlay.report = r
-        overlay.trouble = trouble
-        if let r = r { scene.condition = r.condition }
-        overlay.needsDisplay = true
-        scene.updateClock()
+    private func c(_ r: Int, _ g: Int, _ b: Int) -> CGColor {
+        NSColor(srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1).cgColor
     }
 
-    override func viewDidUnhide() { super.viewDidUnhide(); scene.updateClock() }
-    override func viewDidHide() { super.viewDidHide(); scene.updateClock() }
+    /// Ne refait les calques que si le ciel a changé.
+    func show(_ cond: WeatherCondition) {
+        let key = (cond.scene, cond.isDay)
+        if let k = current, k.0 == key.0, k.1 == key.1 { return }
+        current = key
+        let day = cond.isDay
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.8)
+
+        // Les dégradés : le haut d'abord, puis le bas du ciel.
+        let colors: [CGColor]
+        switch cond.scene {
+        case .clear:   colors = day ? [c(36, 110, 214), c(92, 166, 238), c(150, 200, 245)] : [c(6, 12, 34), c(18, 32, 72), c(40, 58, 104)]
+        case .partly:  colors = day ? [c(56, 120, 200), c(118, 166, 220), c(170, 200, 232)] : [c(12, 20, 44), c(30, 44, 82), c(52, 66, 104)]
+        case .cloudy:  colors = day ? [c(92, 112, 138), c(132, 150, 172), c(168, 182, 198)] : [c(24, 30, 44), c(44, 52, 68), c(64, 72, 90)]
+        case .fog:     colors = day ? [c(140, 148, 160), c(170, 176, 184), c(196, 200, 206)] : [c(40, 44, 52), c(58, 62, 72), c(76, 80, 90)]
+        case .drizzle, .rain:
+                       colors = day ? [c(52, 70, 96), c(84, 104, 130), c(116, 134, 156)] : [c(14, 20, 32), c(30, 40, 56), c(48, 58, 76)]
+        case .snow:    colors = day ? [c(110, 132, 164), c(160, 180, 206), c(210, 222, 236)] : [c(26, 34, 54), c(56, 68, 96), c(90, 104, 132)]
+        case .storm:   colors = day ? [c(34, 36, 58), c(62, 64, 92), c(92, 94, 122)] : [c(10, 10, 22), c(28, 26, 48), c(46, 44, 68)]
+        }
+        gradient.colors = colors
+        gradient.startPoint = CGPoint(x: 0.5, y: 1)
+        gradient.endPoint = CGPoint(x: 0.5, y: 0)
+
+        // Le halo : soleil chaud le jour, lune pâle la nuit, absent sous les
+        // nuages épais.
+        halo.removeAllAnimations()
+        switch (cond.scene, day) {
+        case (.clear, true), (.partly, true):
+            halo.colors = [NSColor(srgbRed: 1, green: 0.88, blue: 0.55, alpha: 0.75).cgColor,
+                           NSColor(srgbRed: 1, green: 0.80, blue: 0.40, alpha: 0).cgColor]
+            halo.opacity = cond.scene == .clear ? 1 : 0.6
+        case (.clear, false), (.partly, false):
+            halo.colors = [NSColor(white: 1, alpha: 0.35).cgColor, NSColor(white: 1, alpha: 0).cgColor]
+            halo.opacity = 0.7
+        default:
+            halo.opacity = 0
+        }
+        halo.startPoint = CGPoint(x: 0.5, y: 0.5)
+        halo.endPoint = CGPoint(x: 1, y: 1)
+        if halo.opacity > 0 {
+            let breathe = CABasicAnimation(keyPath: "transform.scale")
+            breathe.fromValue = 0.94
+            breathe.toValue = 1.06
+            breathe.duration = 4.5
+            breathe.autoreverses = true
+            breathe.repeatCount = .infinity
+            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            halo.add(breathe, forKey: "breathe")
+        }
+
+        // La brume : un voile qui dérive lentement.
+        mist.removeAllAnimations()
+        mist.colors = [NSColor(white: 1, alpha: 0.30).cgColor, NSColor(white: 1, alpha: 0).cgColor]
+        mist.startPoint = CGPoint(x: 0.5, y: 0.3)
+        mist.endPoint = CGPoint(x: 1, y: 1)
+        mist.opacity = cond.scene == .fog ? 1 : (cond.scene == .cloudy ? 0.45 : 0)
+        if mist.opacity > 0 {
+            let drift = CABasicAnimation(keyPath: "transform.translation.x")
+            drift.fromValue = -30
+            drift.toValue = 30
+            drift.duration = 18
+            drift.autoreverses = true
+            drift.repeatCount = .infinity
+            mist.add(drift, forKey: "drift")
+        }
+
+        // Les particules.
+        emitter.emitterShape = .line
+        emitter.emitterMode = .outline
+        var cells: [CAEmitterCell] = []
+        switch cond.scene {
+        case .drizzle, .rain, .storm:
+            let d = CAEmitterCell()
+            d.contents = particle(2, 16, round: false)
+            d.birthRate = Float(cond.scene == .drizzle ? 50 : 140 * cond.intensity)
+            d.lifetime = 1.6
+            d.velocity = cond.scene == .drizzle ? 260 : 380
+            d.velocityRange = 60
+            d.emissionLongitude = -.pi / 2 - 0.12
+            d.scale = 0.6
+            d.scaleRange = 0.3
+            d.alphaRange = 0.3
+            d.color = NSColor(srgbRed: 0.85, green: 0.92, blue: 1, alpha: 0.55).cgColor
+            cells.append(d)
+        case .snow:
+            let f = CAEmitterCell()
+            f.contents = particle(7, 7, round: true)
+            f.birthRate = Float(30 * cond.intensity)
+            f.lifetime = 9
+            f.velocity = 32
+            f.velocityRange = 12
+            f.emissionLongitude = -.pi / 2
+            f.emissionRange = 0.5
+            f.xAcceleration = 4
+            f.scale = 0.7
+            f.scaleRange = 0.4
+            f.alphaRange = 0.4
+            f.color = NSColor(white: 1, alpha: 0.9).cgColor
+            cells.append(f)
+        case .clear where !day, .partly where !day:
+            // Des étoiles qui naissent et s'éteignent, sur tout le ciel.
+            emitter.emitterShape = .rectangle
+            emitter.emitterMode = .surface
+            let st = CAEmitterCell()
+            st.contents = particle(3, 3, round: true)
+            st.birthRate = 6
+            st.lifetime = 5
+            st.lifetimeRange = 2
+            st.velocity = 0
+            st.scale = 0.7
+            st.scaleRange = 0.5
+            st.alphaSpeed = -0.18
+            st.color = NSColor(white: 1, alpha: 0.9).cgColor
+            cells.append(st)
+        default:
+            break
+        }
+        emitter.emitterCells = cells
+        if emitter.emitterShape == .rectangle {
+            emitter.emitterPosition = CGPoint(x: bounds.midX, y: bounds.midY + bounds.height * 0.2)
+            emitter.emitterSize = CGSize(width: bounds.width, height: bounds.height * 0.6)
+        } else {
+            emitter.emitterPosition = CGPoint(x: bounds.midX, y: bounds.maxY + 8)
+            emitter.emitterSize = CGSize(width: bounds.width * 1.2, height: 1)
+        }
+
+        // L'orage : un éclair qui blanchit le ciel, deux fois en sept secondes.
+        flash.removeAllAnimations()
+        if cond.scene == .storm {
+            let k = CAKeyframeAnimation(keyPath: "opacity")
+            k.values = [0, 0, 0.55, 0, 0.3, 0, 0]
+            k.keyTimes = [0, 0.55, 0.57, 0.60, 0.62, 0.66, 1]
+            k.duration = 7
+            k.repeatCount = .infinity
+            flash.add(k, forKey: "bolt")
+        }
+        CATransaction.commit()
+    }
 }
 
-/// Le texte et les cartes, posés sur la scène. Une vue à part : la scène
-/// se redessine trente fois par seconde, le texte une fois par relevé.
-final class WeatherOverlay: NSView {
-    var report: WeatherReport?
-    var trouble = ""
+// ─────────────────────────────────────────────────────────
+//  La courbe des 24 heures
+// ─────────────────────────────────────────────────────────
 
-    override func hitTest(_ p: NSPoint) -> NSView? { nil }
+final class TemperatureCurveView: NSView {
+    var hours: [WeatherHour] = [] { didSet { needsDisplay = true } }
+    private var hoverX: CGFloat?
 
-    private let white = NSColor.white
-    private func soft(_ a: CGFloat) -> NSColor { NSColor.white.withAlphaComponent(a) }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+    override func mouseMoved(with e: NSEvent) { hoverX = convert(e.locationInWindow, from: nil).x; needsDisplay = true }
+    override func mouseExited(with e: NSEvent) { hoverX = nil; needsDisplay = true }
 
     override func draw(_ dirty: NSRect) {
         let b = bounds
-        guard let r = report else {
-            drawString(trouble.isEmpty ? "Relevé en cours…" : trouble,
-                       in: NSRect(x: 0, y: b.midY - 10, width: b.width, height: 20),
-                       size: 14, weight: .semibold, color: soft(0.85), align: .center)
+        glassCard(b)
+        drawString("24 PROCHAINES HEURES", in: NSRect(x: 16, y: b.maxY - 24, width: 220, height: 14),
+                   size: 9.5, weight: .bold, color: TH.dim(0.5))
+        let h = Array(hours.prefix(25))
+        guard h.count >= 2 else {
+            drawString("Pas de prévision horaire.", in: NSRect(x: 0, y: b.midY - 8, width: b.width, height: 16),
+                       size: 12, weight: .medium, color: TH.dim(0.45), align: .center)
             return
         }
-        NSGraphicsContext.current?.saveGraphicsState()
-        let sh = NSShadow()
-        sh.shadowColor = NSColor.black.withAlphaComponent(0.25)
-        sh.shadowBlurRadius = 6
-        sh.shadowOffset = NSSize(width: 0, height: -1)
-        sh.set()
-
-        // ── L'en-tête ──
-        let top = b.maxY
-        drawString(r.place.name, in: NSRect(x: 0, y: top - 44, width: b.width, height: 26),
-                   size: 22, weight: .semibold, color: white, align: .center)
-        drawString("\(Int(r.temp.rounded()))°",
-                   in: NSRect(x: 0, y: top - 112, width: b.width + 12, height: 70),
-                   size: 64, weight: .thin, color: white, align: .center)
-        drawString(r.condition.label, in: NSRect(x: 0, y: top - 136, width: b.width, height: 20),
-                   size: 15, weight: .medium, color: soft(0.92), align: .center)
-        if let d = r.days.first {
-            drawString("Max. \(Int(d.tmax.rounded()))°  Min. \(Int(d.tmin.rounded()))°",
-                       in: NSRect(x: 0, y: top - 158, width: b.width, height: 18),
-                       size: 13, weight: .medium, color: soft(0.85), align: .center)
+        let plot = NSRect(x: 22, y: 38, width: b.width - 44, height: b.height - 92)
+        let lo = h.map { $0.temp }.min()!, hi = h.map { $0.temp }.max()!
+        let span = max(2, hi - lo)
+        let step = plot.width / CGFloat(h.count - 1)
+        let pts = h.enumerated().map { i, x in
+            NSPoint(x: plot.minX + CGFloat(i) * step,
+                    y: plot.minY + plot.height * CGFloat((x.temp - lo) / span))
         }
-        NSGraphicsContext.current?.restoreGraphicsState()
 
-        // ── Les heures ──
-        let hourCard = NSRect(x: 16, y: top - 270, width: b.width - 32, height: 100)
-        card(hourCard)
-        let feels = Int(r.feels.rounded())
-        drawString("Ressenti \(feels)° · vent \(Int(r.wind.rounded())) km/h · humidité \(r.humidity) %",
-                   in: NSRect(x: hourCard.minX + 14, y: hourCard.maxY - 22,
-                              width: hourCard.width - 28, height: 15),
-                   size: 11, weight: .medium, color: soft(0.70))
-        NSColor.white.withAlphaComponent(0.15).setFill()
-        NSRect(x: hourCard.minX + 14, y: hourCard.maxY - 27, width: hourCard.width - 28, height: 0.5).fill()
+        // Catmull-Rom vers Bézier : une courbe qui passe par chaque heure
+        // sans les angles d'une ligne brisée.
+        let path = NSBezierPath()
+        path.move(to: pts[0])
+        for i in 0..<pts.count - 1 {
+            let p0 = pts[max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[min(pts.count - 1, i + 2)]
+            let c1 = NSPoint(x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6)
+            let c2 = NSPoint(x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6)
+            path.curve(to: p2, controlPoint1: c1, controlPoint2: c2)
+        }
 
-        let hours = Array(r.hours.prefix(12))
-        if !hours.isEmpty {
-            let cw = (hourCard.width - 20) / CGFloat(hours.count)
-            let hf = DateFormatter()
-            hf.locale = Locale(identifier: "fr_FR")
-            hf.dateFormat = "HH"
-            for (i, h) in hours.enumerated() {
-                let cx = hourCard.minX + 10 + cw * (CGFloat(i) + 0.5)
-                let label = i == 0 ? "Maint." : hf.string(from: h.time) + " h"
-                drawString(label, in: NSRect(x: cx - cw / 2, y: hourCard.minY + 50, width: cw, height: 14),
-                           size: 10.5, weight: .semibold, color: soft(0.85), align: .center)
-                drawWeatherSymbol(WeatherCondition(code: h.code, isDay: h.isDay).symbol,
-                                  center: NSPoint(x: cx, y: hourCard.minY + 36), size: 15)
-                drawString("\(Int(h.temp.rounded()))°",
-                           in: NSRect(x: cx - cw / 2, y: hourCard.minY + 8, width: cw + 4, height: 16),
-                           size: 12.5, weight: .semibold, color: white, align: .center)
+        // Le dégradé sous la courbe, de la couleur de la chaleur du jour.
+        let warm = weatherTempColor(hi), cool = weatherTempColor(lo)
+        if let area = path.copy() as? NSBezierPath {
+            area.line(to: NSPoint(x: pts.last!.x, y: plot.minY - 6))
+            area.line(to: NSPoint(x: pts[0].x, y: plot.minY - 6))
+            area.close()
+            NSGradient(colors: [warm.withAlphaComponent(0.42), cool.withAlphaComponent(0.04)])?.draw(in: area, angle: -90)
+        }
+        // Le trait : la couleur de la moyenne, avec un liseré clair dessous
+        // qui le détache du dégradé.
+        path.lineWidth = 4
+        path.lineCapStyle = .round
+        NSColor.white.withAlphaComponent(TH.dark ? 0.10 : 0.5).setStroke()
+        path.stroke()
+        path.lineWidth = 2.4
+        weatherTempColor((lo + hi) / 2).setStroke()
+        path.stroke()
+
+        // Les heures, une sur trois, avec leur ciel ; la pluie en petites
+        // barres bleues quand elle est probable.
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "fr_FR")
+        fmt.dateFormat = "HH"
+        for (i, x) in h.enumerated() {
+            if let r = x.rain, r >= 10 {
+                let bh = CGFloat(r) / 100 * 14
+                NSColor(srgbRed: 0.45, green: 0.72, blue: 1, alpha: 0.55).setFill()
+                NSBezierPath(roundedRect: NSRect(x: pts[i].x - 2, y: 22, width: 4, height: bh), xRadius: 1.5, yRadius: 1.5).fill()
+            }
+            guard i % 3 == 0 else { continue }
+            drawString(i == 0 ? "Maint." : fmt.string(from: x.time) + " h",
+                       in: NSRect(x: pts[i].x - 22, y: 6, width: 44, height: 13),
+                       size: 9.5, weight: .semibold, color: TH.dim(0.6), align: .center)
+            drawWeatherSymbol(WeatherCondition(code: x.code, isDay: x.isDay).symbol,
+                              center: NSPoint(x: pts[i].x, y: b.maxY - 44), size: 11)
+        }
+        // Le maximum et le minimum, écrits là où ils tombent.
+        if let iMax = h.indices.max(by: { h[$0].temp < h[$1].temp }),
+           let iMin = h.indices.min(by: { h[$0].temp < h[$1].temp }) {
+            for (i, above) in [(iMax, true), (iMin, false)] {
+                drawString("\(Int(h[i].temp.rounded()))°",
+                           in: NSRect(x: pts[i].x - 16, y: pts[i].y + (above ? 6 : -19), width: 32, height: 13),
+                           size: 10, weight: .bold, color: TH.text, align: .center)
             }
         }
 
-        // ── La semaine ──
-        let dayCard = NSRect(x: 16, y: 48, width: b.width - 32, height: hourCard.minY - 58)
-        card(dayCard)
-        drawSymbol("calendar", center: NSPoint(x: dayCard.minX + 20, y: dayCard.maxY - 15),
-                   size: 10, weight: .semibold, color: soft(0.6))
-        drawString("PRÉVISIONS SUR 7 JOURS",
-                   in: NSRect(x: dayCard.minX + 30, y: dayCard.maxY - 22, width: 220, height: 14),
-                   size: 10, weight: .semibold, color: soft(0.6))
+        // Maintenant : un point lumineux, placé à la minute près.
+        let now = Date()
+        let offset = CGFloat(now.timeIntervalSince(h[0].time) / 3600)
+        let fx = min(CGFloat(h.count - 1), max(0, offset))
+        let i0 = Int(fx), i1 = min(h.count - 1, i0 + 1), f = fx - CGFloat(i0)
+        let np = NSPoint(x: pts[i0].x + (pts[i1].x - pts[i0].x) * f, y: pts[i0].y + (pts[i1].y - pts[i0].y) * f)
+        NSGradient(colors: [warm.withAlphaComponent(0.55), warm.withAlphaComponent(0)])?
+            .draw(in: NSRect(x: np.x - 12, y: np.y - 12, width: 24, height: 24), relativeCenterPosition: .zero)
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: NSRect(x: np.x - 4, y: np.y - 4, width: 8, height: 8)).fill()
 
-        let days = Array(r.days.prefix(7))
-        guard !days.isEmpty else { return }
-        let lo = days.map { $0.tmin }.min() ?? 0
-        let hi = days.map { $0.tmax }.max() ?? 1
+        // Au survol : l'heure et la température sous le pointeur.
+        if let hx = hoverX, plot.insetBy(dx: -6, dy: 0).contains(NSPoint(x: hx, y: plot.midY)) {
+            let i = max(0, min(h.count - 1, Int(((hx - plot.minX) / step).rounded())))
+            TH.fill(0.25).setFill()
+            NSRect(x: pts[i].x - 0.5, y: plot.minY - 6, width: 1, height: plot.height + 12).fill()
+            let label = "\(fmt.string(from: h[i].time)) h · \(Int(h[i].temp.rounded()))°" + (h[i].rain.map { $0 >= 10 ? " · \($0) %" : "" } ?? "")
+            let w = textWidth(label, size: 10.5, weight: .bold) + 16
+            let bx = min(max(plot.minX, pts[i].x - w / 2), plot.maxX - w)
+            let tip = NSRect(x: bx, y: b.maxY - 30, width: w, height: 18)
+            TH.fill(0.16).setFill()
+            capsule(tip).fill()
+            drawString(label, in: tip.insetBy(dx: 8, dy: 2), size: 10.5, weight: .bold, color: TH.text, align: .center)
+        }
+    }
+}
+
+/// Le verre commun des cartes du bento.
+func glassCard(_ r: NSRect, radius: CGFloat = 18) {
+    let p = NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+    TH.fill(TH.dark ? 0.06 : 0.05).setFill()
+    p.fill()
+    TH.fill(0.10).setStroke()
+    p.lineWidth = 0.8
+    p.stroke()
+}
+
+// ─────────────────────────────────────────────────────────
+//  Les cinq jours
+// ─────────────────────────────────────────────────────────
+
+final class FiveDayView: NSView {
+    var days: [WeatherDay] = [] { didSet { needsDisplay = true } }
+    var now: Double?
+
+    override func draw(_ dirty: NSRect) {
+        let b = bounds
+        glassCard(b)
+        let d = Array(days.prefix(5))
+        guard !d.isEmpty else { return }
+        let lo = d.map { $0.tmin }.min()!, hi = d.map { $0.tmax }.max()!
         let span = max(1, hi - lo)
-        let rowH = (dayCard.height - 30) / CGFloat(days.count)
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "fr_FR")
-        df.dateFormat = "EEE"
-        let barX = dayCard.minX + dayCard.width * 0.50
-        let barW = dayCard.width * 0.30
-
-        for (i, d) in days.enumerated() {
-            let y = dayCard.maxY - 30 - rowH * CGFloat(i + 1)
-            let mid = y + rowH / 2
+        let rowH = (b.height - 12) / CGFloat(d.count)
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "fr_FR")
+        fmt.dateFormat = "EEE"
+        let barX = b.minX + 196, barW = b.width - 196 - 66
+        for (i, day) in d.enumerated() {
+            let mid = b.maxY - 6 - rowH * (CGFloat(i) + 0.5)
             if i > 0 {
-                NSColor.white.withAlphaComponent(0.12).setFill()
-                NSRect(x: dayCard.minX + 14, y: y + rowH - 0.5, width: dayCard.width - 28, height: 0.5).fill()
+                TH.fill(0.07).setFill()
+                NSRect(x: 16, y: mid + rowH / 2, width: b.width - 32, height: 0.5).fill()
             }
-            let name = i == 0 ? "Auj." : df.string(from: d.date).capitalized
-            drawString(name, in: NSRect(x: dayCard.minX + 14, y: mid - 9, width: 60, height: 18),
-                       size: 13.5, weight: .semibold, color: white)
-            let cond = WeatherCondition(code: d.code, isDay: true)
-            drawWeatherSymbol(cond.symbol, center: NSPoint(x: dayCard.minX + 96, y: mid + (d.rain >= 20 ? 4 : 0)),
-                              size: 15)
-            // La probabilité de pluie sous le symbole, en bleu clair, et
-            // seulement quand elle compte : à dix pour cent, l'afficher
-            // inquiéterait pour rien.
-            if d.rain >= 20 {
-                drawString("\(d.rain) %", in: NSRect(x: dayCard.minX + 76, y: mid - 16, width: 40, height: 12),
-                           size: 9.5, weight: .bold,
-                           color: NSColor(srgbRed: 0.55, green: 0.80, blue: 1, alpha: 1), align: .center)
+            drawString(i == 0 ? "Aujourd'hui" : fmt.string(from: day.date).capitalized,
+                       in: NSRect(x: 16, y: mid - 8, width: 92, height: 16), size: 12.5, weight: .semibold, color: TH.text)
+            drawWeatherSymbol(WeatherCondition(code: day.code, isDay: true).symbol,
+                              center: NSPoint(x: 120, y: mid), size: 13)
+            if day.rain >= 20 {
+                drawString("\(day.rain) %", in: NSRect(x: 134, y: mid - 7, width: 38, height: 14), size: 10, weight: .bold,
+                           color: NSColor(srgbRed: 0.40, green: 0.70, blue: 1, alpha: 1))
             }
-            drawString("\(Int(d.tmin.rounded()))°",
-                       in: NSRect(x: barX - 46, y: mid - 9, width: 38, height: 18),
-                       size: 13.5, weight: .medium, color: soft(0.6), align: .right)
-            drawString("\(Int(d.tmax.rounded()))°",
-                       in: NSRect(x: barX + barW + 8, y: mid - 9, width: 38, height: 18),
-                       size: 13.5, weight: .semibold, color: white)
-
-            // La barre de la semaine : la piste couvre toute l'amplitude
-            // des sept jours, le segment coloré celle du jour.
+            drawString("\(Int(day.tmin.rounded()))°", in: NSRect(x: barX - 40, y: mid - 8, width: 32, height: 16),
+                       size: 12.5, weight: .medium, color: TH.dim(0.55), align: .right)
+            drawString("\(Int(day.tmax.rounded()))°", in: NSRect(x: barX + barW + 8, y: mid - 8, width: 36, height: 16),
+                       size: 12.5, weight: .bold, color: TH.text)
             let track = NSRect(x: barX, y: mid - 2.5, width: barW, height: 5)
-            NSColor.black.withAlphaComponent(0.22).setFill()
-            NSBezierPath(roundedRect: track, xRadius: 2.5, yRadius: 2.5).fill()
-            let x0 = barX + barW * CGFloat((d.tmin - lo) / span)
-            let x1 = barX + barW * CGFloat((d.tmax - lo) / span)
-            let seg = NSRect(x: x0, y: track.minY, width: max(5, x1 - x0), height: 5)
+            TH.fill(0.12).setFill()
+            capsule(track).fill()
+            let x0 = barX + barW * CGFloat((day.tmin - lo) / span)
+            let x1 = barX + barW * CGFloat((day.tmax - lo) / span)
             NSGraphicsContext.current?.saveGraphicsState()
-            NSBezierPath(roundedRect: seg, xRadius: 2.5, yRadius: 2.5).addClip()
-            // Le dégradé est celui de toute la semaine, découpé par le
-            // segment : un jour froid est bleu, un jour doux jaune.
-            NSGradient(colors: [tempColor(lo), tempColor((lo + hi) / 2), tempColor(hi)])?
+            capsule(NSRect(x: x0, y: track.minY, width: max(6, x1 - x0), height: 5)).addClip()
+            // Le dégradé est celui des cinq jours : un jour froid est bleu.
+            NSGradient(colors: [weatherTempColor(lo), weatherTempColor((lo + hi) / 2), weatherTempColor(hi)])?
                 .draw(in: track, angle: 0)
             NSGraphicsContext.current?.restoreGraphicsState()
-
-            // Aujourd'hui : un point blanc à la température actuelle.
-            if i == 0 {
-                let xn = barX + barW * CGFloat(max(0, min(1, (r.temp - lo) / span)))
+            if i == 0, let t = now {
+                let xn = barX + barW * CGFloat(max(0, min(1, (t - lo) / span)))
                 NSColor.black.withAlphaComponent(0.35).setFill()
                 NSBezierPath(ovalIn: NSRect(x: xn - 4.5, y: mid - 4.5, width: 9, height: 9)).fill()
                 NSColor.white.setFill()
                 NSBezierPath(ovalIn: NSRect(x: xn - 3, y: mid - 3, width: 6, height: 6)).fill()
             }
         }
-
-        // ── La source ──
-        let ago = Int(Date().timeIntervalSince(r.fetchedAt) / 60)
-        let when = ago < 1 ? "à l'instant" : (ago < 60 ? "il y a \(ago) min" : "il y a \(ago / 60) h")
-        drawString("Données Open-Meteo · CC BY 4.0 · mis à jour \(when)",
-                   in: NSRect(x: 18, y: 16, width: b.width - 290, height: 14),
-                   size: 9.5, weight: .medium, color: soft(0.55))
-    }
-
-    /// Une carte de verre : fond sombre translucide et liseré clair.
-    private func card(_ r: NSRect) {
-        let p = NSBezierPath(roundedRect: r, xRadius: 14, yRadius: 14)
-        NSColor.black.withAlphaComponent(0.20).setFill()
-        p.fill()
-        NSColor.white.withAlphaComponent(0.14).setStroke()
-        p.lineWidth = 0.8
-        p.stroke()
-    }
-
-    /// Du bleu froid au orange chaud, comme les barres de l'application
-    /// Météo : −5° bleu, 10° vert d'eau, 20° jaune, 30° orange.
-    private func tempColor(_ c: Double) -> NSColor {
-        let stops: [(Double, (CGFloat, CGFloat, CGFloat))] = [
-            (-5, (0.35, 0.60, 1.00)), (5, (0.38, 0.82, 0.95)), (12, (0.55, 0.88, 0.62)),
-            (20, (0.98, 0.84, 0.30)), (28, (1.00, 0.58, 0.22)), (36, (0.96, 0.32, 0.24))
-        ]
-        if c <= stops[0].0 { let v = stops[0].1; return NSColor(srgbRed: v.0, green: v.1, blue: v.2, alpha: 1) }
-        for i in 1..<stops.count where c <= stops[i].0 {
-            let (a0, c0) = stops[i - 1], (a1, c1) = stops[i]
-            let f = CGFloat((c - a0) / (a1 - a0))
-            return NSColor(srgbRed: c0.0 + (c1.0 - c0.0) * f, green: c0.1 + (c1.1 - c0.1) * f,
-                           blue: c0.2 + (c1.2 - c0.2) * f, alpha: 1)
-        }
-        let v = stops[stops.count - 1].1
-        return NSColor(srgbRed: v.0, green: v.1, blue: v.2, alpha: 1)
     }
 }
-EOF_BUDWEATHER_SWIFT
+
+// ─────────────────────────────────────────────────────────
+//  Les micro-tuiles
+// ─────────────────────────────────────────────────────────
+
+final class WeatherTileView: NSView {
+    var icon = "wind", title = "", value = "", detail = ""
+    var tint: NSColor = TH.accent
+    /// Une flèche orientée — la direction du vent —, en degrés d'où il vient.
+    var arrow: Int?
+    /// Une jauge 0…1 sous la valeur (humidité, UV).
+    var gauge: CGFloat?
+
+    override func draw(_ dirty: NSRect) {
+        let b = bounds
+        glassCard(b, radius: 16)
+        drawSymbol(icon, center: NSPoint(x: 22, y: b.maxY - 20), size: 10, weight: .bold, color: tint)
+        drawString(title, in: NSRect(x: 34, y: b.maxY - 27, width: b.width - 40, height: 13),
+                   size: 9.5, weight: .bold, color: TH.dim(0.5))
+        drawString(value, in: NSRect(x: 14, y: b.minY + 22, width: b.width - 60, height: 26),
+                   size: 20, weight: .semibold, color: TH.text)
+        drawString(detail, in: NSRect(x: 14, y: b.minY + 7, width: b.width - 22, height: 14),
+                   size: 10, weight: .medium, color: TH.dim(0.55))
+        if let a = arrow, let ctx = NSGraphicsContext.current?.cgContext {
+            // Le vent « vient de » : la flèche pointe là où il va.
+            let c = NSPoint(x: b.maxX - 28, y: b.minY + 32)
+            TH.fill(0.10).setFill()
+            NSBezierPath(ovalIn: NSRect(x: c.x - 15, y: c.y - 15, width: 30, height: 30)).fill()
+            ctx.saveGState()
+            ctx.translateBy(x: c.x, y: c.y)
+            ctx.rotate(by: -CGFloat(a + 180) * .pi / 180)
+            drawSymbol("location.north.fill", center: .zero, size: 11, weight: .bold, color: tint)
+            ctx.restoreGState()
+        }
+        if let g = gauge {
+            let track = NSRect(x: b.maxX - 50, y: b.minY + 30, width: 36, height: 4)
+            TH.fill(0.12).setFill()
+            capsule(track).fill()
+            tint.setFill()
+            capsule(NSRect(x: track.minX, y: track.minY, width: max(4, track.width * min(1, g)), height: 4)).fill()
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Les suggestions de villes
+// ─────────────────────────────────────────────────────────
+
+final class PlaceSuggestionsView: NSView {
+    var places: [WeatherPlace] = [] { didSet { highlighted = places.isEmpty ? -1 : 0; needsDisplay = true } }
+    var highlighted = -1 { didSet { needsDisplay = true } }
+    var onPick: ((WeatherPlace) -> Void)?
+    static let rowH: CGFloat = 36
+
+    override var isFlipped: Bool { true }
+    override func mouseMoved(with e: NSEvent) {
+        let p = convert(e.locationInWindow, from: nil)
+        highlighted = max(0, min(places.count - 1, Int((p.y - 4) / PlaceSuggestionsView.rowH)))
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+    }
+    override func mouseUp(with e: NSEvent) {
+        let p = convert(e.locationInWindow, from: nil)
+        let i = Int((p.y - 4) / PlaceSuggestionsView.rowH)
+        if places.indices.contains(i) { onPick?(places[i]) }
+    }
+
+    override func draw(_ dirty: NSRect) {
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let p = NSBezierPath(roundedRect: r, xRadius: 14, yRadius: 14)
+        (TH.dark ? NSColor(calibratedWhite: 0.12, alpha: 0.97) : NSColor(calibratedWhite: 0.99, alpha: 0.98)).setFill()
+        p.fill()
+        TH.fill(0.18).setStroke()
+        p.stroke()
+        for (i, pl) in places.enumerated() {
+            let row = NSRect(x: 4, y: 4 + CGFloat(i) * PlaceSuggestionsView.rowH, width: bounds.width - 8, height: PlaceSuggestionsView.rowH)
+            if i == highlighted {
+                TH.accent.withAlphaComponent(0.18).setFill()
+                NSBezierPath(roundedRect: row, xRadius: 10, yRadius: 10).fill()
+            }
+            drawSymbol("mappin.circle.fill", center: NSPoint(x: row.minX + 16, y: row.midY), size: 12, weight: .semibold, color: TH.accent)
+            // Vue retournée : drawString travaille en coordonnées de la vue.
+            drawString(pl.name, in: NSRect(x: row.minX + 32, y: row.minY + 3, width: row.width - 40, height: 16),
+                       size: 12.5, weight: .semibold, color: TH.text)
+            drawString(pl.subtitle, in: NSRect(x: row.minX + 32, y: row.minY + 18, width: row.width - 40, height: 14),
+                       size: 10.5, weight: .medium, color: TH.dim(0.55))
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Le panneau
+// ═══════════════════════════════════════════════════════════
+
+final class WeatherPanelView: NSView, NSSearchFieldDelegate {
+    private let hero = NSView()
+    private let sky = AtmosphereView(frame: .zero)
+    private let heroText = HeroText()
+    private let search = NSSearchField()
+    private let suggestions = PlaceSuggestionsView()
+    private let curve = TemperatureCurveView()
+    private let five = FiveDayView()
+    private let wind = WeatherTileView(), humid = WeatherTileView(), uvRain = WeatherTileView()
+    private let footer = NSTextField(labelWithString: "")
+    private var debounce: DispatchWorkItem?
+    private var searchSeq = 0
+
+    /// Une ville choisie dans les suggestions, coordonnées comprises.
+    var onPlace: ((WeatherPlace) -> Void)?
+    var onRefresh: (() -> Void)?
+    /// La température d'un capteur extérieur de la maison, s'il y en a un.
+    var outdoorSensor: () -> (temp: Double, source: String)? = { nil }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        let W = frame.width, H = frame.height
+        let gap: CGFloat = 10
+        let heroW = (W - gap) * 0.64, heroH: CGFloat = 250
+
+        hero.frame = NSRect(x: 0, y: H - heroH, width: heroW, height: heroH)
+        sky.frame = hero.bounds
+        sky.autoresizingMask = [.width, .height]
+        hero.addSubview(sky)
+        heroText.frame = hero.bounds
+        heroText.autoresizingMask = [.width, .height]
+        hero.addSubview(heroText)
+        addSubview(hero)
+
+        search.frame = NSRect(x: 14, y: heroH - 40, width: min(230, heroW - 70), height: 26)
+        search.placeholderString = "Chercher une ville"
+        search.delegate = self
+        search.sendsSearchStringImmediately = false
+        search.sendsWholeSearchString = false
+        search.font = NSFont.systemFont(ofSize: 12)
+        search.appearance = NSAppearance(named: .darkAqua)
+        hero.addSubview(search)
+
+        let refresh = GlassButton(frame: NSRect(x: heroW - 44, y: heroH - 42, width: 30, height: 28),
+                                  title: "", icon: "arrow.clockwise", compact: true)
+        refresh.toolTip = "Relever maintenant"
+        refresh.onClick = { [weak self] _ in self?.onRefresh?() }
+        hero.addSubview(refresh)
+
+        let tx = heroW + gap, tw = W - tx
+        let th = (heroH - 2 * gap) / 3
+        for (i, t) in [wind, humid, uvRain].enumerated() {
+            t.frame = NSRect(x: tx, y: H - th * CGFloat(i + 1) - gap * CGFloat(i), width: tw, height: th)
+            addSubview(t)
+        }
+        curve.frame = NSRect(x: 0, y: H - heroH - gap - 136, width: W, height: 136)
+        addSubview(curve)
+        five.frame = NSRect(x: 0, y: 20, width: W, height: curve.frame.minY - gap - 20)
+        addSubview(five)
+
+        footer.frame = NSRect(x: 2, y: 0, width: W, height: 14)
+        footer.font = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+        footer.textColor = TH.dim(0.45)
+        addSubview(footer)
+
+        suggestions.isHidden = true
+        suggestions.onPick = { [weak self] p in self?.pick(p) }
+        addSubview(suggestions)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    // ── Données ──
+
+    func apply(_ r: WeatherReport?, city: String, trouble: String) {
+        if search.currentEditor() == nil { search.stringValue = "" }
+        heroText.report = r
+        heroText.trouble = trouble
+        heroText.sensor = outdoorSensor()
+        heroText.needsDisplay = true
+        guard let r = r else {
+            footer.stringValue = trouble.isEmpty ? "Relevé en cours…" : trouble
+            return
+        }
+        sky.show(r.condition)
+        curve.hours = r.hours
+        five.days = r.days
+        five.now = r.temp
+
+        let dirs = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
+        wind.icon = "wind"; wind.title = "VENT"; wind.tint = NSColor(srgbRed: 0.45, green: 0.78, blue: 1, alpha: 1)
+        wind.value = "\(Int(r.wind.rounded())) km/h"
+        wind.detail = [r.windDir.map { "de " + dirs[Int((Double($0) / 45).rounded()) % 8] },
+                       r.gusts.map { "rafales \(Int($0.rounded()))" }].compactMap { $0 }.joined(separator: " · ")
+        wind.arrow = r.windDir
+
+        humid.icon = "humidity.fill"; humid.title = "HUMIDITÉ"; humid.tint = NSColor(srgbRed: 0.38, green: 0.82, blue: 0.95, alpha: 1)
+        humid.value = "\(r.humidity) %"
+        humid.detail = "Ressenti \(Int(r.feels.rounded()))°"
+        humid.gauge = CGFloat(r.humidity) / 100
+
+        let uvNow = r.hours.first?.uv ?? r.days.first?.uv
+        let rainNext = r.hours.prefix(3).compactMap { $0.rain }.max()
+        uvRain.icon = "sun.max.fill"; uvRain.title = "UV · PLUIE"
+        uvRain.tint = NSColor(srgbRed: 1, green: 0.75, blue: 0.3, alpha: 1)
+        if let uv = uvNow {
+            let level = uv < 3 ? "faible" : uv < 6 ? "modéré" : uv < 8 ? "élevé" : uv < 11 ? "très élevé" : "extrême"
+            uvRain.value = "UV \(Int(uv.rounded()))"
+            uvRain.gauge = CGFloat(min(11, uv) / 11)
+            uvRain.detail = level + (rainNext.map { " · pluie \($0) % sous 3 h" } ?? "")
+        } else {
+            uvRain.value = rainNext.map { "\($0) %" } ?? "—"
+            uvRain.gauge = nil
+            uvRain.detail = "Pluie sous 3 h" + (r.precipitation.map { $0 > 0 ? " · \(String(format: "%.1f", $0)) mm" : "" } ?? "")
+        }
+        [wind, humid, uvRain].forEach { $0.needsDisplay = true }
+
+        let ago = Int(Date().timeIntervalSince(r.fetchedAt) / 60)
+        let when = ago < 1 ? "à l'instant" : (ago < 60 ? "il y a \(ago) min" : "il y a \(ago / 60) h")
+        footer.stringValue = "Données Open-Meteo · CC BY 4.0 · relevé \(when)" + (trouble.isEmpty ? "" : " · \(trouble)")
+        footer.textColor = trouble.isEmpty ? TH.dim(0.45) : dangerColor
+    }
+
+    // ── La recherche ──
+
+    func controlTextDidChange(_ n: Notification) {
+        debounce?.cancel()
+        let q = search.stringValue
+        guard q.trimmingCharacters(in: .whitespaces).count >= 2 else { hideSuggestions(); return }
+        // On attend que la frappe se pose : une requête par mot, pas par lettre.
+        let w = DispatchWorkItem { [weak self] in self?.lookup(q, pickFirst: false) }
+        debounce = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
+    }
+
+    private func lookup(_ q: String, pickFirst: Bool) {
+        searchSeq += 1
+        let seq = searchSeq
+        WeatherService.shared.search(q) { [weak self] list, err in
+            // Une réponse plus ancienne que la dernière frappe est ignorée.
+            guard let s = self, seq == s.searchSeq else { return }
+            if pickFirst, let first = list.first { s.pick(first); return }
+            if list.isEmpty {
+                s.hideSuggestions()
+                s.footer.stringValue = err.map { "Recherche impossible : \($0)" } ?? "Aucune ville trouvée pour « \(q) »."
+                s.footer.textColor = warnColor
+                return
+            }
+            s.showSuggestions(list)
+        }
+    }
+
+    private func showSuggestions(_ list: [WeatherPlace]) {
+        let f = search.convert(search.bounds, to: self)
+        let h = CGFloat(list.count) * PlaceSuggestionsView.rowH + 8
+        suggestions.frame = NSRect(x: f.minX, y: f.minY - h - 4, width: max(f.width, 260), height: h)
+        suggestions.places = list
+        suggestions.isHidden = false
+        // Toujours au-dessus des cartes.
+        addSubview(suggestions, positioned: .above, relativeTo: nil)
+    }
+
+    private func hideSuggestions() { suggestions.isHidden = true; suggestions.places = [] }
+
+    private func pick(_ p: WeatherPlace) {
+        hideSuggestions()
+        search.stringValue = ""
+        window?.makeFirstResponder(nil)
+        onPlace?(p)
+    }
+
+    /// Flèches, Entrée et Échap dans le champ : on navigue dans les
+    /// suggestions sans quitter le clavier.
+    func control(_ c: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        switch sel {
+        case #selector(NSResponder.moveDown(_:)) where !suggestions.isHidden:
+            suggestions.highlighted = min(suggestions.places.count - 1, suggestions.highlighted + 1); return true
+        case #selector(NSResponder.moveUp(_:)) where !suggestions.isHidden:
+            suggestions.highlighted = max(0, suggestions.highlighted - 1); return true
+        case #selector(NSResponder.insertNewline(_:)):
+            if !suggestions.isHidden, suggestions.places.indices.contains(suggestions.highlighted) {
+                pick(suggestions.places[suggestions.highlighted])
+            } else {
+                let q = search.stringValue
+                if q.trimmingCharacters(in: .whitespaces).count >= 2 { lookup(q, pickFirst: true) }
+            }
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            hideSuggestions(); search.stringValue = ""; return true
+        default:
+            return false
+        }
+    }
+}
+
+/// Le texte de la grande carte, posé sur le ciel. Il ne prend aucun clic,
+/// pour laisser passer ceux du champ de recherche.
+private final class HeroText: NSView {
+    var report: WeatherReport?
+    var trouble = ""
+    var sensor: (temp: Double, source: String)?
+
+    override func hitTest(_ p: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirty: NSRect) {
+        let b = bounds
+        NSGraphicsContext.current?.saveGraphicsState()
+        let sh = NSShadow()
+        sh.shadowColor = NSColor.black.withAlphaComponent(0.28)
+        sh.shadowBlurRadius = 6
+        sh.shadowOffset = NSSize(width: 0, height: -1)
+        sh.set()
+        let white = NSColor.white
+        guard let r = report else {
+            drawString(trouble.isEmpty ? "Relevé en cours…" : trouble,
+                       in: NSRect(x: 18, y: b.midY - 10, width: b.width - 36, height: 20),
+                       size: 14, weight: .semibold, color: white.withAlphaComponent(0.9))
+            NSGraphicsContext.current?.restoreGraphicsState()
+            return
+        }
+        drawString(r.place.name, in: NSRect(x: 18, y: b.maxY - 72, width: b.width - 36, height: 24),
+                   size: 20, weight: .semibold, color: white)
+        drawString(r.place.subtitle, in: NSRect(x: 18, y: b.maxY - 88, width: b.width - 36, height: 15),
+                   size: 11, weight: .medium, color: white.withAlphaComponent(0.75))
+        let t = "\(Int(r.temp.rounded()))°"
+        drawString(t, in: NSRect(x: 12, y: b.minY + 52, width: 200, height: 86),
+                   size: 74, weight: .thin, color: white)
+        drawString(r.condition.label, in: NSRect(x: 18, y: b.minY + 34, width: b.width - 36, height: 18),
+                   size: 14, weight: .semibold, color: white.withAlphaComponent(0.95))
+        if let d = r.days.first {
+            drawString("Min. \(Int(d.tmin.rounded()))°   Max. \(Int(d.tmax.rounded()))°",
+                       in: NSRect(x: 18, y: b.minY + 16, width: b.width - 36, height: 16),
+                       size: 12, weight: .medium, color: white.withAlphaComponent(0.85))
+        }
+        NSGraphicsContext.current?.restoreGraphicsState()
+
+        // Le symbole du ciel, en grand, en haut à droite de la température.
+        drawWeatherSymbol(r.condition.symbol, center: NSPoint(x: b.maxX - 54, y: b.minY + 96), size: 34)
+
+        // Le capteur de la maison, s'il y en a un dehors : la vraie mesure à
+        // côté de celle du modèle.
+        if let s = sensor {
+            let label = "Capteur maison \(String(format: "%.1f", s.temp))°"
+            let w = textWidth(label, size: 10, weight: .bold) + 30
+            let pill = NSRect(x: 18 + textWidth(t, size: 74, weight: .thin) + 8, y: b.minY + 100, width: w, height: 20)
+            NSColor.black.withAlphaComponent(0.28).setFill()
+            capsule(pill).fill()
+            drawSymbol("thermometer", center: NSPoint(x: pill.minX + 12, y: pill.midY), size: 9, weight: .bold, color: white)
+            drawString(label, in: NSRect(x: pill.minX + 22, y: pill.minY + 3, width: w - 24, height: 14),
+                       size: 10, weight: .bold, color: white)
+        }
+        if !trouble.isEmpty {
+            let w = min(b.width - 36, textWidth(trouble, size: 10.5, weight: .bold) + 20)
+            let pill = NSRect(x: 18, y: b.maxY - 112, width: w, height: 18)
+            dangerColor.withAlphaComponent(0.85).setFill()
+            capsule(pill).fill()
+            drawString(trouble, in: pill.insetBy(dx: 10, dy: 2), size: 10.5, weight: .bold, color: white)
+        }
+    }
+}
+EOF_BUDWEATHERPANEL_SWIFT
 
 cat << 'EOF_MAIN_SWIFT' > "$SRC_DIR/main.swift"
 import Cocoa
@@ -25860,6 +27975,12 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>BUD écoute le microphone uniquement pendant que vous tenez la dictée ouverte, et la reconnaissance se fait sur votre Mac.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>BUD transforme votre parole en texte sur l'appareil. Si ce Mac ne sait pas le faire hors ligne, BUD refuse la dictée plutôt que d'envoyer votre voix sur le réseau.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>BUD cherche votre box Somfy TaHoma sur le réseau local pour piloter les volets sans passer par Internet.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_kizboxdev._tcp</string>
+  </array>
 </dict>
 </plist>
 PLIST

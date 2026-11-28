@@ -346,6 +346,12 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>BUD écoute le microphone uniquement pendant que vous tenez la dictée ouverte, et la reconnaissance se fait sur votre Mac.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>BUD transforme votre parole en texte sur l'appareil. Si ce Mac ne sait pas le faire hors ligne, BUD refuse la dictée plutôt que d'envoyer votre voix sur le réseau.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>BUD cherche votre box Somfy TaHoma sur le réseau local pour piloter les volets sans passer par Internet.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_kizboxdev._tcp</string>
+  </array>
 </dict>
 </plist>
 PLIST
