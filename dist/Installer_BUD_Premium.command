@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.1 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.2 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -6650,7 +6650,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.1"
+let budVersion = "26.2"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -26724,11 +26724,22 @@ final class AtmosphereView: NSView {
         mist.type = .radial
         flash.backgroundColor = NSColor.white.cgColor
         flash.opacity = 0
+        layoutLayers()
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    // Une vue qui héberge ses calques ne reçoit pas toujours `layout()` :
+    // on cale les calques à chaque changement de taille, explicitement.
+    override func setFrameSize(_ s: NSSize) {
+        super.setFrameSize(s)
+        layoutLayers()
+    }
     override func layout() {
         super.layout()
+        layoutLayers()
+    }
+
+    private func layoutLayers() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         gradient.frame = bounds
@@ -26737,9 +26748,20 @@ final class AtmosphereView: NSView {
         let s = min(bounds.width, bounds.height) * 1.1
         halo.frame = NSRect(x: bounds.maxX - s * 0.75, y: bounds.maxY - s * 0.72, width: s, height: s)
         mist.frame = NSRect(x: -bounds.width * 0.3, y: 0, width: bounds.width * 1.6, height: bounds.height * 0.7)
-        emitter.emitterPosition = CGPoint(x: bounds.midX, y: bounds.maxY + 8)
-        emitter.emitterSize = CGSize(width: bounds.width * 1.2, height: 1)
+        placeEmitter()
         CATransaction.commit()
+    }
+
+    /// Les étoiles naissent sur tout le ciel ; la pluie et la neige tombent
+    /// d'une ligne au-dessus du bord haut.
+    private func placeEmitter() {
+        if emitter.emitterShape == .rectangle {
+            emitter.emitterPosition = CGPoint(x: bounds.midX, y: bounds.midY + bounds.height * 0.2)
+            emitter.emitterSize = CGSize(width: bounds.width, height: bounds.height * 0.6)
+        } else {
+            emitter.emitterPosition = CGPoint(x: bounds.midX, y: bounds.maxY + 8)
+            emitter.emitterSize = CGSize(width: bounds.width * 1.2, height: 1)
+        }
     }
 
     private func c(_ r: Int, _ g: Int, _ b: Int) -> CGColor {
@@ -26866,13 +26888,7 @@ final class AtmosphereView: NSView {
             break
         }
         emitter.emitterCells = cells
-        if emitter.emitterShape == .rectangle {
-            emitter.emitterPosition = CGPoint(x: bounds.midX, y: bounds.midY + bounds.height * 0.2)
-            emitter.emitterSize = CGSize(width: bounds.width, height: bounds.height * 0.6)
-        } else {
-            emitter.emitterPosition = CGPoint(x: bounds.midX, y: bounds.maxY + 8)
-            emitter.emitterSize = CGSize(width: bounds.width * 1.2, height: 1)
-        }
+        placeEmitter()
 
         // L'orage : un éclair qui blanchit le ciel, deux fois en sept secondes.
         flash.removeAllAnimations()

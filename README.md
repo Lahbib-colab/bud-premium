@@ -4,7 +4,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 Écrit en Swift et AppKit pur. Aucune dépendance externe, aucune télémétrie. Ne quittent votre Mac que ce que vous adressez à Google (votre courrier Gmail), les coordonnées de la ville choisie pour la météo, et — seulement si vous y mettez une clé — les adresses des liens à vérifier.
 
-**Version 26.0** · by Lahbib.AI
+**Version 26.2** · by Lahbib.AI
 
 [![build](https://github.com/Lahbib-colab/bud-premium/actions/workflows/build.yml/badge.svg)](https://github.com/Lahbib-colab/bud-premium/actions/workflows/build.yml)
 
@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.1 – 26.2** | **Météo en bento** : grande carte au ciel en calques Core Animation, courbe des 24 h, cinq jours, vent, humidité, UV ; villes choisies dans des suggestions. **Maison multi-ponts, sans Raccourcis** : Somfy TaHoma en local, Aqara (Chine ou Europe), caméra G3 en RTSP, chauffage Netatmo ; tuiles par pièce, scènes multi-ponts. |
 | **26.0** | **Agents 100 % réels** : plus de démo ni de données d'exemple. Nouvel agent **Fichiers, PDF & OCR** (Vision, PDFKit, ImageIO), fichiers glissés sur le Flux ou le chat. Rangement réel du Bureau, liens raccourcis déroulés, VirusTotal en option. |
 | **25.6 – 25.9** | **Mise à jour intégrée** de bout en bout : bannière de verre dans la barre latérale, progression détaillée, paquet vérifié avant tout remplacement, mot de passe demandé si le dossier est protégé, retour automatique à l'ancienne version si la nouvelle ne démarre pas. |
 | **25.5** | L'onglet Outils disparaît : capture, veille, verrouillage et agents passent dans le **chat**, derrière une pilule *Outils*. Compte à rebours avant la mise en veille, confirmation avant de vider la corbeille, miniature de la capture dans le fil. |
@@ -276,7 +277,7 @@ Les liens sont des courbes qui s'animent dans la couleur de l'agent quand il tra
 | **Nettoyage & Rangement** | installeurs déjà utilisés, gros fichiers oubliés et fichiers suspects des téléchargements ; fichiers du Bureau non ouverts depuis 30 jours, proposés au **rangement** dans `Documents/Bureau rangé par BUD/<type>` ; applications non ouvertes depuis 120 jours, avec leurs restes dans la bibliothèque. Tailles et dates réelles. Jamais proposées : les apps d'Apple, les apps ouvertes, BUD lui-même. |
 | **Cybersécurité** | liens du presse-papiers, d'un champ de saisie et des derniers messages : IP nues, ports inhabituels, punycode, alphabets mêlés, extensions à risque, « @ » trompeurs, sosies de marques (`paypa1`, `micros0ft`). Les liens raccourcis sont **déroulés** auprès du raccourcisseur, sans jamais contacter la destination, qui est analysée à son tour. En option, avec vos propres clés rangées au trousseau : Google Safe Browsing et **VirusTotal** (consultation seule, jamais de soumission). Verdicts en ligne gardés 24 h en cache. Sans lien : « En attente d'URL ou de lien à analyser ». |
 | **Fichiers, PDF & OCR** | des PDF et des images **glissés sur le Flux ou le chat**, ou choisis. *Texte (OCR)* : Vision, en français et en anglais ; pour un PDF, le texte que la page porte déjà, et la reconnaissance seulement pour les pages scannées — le texte va au presse-papiers et dans un `.txt`. *Fusionner* : PDFKit, dans l'ordre reçu. *Compresser* : PDF réécrits avec réduction des images, images réencodées par ImageIO, gain mesuré en octets ; un résultat plus gros que l'original est retiré. Jamais d'écrasement : chaque résultat est un nouveau fichier. |
-| **Météo & Maison** | le ciel du moment, relevé à la demande, et les commandes de chauffage, de lumières et de caméra trouvées dans votre dossier de raccourcis Maison. Un relevé qui échoue est un échec, avec sa raison — jamais l'ancien présenté comme frais. |
+| **Météo & Maison** | le ciel du moment, relevé à la demande ou à chaque relevé automatique, et l'état réel de la maison : chauffage Netatmo, volets TaHoma, capteurs Aqara, caméra G3, et le pont en échec avec sa raison. Un relevé qui échoue est un échec — jamais l'ancien présenté comme frais. |
 
 **Rien ne se supprime sans fiche.** Ce qui toucherait au disque revient en fiche d'approbation : une case par élément, sa raison, sa taille, le total qui suit les coches. Seuls les installeurs anciens arrivent cochés ; tout part à la **corbeille**, jamais à la destruction.
 
@@ -396,20 +397,30 @@ La section **Stockage** colore l'alerte au lieu de l'écrire en gris : l'anneau,
 
 ### Maison
 
-**Météo** — la disposition de l'application Météo d'Apple : la ville, la température en grand, le ciel en mots, maximum et minimum ; douze heures en bande avec ressenti, vent et humidité ; sept jours avec une barre qui situe chaque journée dans les températures de toute la semaine, du bleu froid à l'orange chaud. La probabilité de pluie s'affiche dès 20 %.
+**Météo** — une carte *bento* compacte. À gauche, la grande carte : la ville, la température en grande typographie fine, le ciel en mots, minimum et maximum, et un champ de recherche. À droite, trois micro-tuiles : **vent** (vitesse, rafales, flèche de direction), **humidité** (avec le ressenti), **UV et pluie** (indice et niveau, probabilité sous trois heures). Dessous, la **courbe des 24 heures**, lissée, avec un dégradé sous la courbe, la pluie probable en petites barres bleues, et un point lumineux à la minute présente ; au survol, l'heure et la température sous le pointeur. Enfin **cinq jours** avec des barres de plage thermique du bleu au jaune et à l'orange.
 
-Le fond est **un ciel qui bouge** : soleil qui respire, nuages sur trois plans à trois vitesses, pluie oblique plus ou moins dense, neige qui se balance, brouillard, orage qui illumine tout le ciel, lune et étoiles la nuit. La scène ne s'anime que si on la regarde.
+**Le ciel est fait de calques Core Animation** — dégradé, halo de soleil ou de lune qui respire, brume qui dérive, émetteur de gouttes, de flocons ou d'étoiles, éclair d'orage — que le serveur de fenêtres anime seul : le processeur de BUD ne travaille qu'au changement de ciel.
 
-Les données viennent d'**Open-Meteo**, gratuit et sans clé pour un usage personnel, sous licence CC BY 4.0 — d'où la mention de la source en bas du panneau. WeatherKit, la météo d'Apple, exige un compte développeur payant. Seules partent les coordonnées de la ville choisie, arrondies au centième ; BUD ne demande pas la position du Mac. Relevé toutes les trente minutes au plus, le dernier gardé sur disque pour un affichage immédiat.
+**La ville se choisit dans des suggestions** Open-Meteo, au fil de la frappe, au clavier ou à la souris, avec la région pour distinguer les homonymes. Une ville choisie est gardée avec ses coordonnées et n'est plus jamais géocodée : elle ne peut plus être « introuvable ». Si un capteur de la maison est marqué **extérieur**, sa vraie mesure s'affiche en badge à côté de celle du modèle.
 
-**Maison** — vos objets HomeKit, en tuiles comme dans l'application Maison. HomeKit n'est pas ouvert aux applications AppKit : Apple le réserve sur Mac aux applications Catalyst munies d'un droit délivré à un compte payant. BUD passe donc par **Raccourcis**, qui sait « Contrôler la maison » :
+Les données viennent d'**Open-Meteo**, gratuit et sans clé pour un usage personnel, sous licence CC BY 4.0 — d'où la mention en bas du panneau. Seules partent les coordonnées de la ville, arrondies au centième. BUDs suit le ciel réel : lunettes au soleil, réfléchi sous les nuages, déçu sous la pluie, étourdi sous l'orage — une fois par changement de ciel, pas toutes les trente minutes.
 
-1. Dans Raccourcis, créez un dossier **BUD Maison**.
-2. Créez-y un raccourci par commande — « Lumière salon », « Bonne nuit », « Chauffage 20° »…
-3. Ajoutez-y l'action *Contrôler la maison* et choisissez la scène ou l'accessoire.
-4. Revenez dans BUD et cliquez sur **Recharger**.
+**Maison** — un contrôle direct de vos appareils, **sans Raccourcis**, pont par pont. *+ Ajouter un pont* ouvre une feuille avec quatre types :
 
-Chaque tuile prend une icône et une couleur d'après son nom — ampoule, lune, prise, thermomètre, serrure, volets… —, tourne pendant l'exécution, puis affiche une coche ou un point d'exclamation avec le message rendu par le raccourci. Au-delà de vingt secondes, il est arrêté. À la voix : « Hey Bud, lumière salon ». **BUD ne voit jamais vos appareils** : il ne peut lancer que ce que vous avez mis dans ce dossier.
+| Pont | Comment BUD lui parle | Ce qu'il faut |
+|---|---|---|
+| **Somfy TaHoma** | API locale *Developer Mode*, sur le réseau de la maison, sans Internet. Box trouvée par Bonjour (`_kizboxdev._tcp`), certificat vérifié contre l'autorité Overkiz et le nom de la box. Volets : position 0–100 %, monter, descendre, *My* (ou stop). | Le mode développeur activé dans l'app TaHoma, et un jeton local généré depuis ce menu. |
+| **Hub Aqara** | Open API v3, requêtes signées, **région au choix** — *Chine (open-cn.aqara.com)*, *Europe (open-ger.aqara.com)*, États-Unis, Corée, Russie, Singapour. Pièces, capteurs de température et d'humidité, contacts d'ouverture, prises (marche/arrêt), batteries. | Un projet sur le portail développeur Aqara (Appid, Keyid, AppKey), puis le code reçu sur votre compte Aqara. |
+| **Caméra Aqara G3** | Flux RTSP local. BUD vérifie que la caméra répond, prend une image avec **ffmpeg** s'il est installé, ouvre le flux dans **VLC ou IINA** s'ils le sont. | RTSP LAN activé dans Aqara Home. macOS ne lit pas le RTSP seul : sans ffmpeg ni lecteur, BUD le dit. |
+| **Chauffage Netatmo** | Energy API, OAuth2 dans une fenêtre Netatmo (`ASWebAuthenticationSession`) : température mesurée, état de chauffe, consigne + / − par demi-degré, modes *Planning*, *Absent*, *Hors-gel*. Jetons renouvelés seuls. | Une application sur le portail développeur Netatmo, avec l'adresse de retour `budpremium://netatmo`. |
+
+En haut du panneau, une pastille par pont : verte quand il répond, **rouge avec la vraie raison** sinon — jeton refusé, box introuvable sur le réseau, signature refusée, quota atteint. Puis les **pièces en filtres** (celles des ponts ; clic droit sur une tuile pour en changer), et les **scènes multi-ponts**, composées de ce qui est réellement installé : *Départ* ferme les volets et passe le chauffage en *Absent*, *Retour* fait l'inverse, *Nuit* ferme les volets, *Hors-gel* protège la maison.
+
+Les **tuiles** sont spécialisées : volet (ouverture en grand, curseur, ↑ My ↓), chauffage (mesure en grand, consigne − / +, mode, flamme quand il chauffe), caméra (image du flux, ouverture du flux), capteur (température, humidité, batterie, « Dehors »), contact, prise (interrupteur). Chaque commande affiche la vraie réponse — « commande acceptée par la box », « consigne 20,5° acceptée », ou la raison du refus — puis l'état est relu. BUDs passe au travail pendant, content ou déçu ensuite.
+
+**Au chat et à la voix** : « ferme les volets du salon », « volets à 40 », « chauffage à 20 », « mode absent », « départ », « allume la prise du bureau ».
+
+**Les secrets** — jetons, AppKey, secret client, adresse RTSP qui porte l'identifiant de la caméra — vivent dans le trousseau (service `fr.lahbib.bud.home`, lisibles Mac déverrouillé, jamais synchronisés). `home-bridges.json` ne garde que les ponts, leurs paramètres non secrets et vos choix de pièces.
 
 ### Système
 
@@ -479,6 +490,8 @@ Les choix vivent dans un dictionnaire indexé par action, et non dans un champ p
 ├── quicknotes.md           journal des captures
 ├── weather.json            le dernier relevé météo
 ├── link-verdicts.json      verdicts en ligne des liens, 24 h
+├── home-bridges.json       les ponts de la maison (sans secrets), vos pièces
+├── overkiz-root-ca-2048.crt l'autorité des box TaHoma, téléchargée une fois
 ├── update.log              le journal des mises à jour
 ├── agents/                 demandes et réponses des agents
 ├── scripts/                vos sous-agents
@@ -500,7 +513,7 @@ Le schéma JSON est tolérant : chaque clé inconnue est ignorée, chaque clé a
 | Capture d'écran | Confidentialité → Enregistrement de l'écran — BUD le vérifie avant et propose d'ouvrir le réglage |
 | Dictée et « Hey Bud » | Confidentialité → Microphone, et Reconnaissance vocale |
 | Ranger et nettoyer des fichiers | Confidentialité → Fichiers et dossiers |
-| Commandes Maison | Raccourcis peut demander votre accord à la première exécution d'un raccourci |
+| Box Somfy TaHoma | Confidentialité → Réseau local (macOS 15) : BUD cherche la box sur le Wi-Fi de la maison |
 
 Aucune n'est demandée au lancement : chacune arrive à la première utilisation réelle de la fonction concernée.
 
@@ -583,7 +596,7 @@ Le Flux n'est pas n8n : c'est une façon de montrer et d'organiser les agents de
 
 L'analyse des liens n'est pas un antivirus ni une liste noire à jour : elle reconnaît les formes d'hameçonnage. Pour confronter les liens à une base de menaces, ajoutez votre propre clé Google Safe Browsing.
 
-BUD ne parle pas à HomeKit directement : il lance les raccourcis que vous avez créés. Il ne connaît ni l'état de vos accessoires, ni leur liste.
+BUD ne parle pas à HomeKit : Apple le réserve aux applications Catalyst munies d'un droit délivré à un compte payant. Il parle directement à vos ponts — TaHoma, Aqara, Netatmo, la caméra G3. Il ne commissionne pas d'appareil Matter, et ne lit pas le RTSP sans ffmpeg ou un lecteur installé.
 
 La météo n'est pas celle d'Apple : WeatherKit exige un compte développeur payant. Elle vient d'Open-Meteo.
 

@@ -2,6 +2,38 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.2 — Météo en bento, Maison en direct
+
+*La 26.1 contenait déjà tout ceci, publiée sans ses notes ; la 26.2 les ajoute et cale le ciel au premier affichage.*
+
+### Météo
+
+**Une carte bento compacte.** La grande carte porte la ville, la température en grande typographie fine, le ciel en mots, minimum et maximum. Trois micro-tuiles à côté : vent (vitesse, rafales, flèche de direction), humidité (et ressenti), UV et pluie (indice, niveau, probabilité sous trois heures). Dessous, la courbe des 24 heures — Catmull-Rom vers Bézier, dégradé sous la courbe, pluie en petites barres bleues, point lumineux à la minute présente, lecture au survol — et cinq jours en barres de plage thermique.
+
+**Le ciel en calques Core Animation.** Dégradé selon le ciel et le jour, halo de soleil ou de lune qui respire, brume qui dérive, `CAEmitterLayer` pour la pluie, la neige et les étoiles, éclair d'orage en animation d'opacité. Plus de redessin trente fois par seconde : le serveur de fenêtres anime seul.
+
+**Des villes qu'on choisit.** Suggestions Open-Meteo au fil de la frappe (300 ms après la dernière touche, les réponses périmées ignorées), au clavier ou à la souris, avec la région. La ville choisie est gardée avec ses coordonnées : plus de géocodage, plus de « ville introuvable ».
+
+**Le capteur de la maison.** Un capteur Aqara marqué « extérieur » — ou rangé dans une pièce nommée Jardin, Balcon, Terrasse… — affiche sa vraie mesure en badge à côté de celle du modèle.
+
+**BUDs suit le ciel réel**, une fois par changement de ciel, et le nœud Météo du Flux reçoit chaque relevé automatique.
+
+### Maison
+
+**Plus de Raccourcis.** Le dossier « BUD Maison » et `/usr/bin/shortcuts` quittent BUD. Le panneau parle directement aux ponts, réunis dans `SmartHomeHub` :
+- **Somfy TaHoma** — API locale Developer Mode : découverte Bonjour `_kizboxdev._tcp` (code PIN lu dans l'enregistrement TXT), port 8443, jeton Bearer, certificat accepté seulement s'il descend de l'autorité Overkiz *et* porte le nom de la box, même jointe par son adresse IP. Volets : `setClosure`, `open`, `close`, `my`, `stop`. Pièces lues dans l'installation.
+- **Aqara** — Open API v3, région explicite (Chine `open-cn.aqara.com`, Europe `open-ger.aqara.com`, et les autres), signature MD5 des en-têtes, code de vérification puis jetons, renouvellement automatique sur le code 108. Pièces, température, humidité, contacts, prises, batteries.
+- **Caméra G3** — RTSP local : test de joignabilité, image par ffmpeg, flux dans VLC ou IINA. macOS ne lit pas le RTSP seul, et BUD ne livre pas de décodeur tiers : sans eux, il le dit.
+- **Netatmo Énergie** — OAuth2 par `ASWebAuthenticationSession`, avec contrôle du `state` ; `homesdata`, `homestatus`, `setroomthermpoint` (demi-degrés), `setthermmode` (Planning, Absent, Hors-gel).
+
+**Les secrets au trousseau**, sous un service à part (`fr.lahbib.bud.home`), lisibles seulement Mac déverrouillé et jamais synchronisés. Sur disque, `home-bridges.json` ne garde que les ponts et vos pièces.
+
+**Une grille par pièce**, des filtres, des **scènes multi-ponts** composées de ce qui est installé (*Départ*, *Retour*, *Nuit*, *Hors-gel*), et des tuiles spécialisées : volet, chauffage, caméra, capteur, contact, prise. Chaque commande affiche la vraie réponse, puis l'état est relu ; chaque pont affiche sa vraie erreur. Les ponts sont relus toutes les deux minutes tant que le panneau est ouvert.
+
+**Au chat** : « ferme les volets du salon », « volets à 40 », « chauffage à 20 », « mode absent », « départ », « allume la prise ».
+
+**macOS 15** demandera l'autorisation *Réseau local* à la première recherche de la box TaHoma : elle est déclarée dans le paquet.
+
 ## 26.0 — des agents réels, et un quatrième
 
 **Plus de démo, plus de simulation, plus de données d'exemple.** Le bouton *Démo* et le bouton *Visages* quittent le Flux, *Simuler* quitte l'inspecteur, et `BudFlowSamples.swift` quitte le dépôt ; le bouton *Simuler* de l'onglet Agents, qui fabriquait une fausse demande, devient *Relire*. Le contrat `BudAgent` n'a plus de méthode `simulate` : un agent tourne sur le vrai Mac ou ne tourne pas. Sans entrée, il dit qu'il attend ; en échec, il dit pourquoi ; et BUDs prend l'expression du résultat réel.
