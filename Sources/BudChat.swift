@@ -20,6 +20,15 @@ struct ChatMsg {
     var image: NSImage? = nil
     var tapLabel: String? = nil
     var tap: (() -> Void)? = nil
+    /// Des boutons sous la bulle : « Texte (OCR) », « Fusionner »… Chacun
+    /// lance une vraie opération, qui répond dans sa propre bulle.
+    var actions: [ChatAction] = []
+}
+
+struct ChatAction {
+    let title: String
+    let icon: String
+    let perform: () -> Void
 }
 
 struct ToolBubble {
@@ -560,6 +569,7 @@ final class ChatBubble: NSView {
         let ih = imageHeight(m.image, width: inner)
         if ih > 0 { h += ih + 10 }
         if m.tapLabel != nil { h += 20 }
+        if !m.actions.isEmpty { h += 36 }
         return h
     }
 
@@ -571,6 +581,18 @@ final class ChatBubble: NSView {
         let x: CGFloat = 16 + (msg.tool == nil ? 0 : ChatBubble.iconW)
         let w = frame.width - 16 - x
         var y: CGFloat = 13
+        if !msg.actions.isEmpty {
+            var bx = x
+            for a in msg.actions {
+                let b = GlassButton(frame: NSRect(x: bx, y: y - 3, width: 100, height: 28),
+                                    title: a.title, icon: a.icon, compact: true)
+                b.frame.size.width = b.idealWidth()
+                b.onClick = { _ in a.perform() }
+                addSubview(b)
+                bx += b.frame.width + 8
+            }
+            y += 36
+        }
         if msg.tapLabel != nil {
             tapRect = NSRect(x: x, y: y - 2, width: w, height: 16)
             y += 20
@@ -737,6 +759,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         pill = ToolPillView(frame: NSRect(x: 0, y: 62, width: pw, height: 32))
         pill.onClick = { [weak self] in self?.toggleToolMenu() }
         addSubview(pill)
+        registerForDraggedTypes([.fileURL])
 
         // Suggestions rapides
         var x: CGFloat = pw + 8
@@ -839,6 +862,61 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         onStatus?("BUD réfléchit…")
     }
 
+    // ═══════════ Fichiers déposés ═══════════
+    //
+    //  Des PDF ou des images lâchés sur le chat : BUD les prend, dit ce
+    //  qu'il a reçu, et propose ce qu'il sait vraiment en faire — fusionner
+    //  seulement s'il y a au moins deux PDF. Chaque bouton lance l'agent
+    //  Fichiers sur ces fichiers-là, sans repasser par un sélecteur.
+
+    private let dropGlow = DropGlowView()
+
+    private func droppedURLs(_ info: NSDraggingInfo) -> [URL] {
+        (info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                             options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let ok = droppedURLs(sender).contains { FileToolkitAgent.usable($0) }
+        if ok && dropGlow.superview == nil {
+            dropGlow.frame = bounds
+            addSubview(dropGlow)
+        }
+        return ok ? .copy : []
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { dropGlow.removeFromSuperview() }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dropGlow.removeFromSuperview()
+        let all = droppedURLs(sender)
+        let fk = FileToolkitAgent.shared
+        guard fk.accept(files: all) else {
+            append(ChatMsg(fromBud: true, text: "Je ne sais traiter que des PDF et des images.", date: Date()))
+            return false
+        }
+        let kept = fk.files
+        let pdfs = kept.filter { FileToolkitAgent.pdfExt.contains($0.pathExtension.lowercased()) }.count
+        var ops: [FileOp] = [.ocr]
+        if pdfs >= 2 { ops.append(.merge) }
+        ops.append(.compress)
+        let names = kept.prefix(3).map { $0.lastPathComponent }.joined(separator: ", ")
+        var text = "\(kept.count) fichier\(kept.count > 1 ? "s" : "") reçu\(kept.count > 1 ? "s" : "") : \(names)\(kept.count > 3 ? "…" : "")."
+        if kept.count < all.count { text += " \(all.count - kept.count) ignoré\(all.count - kept.count > 1 ? "s" : "") (ni PDF ni image)." }
+        var m = ChatMsg(fromBud: true, text: text + " Que voulez-vous en faire ?", date: Date())
+        m.tool = ToolBubble(icon: "tray.and.arrow.down.fill", tint: fk.tint, phase: .ok)
+        m.actions = ops.map { op in
+            ChatAction(title: op.title, icon: op.icon, perform: { [weak self] in
+                self?.run(BudToolCatalog.agentTool(id: "dropped-\(op.rawValue)", agent: fk.id, title: op.title,
+                                                   subtitle: "", icon: op.icon, tint: fk.tint, phrases: [],
+                                                   category: .files,
+                                                   prepare: { fk.op = op; return !fk.files.isEmpty }))
+            })
+        }
+        append(m)
+        BudToolManager.shared.onExpression?(.reflection, 4)
+        return true
+    }
+
     // ═══════════ Les outils ═══════════
 
     private func toggleToolMenu() {
@@ -886,9 +964,15 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
 
     /// Le point d'entrée unique : pilule, phrase du chat, voix.
     func runTool(_ id: String) {
+        guard let t = BudToolManager.shared.tool(id) else { return }
+        run(t)
+    }
+
+    /// Un outil, inscrit ou fabriqué sur place — les boutons d'une bulle de
+    /// fichiers déposés en fabriquent un, sans sélecteur.
+    func run(_ t: BudTool) {
         let mgr = BudToolManager.shared
-        guard let t = mgr.tool(id) else { return }
-        guard !mgr.isRunning(id), confirmBar == nil else {
+        guard !mgr.isRunning(t.id), confirmBar == nil else {
             append(ChatMsg(fromBud: true, text: "Un instant, « \(t.title) » est déjà en cours.", date: Date()))
             return
         }

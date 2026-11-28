@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 25.9 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.0 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -119,17 +119,6 @@ final class AgentCenter {
 
     func clearAll() { for r in requests { answer(r, reply: "dismissed") } }
 
-    func createDemoRequest() {
-        let r = AgentRequest(id: UUID().uuidString, source: "Démo",
-                             title: "Lancer la commande ?",
-                             detail: "L'agent veut exécuter une migration de base de données.",
-                             path: FileManager.default.homeDirectoryForCurrentUser.path,
-                             kind: "approval", created: Date().timeIntervalSince1970)
-        if let d = try? JSONEncoder().encode(r) {
-            try? d.write(to: dir.appendingPathComponent("\(r.id).json"))
-        }
-        reload(announce: true)
-    }
 }
 
 final class AgentsPanelView: NSView {
@@ -177,7 +166,7 @@ final class AgentsPanelView: NSView {
 
         let bw = (W - 36) / 4
         let items: [(String, String, () -> Void)] = [
-            ("Simuler", "wand.and.stars", { AgentCenter.shared.createDemoRequest() }),
+            ("Relire", "arrow.clockwise", { AgentCenter.shared.reload(announce: false) }),
             ("Tout ignorer", "xmark.circle", { [weak self] in
                 AgentCenter.shared.clearAll()
                 self?.onAnswered?("Demandes ignorées")
@@ -3842,6 +3831,15 @@ struct ChatMsg {
     var image: NSImage? = nil
     var tapLabel: String? = nil
     var tap: (() -> Void)? = nil
+    /// Des boutons sous la bulle : « Texte (OCR) », « Fusionner »… Chacun
+    /// lance une vraie opération, qui répond dans sa propre bulle.
+    var actions: [ChatAction] = []
+}
+
+struct ChatAction {
+    let title: String
+    let icon: String
+    let perform: () -> Void
 }
 
 struct ToolBubble {
@@ -4382,6 +4380,7 @@ final class ChatBubble: NSView {
         let ih = imageHeight(m.image, width: inner)
         if ih > 0 { h += ih + 10 }
         if m.tapLabel != nil { h += 20 }
+        if !m.actions.isEmpty { h += 36 }
         return h
     }
 
@@ -4393,6 +4392,18 @@ final class ChatBubble: NSView {
         let x: CGFloat = 16 + (msg.tool == nil ? 0 : ChatBubble.iconW)
         let w = frame.width - 16 - x
         var y: CGFloat = 13
+        if !msg.actions.isEmpty {
+            var bx = x
+            for a in msg.actions {
+                let b = GlassButton(frame: NSRect(x: bx, y: y - 3, width: 100, height: 28),
+                                    title: a.title, icon: a.icon, compact: true)
+                b.frame.size.width = b.idealWidth()
+                b.onClick = { _ in a.perform() }
+                addSubview(b)
+                bx += b.frame.width + 8
+            }
+            y += 36
+        }
         if msg.tapLabel != nil {
             tapRect = NSRect(x: x, y: y - 2, width: w, height: 16)
             y += 20
@@ -4559,6 +4570,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         pill = ToolPillView(frame: NSRect(x: 0, y: 62, width: pw, height: 32))
         pill.onClick = { [weak self] in self?.toggleToolMenu() }
         addSubview(pill)
+        registerForDraggedTypes([.fileURL])
 
         // Suggestions rapides
         var x: CGFloat = pw + 8
@@ -4661,6 +4673,61 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         onStatus?("BUD réfléchit…")
     }
 
+    // ═══════════ Fichiers déposés ═══════════
+    //
+    //  Des PDF ou des images lâchés sur le chat : BUD les prend, dit ce
+    //  qu'il a reçu, et propose ce qu'il sait vraiment en faire — fusionner
+    //  seulement s'il y a au moins deux PDF. Chaque bouton lance l'agent
+    //  Fichiers sur ces fichiers-là, sans repasser par un sélecteur.
+
+    private let dropGlow = DropGlowView()
+
+    private func droppedURLs(_ info: NSDraggingInfo) -> [URL] {
+        (info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                             options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let ok = droppedURLs(sender).contains { FileToolkitAgent.usable($0) }
+        if ok && dropGlow.superview == nil {
+            dropGlow.frame = bounds
+            addSubview(dropGlow)
+        }
+        return ok ? .copy : []
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { dropGlow.removeFromSuperview() }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dropGlow.removeFromSuperview()
+        let all = droppedURLs(sender)
+        let fk = FileToolkitAgent.shared
+        guard fk.accept(files: all) else {
+            append(ChatMsg(fromBud: true, text: "Je ne sais traiter que des PDF et des images.", date: Date()))
+            return false
+        }
+        let kept = fk.files
+        let pdfs = kept.filter { FileToolkitAgent.pdfExt.contains($0.pathExtension.lowercased()) }.count
+        var ops: [FileOp] = [.ocr]
+        if pdfs >= 2 { ops.append(.merge) }
+        ops.append(.compress)
+        let names = kept.prefix(3).map { $0.lastPathComponent }.joined(separator: ", ")
+        var text = "\(kept.count) fichier\(kept.count > 1 ? "s" : "") reçu\(kept.count > 1 ? "s" : "") : \(names)\(kept.count > 3 ? "…" : "")."
+        if kept.count < all.count { text += " \(all.count - kept.count) ignoré\(all.count - kept.count > 1 ? "s" : "") (ni PDF ni image)." }
+        var m = ChatMsg(fromBud: true, text: text + " Que voulez-vous en faire ?", date: Date())
+        m.tool = ToolBubble(icon: "tray.and.arrow.down.fill", tint: fk.tint, phase: .ok)
+        m.actions = ops.map { op in
+            ChatAction(title: op.title, icon: op.icon, perform: { [weak self] in
+                self?.run(BudToolCatalog.agentTool(id: "dropped-\(op.rawValue)", agent: fk.id, title: op.title,
+                                                   subtitle: "", icon: op.icon, tint: fk.tint, phrases: [],
+                                                   category: .files,
+                                                   prepare: { fk.op = op; return !fk.files.isEmpty }))
+            })
+        }
+        append(m)
+        BudToolManager.shared.onExpression?(.reflection, 4)
+        return true
+    }
+
     // ═══════════ Les outils ═══════════
 
     private func toggleToolMenu() {
@@ -4708,9 +4775,15 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
 
     /// Le point d'entrée unique : pilule, phrase du chat, voix.
     func runTool(_ id: String) {
+        guard let t = BudToolManager.shared.tool(id) else { return }
+        run(t)
+    }
+
+    /// Un outil, inscrit ou fabriqué sur place — les boutons d'une bulle de
+    /// fichiers déposés en fabriquent un, sans sélecteur.
+    func run(_ t: BudTool) {
         let mgr = BudToolManager.shared
-        guard let t = mgr.tool(id) else { return }
-        guard !mgr.isRunning(id), confirmBar == nil else {
+        guard !mgr.isRunning(t.id), confirmBar == nil else {
             append(ChatMsg(fromBud: true, text: "Un instant, « \(t.title) » est déjà en cours.", date: Date()))
             return
         }
@@ -6536,7 +6609,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "25.9"
+let budVersion = "26.0"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -8255,6 +8328,444 @@ final class BudSprite {
 }
 EOF_BUDFACE_SWIFT
 
+cat << 'EOF_BUDFILETOOLKIT_SWIFT' > "$SRC_DIR/BudFileToolkit.swift"
+import Cocoa
+import Vision
+import PDFKit
+import Quartz
+import ImageIO
+import UniformTypeIdentifiers
+
+// ═══════════════════════════════════════════════════════════
+//  Fichiers, PDF & OCR
+//
+//  Trois opérations, toutes sur la machine, aucune ne quitte
+//  le Mac :
+//
+//    • Texte (OCR)  Vision lit les images ; pour un PDF, BUD
+//                   prend d'abord le texte que la page porte
+//                   déjà, et ne passe à la reconnaissance que
+//                   pour les pages scannées. Le texte va au
+//                   presse-papiers et dans un .txt.
+//    • Fusionner    PDFKit assemble les PDF dans l'ordre reçu.
+//    • Compresser   PDF réécrits avec réduction des images,
+//                   images réencodées par ImageIO. Le gain est
+//                   mesuré en octets ; un fichier qui ne gagne
+//                   rien est supprimé plutôt que livré.
+//
+//  Jamais d'écrasement : chaque résultat est un nouveau
+//  fichier, à côté de l'original, sous un nom qui le dit
+//  — « rapport (fusion).pdf ». Si le dossier est en lecture
+//  seule, le résultat va dans Téléchargements.
+//
+//  Les fichiers arrivent par glisser-déposer sur le Flux ou
+//  le chat, ou par « Choisir des fichiers… ».
+// ═══════════════════════════════════════════════════════════
+
+enum FileOp: String {
+    case ocr, merge, compress
+
+    var title: String {
+        switch self {
+        case .ocr:      return "Texte (OCR)"
+        case .merge:    return "Fusionner les PDF"
+        case .compress: return "Compresser"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .ocr:      return "text.viewfinder"
+        case .merge:    return "doc.on.doc.fill"
+        case .compress: return "arrow.down.right.and.arrow.up.left"
+        }
+    }
+}
+
+final class FileToolkitAgent: BudAgent {
+    static let shared = FileToolkitAgent()
+
+    let id = "files"
+    let name = "Fichiers, PDF & OCR"
+    let summary = "Texte des images et des scans, fusion et compression de PDF, compression d'images. Tout en local."
+    let icon = "doc.text.magnifyingglass"
+    var tint: NSColor { NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.30, alpha: 1) }
+    let sources = [
+        FlowSource(id: "dropped", title: "Fichiers déposés", icon: "tray.and.arrow.down.fill",
+                   tint: NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.30, alpha: 1),
+                   note: "Les fichiers glissés sur le Flux ou le chat, ou choisis. Lus sur place, jamais envoyés.")
+    ]
+
+    /// Les fichiers reçus, dans l'ordre — l'ordre d'une fusion.
+    private(set) var files: [URL] = []
+    /// L'opération à faire au prochain passage.
+    var op: FileOp = .ocr
+
+    static let pdfExt: Set<String> = ["pdf"]
+    static let imageExt: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "gif", "bmp", "webp"]
+
+    static func usable(_ u: URL) -> Bool {
+        let e = u.pathExtension.lowercased()
+        return pdfExt.contains(e) || imageExt.contains(e)
+    }
+
+    func accept(files new: [URL]) -> Bool {
+        let ok = new.filter { FileToolkitAgent.usable($0) }
+        guard !ok.isEmpty else { return false }
+        files = ok
+        BudAgentManager.shared.touch(id)
+        return true
+    }
+
+    var inputSummary: String? {
+        guard !files.isEmpty else { return "Aucun fichier : glissez-en sur le Flux ou le chat, ou choisissez-les." }
+        let names = files.prefix(3).map { $0.lastPathComponent }.joined(separator: ", ")
+        return "\(files.count) fichier\(files.count > 1 ? "s" : "") : \(names)\(files.count > 3 ? "…" : "")"
+    }
+
+    var actions: [AgentAction] {
+        var a = [AgentAction(title: "Choisir…", icon: "folder", perform: { [weak self] in _ = self?.choose() })]
+        for o in [FileOp.ocr, .merge, .compress] {
+            a.append(AgentAction(title: o.title, icon: o.icon, prominent: o == .ocr && !files.isEmpty,
+                                 perform: { [weak self] in self?.start(o) }))
+        }
+        return a
+    }
+
+    func start(_ o: FileOp) {
+        op = o
+        BudAgentManager.shared.run(id)
+    }
+
+    /// Le sélecteur du système. Vrai si des fichiers ont été choisis.
+    @discardableResult
+    func choose(only: FileOp? = nil) -> Bool {
+        let p = NSOpenPanel()
+        p.allowsMultipleSelection = true
+        p.canChooseDirectories = false
+        p.message = only == .merge ? "Choisissez les PDF à fusionner, dans l'ordre voulu."
+                                   : "Choisissez des PDF ou des images."
+        let types: [UTType] = only == .merge ? [.pdf] : [.pdf, .image]
+        p.allowedContentTypes = types
+        NSApp.activate(ignoringOtherApps: true)
+        guard p.runModal() == .OK, !p.urls.isEmpty else { return false }
+        return accept(files: p.urls)
+    }
+
+    // ═════════════ Exécution ═════════════
+
+    func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
+        let list = files, op = self.op
+        guard !list.isEmpty else {
+            return done(AgentResult(status: .idle, expression: .neutral,
+                                    headline: "En attente de fichiers : glissez-en ici ou choisissez-les."))
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Un fichier déplacé ou effacé depuis le dépôt : on le dit.
+            let fm = FileManager.default
+            let missing = list.filter { !fm.isReadableFile(atPath: $0.path) }
+            guard missing.isEmpty else {
+                return done(AgentResult(status: .failure, expression: .sad,
+                                        headline: "Fichier introuvable ou illisible : \(missing[0].lastPathComponent)."))
+            }
+            switch op {
+            case .ocr:      done(FileToolkitAgent.ocr(list, ctx))
+            case .merge:    done(FileToolkitAgent.merge(list, ctx))
+            case .compress: done(FileToolkitAgent.compress(list, ctx))
+            }
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  Où écrire
+    // ─────────────────────────────────────────────────────────
+
+    /// À côté de l'original si possible, sinon dans Téléchargements ; et
+    /// sous un nom libre.
+    static func output(for src: URL, suffix: String, ext: String) -> URL {
+        let fm = FileManager.default
+        var dir = src.deletingLastPathComponent()
+        if !fm.isWritableFile(atPath: dir.path) {
+            dir = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        }
+        let base = src.deletingPathExtension().lastPathComponent
+        return CleanupScan.freeName("\(base) (\(suffix)).\(ext)", in: dir)
+    }
+
+    static func fileSize(_ u: URL) -> Int64 {
+        Int64((try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  Texte (OCR)
+    // ─────────────────────────────────────────────────────────
+
+    /// Vision, en mode précis, français puis anglais.
+    static func recognize(_ cg: CGImage) throws -> String {
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = true
+        req.recognitionLanguages = ["fr-FR", "en-US"]
+        try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+        let obs = (req.results as? [VNRecognizedTextObservation]) ?? []
+        return obs.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    }
+
+    /// L'image telle qu'on la voit : l'orientation EXIF appliquée, et
+    /// plafonnée à 4 000 pixels — au-delà, Vision ne lit pas mieux.
+    static func loadImage(_ u: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(u as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 4000,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+
+    /// Une page de PDF rendue à deux fois sa taille, fond blanc.
+    static func render(_ page: PDFPage) -> CGImage? {
+        let box = page.bounds(for: .mediaBox)
+        let scale = min(2.0, 3000 / max(box.width, box.height))
+        let size = NSSize(width: box.width * scale, height: box.height * scale)
+        let img = page.thumbnail(of: size, for: .mediaBox)
+        var r = NSRect(origin: .zero, size: img.size)
+        return img.cgImage(forProposedRect: &r, context: nil, hints: nil)
+    }
+
+    static func ocr(_ files: [URL], _ ctx: AgentContext) -> AgentResult {
+        var chunks: [String] = []
+        var pages = 0, scanned = 0
+        var failures: [String] = []
+        for (i, u) in files.enumerated() {
+            if ctx.cancelled { break }
+            let name = u.lastPathComponent
+            if pdfExt.contains(u.pathExtension.lowercased()) {
+                guard let doc = PDFDocument(url: u) else { failures.append("\(name) : PDF illisible"); continue }
+                if doc.isLocked { failures.append("\(name) : PDF protégé par mot de passe"); continue }
+                let n = min(doc.pageCount, 60)
+                var text: [String] = []
+                for p in 0..<n {
+                    if ctx.cancelled { break }
+                    ctx.progress("\(name) · page \(p + 1)/\(n)")
+                    guard let page = doc.page(at: p) else { continue }
+                    // Le texte que la page porte déjà : exact et immédiat.
+                    let embedded = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if embedded.count > 20 { text.append(embedded); pages += 1; continue }
+                    // Sinon c'est un scan : on lit l'image de la page.
+                    guard let cg = render(page) else { continue }
+                    do { text.append(try recognize(cg)); pages += 1; scanned += 1 }
+                    catch { failures.append("\(name) p.\(p + 1) : \(error.localizedDescription)") }
+                }
+                if doc.pageCount > n { failures.append("\(name) : seules les \(n) premières pages ont été lues") }
+                chunks.append(files.count > 1 ? "── \(name) ──\n" + text.joined(separator: "\n\n") : text.joined(separator: "\n\n"))
+            } else {
+                ctx.progress("Lecture de \(name) (\(i + 1)/\(files.count))…")
+                guard let cg = loadImage(u) else { failures.append("\(name) : image illisible"); continue }
+                do {
+                    let t = try recognize(cg)
+                    chunks.append(files.count > 1 ? "── \(name) ──\n" + t : t)
+                    pages += 1; scanned += 1
+                } catch { failures.append("\(name) : \(error.localizedDescription)") }
+            }
+        }
+
+        let text = chunks.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            return AgentResult(status: .failure, expression: .sad,
+                               headline: failures.first.map { "Aucun texte : \($0)" } ?? "Aucun texte reconnu dans ces fichiers.",
+                               cards: [BudCard(icon: "text.viewfinder", title: "TEXTE", value: "0",
+                                               detail: "Rien de lisible", tint: dangerColor)])
+        }
+
+        // Le presse-papiers, et un fichier pour garder le texte.
+        DispatchQueue.main.sync {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+        let out = output(for: files[0], suffix: "texte", ext: "txt")
+        var saved = true
+        do { try text.write(to: out, atomically: true, encoding: .utf8) } catch { saved = false }
+
+        let words = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+        var cards = [
+            BudCard(icon: "text.viewfinder", title: "TEXTE", value: "\(words) mots",
+                    detail: "\(pages) page\(pages > 1 ? "s" : "") · \(scanned) lue\(scanned > 1 ? "s" : "") par Vision",
+                    tint: NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.30, alpha: 1)),
+            BudCard(icon: "doc.on.clipboard.fill", title: "PRESSE-PAPIERS", value: "Copié",
+                    detail: String(text.prefix(60)).replacingOccurrences(of: "\n", with: " "), tint: TH.accent)
+        ]
+        if saved {
+            cards.append(BudCard(style: .control, icon: "doc.text.fill", title: "FICHIER", value: out.lastPathComponent,
+                                 detail: "Afficher dans le Finder", tint: NSColor(calibratedWhite: 0.6, alpha: 1),
+                                 action: { finish in
+                                     NSWorkspace.shared.activateFileViewerSelecting([out])
+                                     finish(true, "Affiché.")
+                                 }))
+        }
+        if let f = failures.first {
+            cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "À NOTER", value: "\(failures.count)",
+                                 detail: f, tint: warnColor))
+        }
+        return AgentResult(status: failures.isEmpty ? .success : .warning,
+                           expression: failures.isEmpty ? .happy : .reflection,
+                           headline: "\(words) mots copiés dans le presse-papiers" + (saved ? " et enregistrés." : " (fichier .txt non écrit)."),
+                           cards: cards, outputText: text, outputURL: saved ? out : nil)
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  Fusion
+    // ─────────────────────────────────────────────────────────
+
+    static func merge(_ files: [URL], _ ctx: AgentContext) -> AgentResult {
+        let pdfs = files.filter { pdfExt.contains($0.pathExtension.lowercased()) }
+        guard pdfs.count >= 2 else {
+            return AgentResult(status: .failure, expression: .annoyed,
+                               headline: "Il faut au moins deux PDF pour une fusion (\(pdfs.count) reçu\(pdfs.count > 1 ? "s" : "")).")
+        }
+        let merged = PDFDocument()
+        var before: Int64 = 0
+        for (i, u) in pdfs.enumerated() {
+            ctx.progress("Assemblage \(i + 1)/\(pdfs.count) : \(u.lastPathComponent)")
+            guard let doc = PDFDocument(url: u) else {
+                return AgentResult(status: .failure, expression: .sad, headline: "\(u.lastPathComponent) : PDF illisible.")
+            }
+            if doc.isLocked {
+                return AgentResult(status: .failure, expression: .sad,
+                                   headline: "\(u.lastPathComponent) est protégé par mot de passe : fusion impossible.")
+            }
+            before += fileSize(u)
+            for p in 0..<doc.pageCount {
+                if let page = doc.page(at: p)?.copy() as? PDFPage { merged.insert(page, at: merged.pageCount) }
+            }
+        }
+        let out = output(for: pdfs[0], suffix: "fusion", ext: "pdf")
+        guard merged.write(to: out) else {
+            return AgentResult(status: .failure, expression: .sad, headline: "Écriture impossible dans \(out.deletingLastPathComponent().path).")
+        }
+        let after = fileSize(out)
+        return AgentResult(status: .success, expression: .happy,
+                           headline: "\(pdfs.count) PDF fusionnés : \(merged.pageCount) pages, \(formatBytes(after)).",
+                           cards: [BudCard(style: .control, icon: "doc.on.doc.fill", title: "FUSION",
+                                           value: "\(merged.pageCount) pages",
+                                           detail: out.lastPathComponent,
+                                           tint: NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.30, alpha: 1),
+                                           action: { finish in
+                                               NSWorkspace.shared.activateFileViewerSelecting([out])
+                                               finish(true, "Affiché.")
+                                           }),
+                                   BudCard(icon: "scalemass.fill", title: "TAILLE", value: formatBytes(after),
+                                           detail: "Sources : \(formatBytes(before))", tint: TH.accent)],
+                           outputURL: out)
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  Compression
+    // ─────────────────────────────────────────────────────────
+
+    static func compressPDF(_ u: URL, to out: URL) -> Bool {
+        guard let doc = PDFDocument(url: u), !doc.isLocked else { return false }
+        if #available(macOS 13.0, *) {
+            return doc.write(to: out, withOptions: [.saveImagesAsJPEGOption: true,
+                                                    .optimizeImagesForScreenOption: true])
+        }
+        // Monterey : le filtre Quartz « Réduire la taille du fichier », celui
+        // d'Aperçu.
+        let path = "/System/Library/Filters/Reduce File Size.qfilter"
+        let qf: QuartzFilter? = QuartzFilter(url: URL(fileURLWithPath: path))
+        guard let filter = qf else { return doc.write(to: out) }
+        return doc.write(to: out, withOptions: [PDFDocumentWriteOption(rawValue: "QuartzFilter"): filter])
+    }
+
+    /// Réencode une image en gardant sa résolution et ses métadonnées —
+    /// orientation comprise. JPEG à 72 %, sauf transparence : HEIC, qui la
+    /// garde. Faux si le Mac ne sait pas encoder le format.
+    static func compressImage(_ u: URL, alpha: inout Bool) -> URL? {
+        guard let src = CGImageSourceCreateWithURL(u as CFURL, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        alpha = (props?[kCGImagePropertyHasAlpha] as? Bool) ?? false
+        let type: UTType = alpha ? .heic : .jpeg
+        let out = output(for: u, suffix: "compressé", ext: alpha ? "heic" : "jpg")
+        guard let dest = CGImageDestinationCreateWithURL(out as CFURL, type.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImageFromSource(dest, src, 0,
+                                             [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            try? FileManager.default.removeItem(at: out)
+            return nil
+        }
+        return out
+    }
+
+    static func compress(_ files: [URL], _ ctx: AgentContext) -> AgentResult {
+        var before: Int64 = 0, after: Int64 = 0
+        var made: [URL] = [], kept: [String] = [], failures: [String] = []
+        for (i, u) in files.enumerated() {
+            if ctx.cancelled { break }
+            let name = u.lastPathComponent
+            ctx.progress("Compression \(i + 1)/\(files.count) : \(name)")
+            let size = fileSize(u)
+            var out: URL?
+            if pdfExt.contains(u.pathExtension.lowercased()) {
+                let target = output(for: u, suffix: "compressé", ext: "pdf")
+                if compressPDF(u, to: target) { out = target }
+                else { failures.append("\(name) : réécriture impossible (protégé ?)"); continue }
+            } else {
+                var alpha = false
+                out = compressImage(u, alpha: &alpha)
+                if out == nil {
+                    failures.append(alpha ? "\(name) : transparence, et ce Mac n'encode pas le HEIC"
+                                          : "\(name) : réencodage impossible")
+                    continue
+                }
+            }
+            guard let o = out else { continue }
+            let newSize = fileSize(o)
+            // Un résultat plus gros que l'original n'est pas une compression :
+            // on le retire et on le dit.
+            if newSize >= size {
+                try? FileManager.default.removeItem(at: o)
+                kept.append(name)
+                continue
+            }
+            before += size; after += newSize; made.append(o)
+        }
+
+        let saved = before - after
+        guard !made.isEmpty else {
+            if !kept.isEmpty && failures.isEmpty {
+                return AgentResult(status: .success, expression: .neutral,
+                                   headline: "Déjà optimisé : rien à gagner sur \(kept.count) fichier\(kept.count > 1 ? "s" : "").")
+            }
+            return AgentResult(status: .failure, expression: .sad,
+                               headline: failures.first ?? "Aucun fichier compressé.")
+        }
+        let pct = before > 0 ? Int((Double(saved) / Double(before) * 100).rounded()) : 0
+        var cards = [
+            BudCard(icon: "arrow.down.right.and.arrow.up.left", title: "GAIN", value: formatBytes(saved),
+                    detail: "−\(pct) % · \(formatBytes(before)) → \(formatBytes(after))",
+                    tint: NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.30, alpha: 1)),
+            BudCard(style: .control, icon: "folder.fill", title: "NOUVEAUX FICHIERS", value: "\(made.count)",
+                    detail: "Afficher dans le Finder", tint: TH.accent,
+                    action: { finish in
+                        NSWorkspace.shared.activateFileViewerSelecting(made)
+                        finish(true, "Affichés.")
+                    })
+        ]
+        if !kept.isEmpty {
+            cards.append(BudCard(icon: "checkmark.seal", title: "DÉJÀ OPTIMISÉS", value: "\(kept.count)",
+                                 detail: kept[0], tint: NSColor(calibratedWhite: 0.6, alpha: 1)))
+        }
+        if let f = failures.first {
+            cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS", value: "\(failures.count)",
+                                 detail: f, tint: warnColor))
+        }
+        return AgentResult(status: failures.isEmpty ? .success : .warning,
+                           expression: failures.isEmpty ? (pct >= 30 ? .cool : .happy) : .reflection,
+                           headline: "\(made.count) fichier\(made.count > 1 ? "s" : "") compressé\(made.count > 1 ? "s" : "") : \(formatBytes(saved)) gagnés (−\(pct) %). Originaux intacts.",
+                           cards: cards, outputURL: made.count == 1 ? made[0] : nil)
+    }
+}
+EOF_BUDFILETOOLKIT_SWIFT
+
 cat << 'EOF_BUDFLOW_SWIFT' > "$SRC_DIR/BudFlow.swift"
 import Cocoa
 
@@ -8417,6 +8928,9 @@ struct ApprovalItem {
     var bytes: Int64 = 0
     var selected: Bool
     var url: URL? = nil
+    /// Vide : l'élément part à la corbeille. Renseigné : il est rangé dans
+    /// ce dossier, sous un nom qui n'écrase rien.
+    var moveTo: URL? = nil
 }
 
 struct ApprovalRequest {
@@ -8442,20 +8956,30 @@ struct AgentResult {
     var approval: ApprovalRequest? = nil
     /// Combien de temps BUDs garde l'expression.
     var hold: TimeInterval = 4
+    /// Ce que le chat peut montrer en plus : le texte lu par l'OCR, le
+    /// fichier produit.
+    var outputText: String? = nil
+    var outputURL: URL? = nil
 }
 
 /// Ce qu'un agent reçoit pour travailler.
 final class AgentContext {
-    let simulated: Bool
     /// Une ligne d'avancement, affichée sous le nœud. Appelable de
     /// n'importe quel fil.
     let progress: (String) -> Void
     private(set) var cancelled = false
-    init(simulated: Bool, progress: @escaping (String) -> Void) {
-        self.simulated = simulated
-        self.progress = progress
-    }
+    init(progress: @escaping (String) -> Void) { self.progress = progress }
     func cancel() { cancelled = true }
+}
+
+/// Un bouton propre à un agent, posé par l'inspecteur du Flux : « Choisir
+/// des fichiers… », « Fusionner les PDF »… L'inspecteur ne connaît aucun
+/// agent ; il pose ce que l'agent déclare.
+struct AgentAction {
+    let title: String
+    let icon: String
+    var prominent = false
+    let perform: () -> Void
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -8470,12 +8994,31 @@ protocol BudAgent: AnyObject {
     var icon: String { get }
     var tint: NSColor { get }
     var sources: [FlowSource] { get }
-    /// Le vrai travail. `done` peut être appelé de n'importe quel fil ;
-    /// le gestionnaire le ramène sur le fil principal.
+    /// Le travail, sur le vrai Mac. `done` peut être appelé de n'importe
+    /// quel fil ; le gestionnaire le ramène sur le fil principal. Il n'y a
+    /// pas de mode simulé : un agent sans entrée le dit (`.idle`), un agent
+    /// qui échoue le dit (`.failure`), avec la vraie raison.
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void)
-    /// Le même parcours sur des données d'exemple, sans rien lire ni
-    /// toucher. Sert à la démonstration et aux essais d'interface.
-    func simulate(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void)
+
+    // ── Facultatif ──
+    /// Les boutons de l'agent dans l'inspecteur.
+    var actions: [AgentAction] { get }
+    /// Un champ de saisie dans l'inspecteur (un lien à vérifier…), et ce
+    /// qu'en fait l'agent.
+    var inputPrompt: String? { get }
+    func accept(input: String)
+    /// Des fichiers glissés sur le Flux ou le chat. Vrai s'il les prend.
+    func accept(files: [URL]) -> Bool
+    /// Ce que l'agent a en main avant de tourner : « 3 fichiers… ».
+    var inputSummary: String? { get }
+}
+
+extension BudAgent {
+    var actions: [AgentAction] { [] }
+    var inputPrompt: String? { nil }
+    func accept(input: String) {}
+    func accept(files: [URL]) -> Bool { false }
+    var inputSummary: String? { nil }
 }
 
 /// Ce que voit la vue d'un agent à un instant donné.
@@ -8484,7 +9027,6 @@ struct AgentState {
     var line = ""
     var lastRun: Date?
     var result: AgentResult?
-    var simulated = false
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -8516,6 +9058,10 @@ final class BudAgentManager {
     }
 
     func agent(_ id: String) -> BudAgent? { agents.first { $0.id == id } }
+
+    /// Prévient la vue qu'un agent a changé hors exécution : fichiers
+    /// reçus, clé enregistrée.
+    func touch(_ id: String) { changed(id) }
     func state(_ id: String) -> AgentState { states[id] ?? AgentState() }
 
     /// Toutes les sources, dans l'ordre des agents, sans doublon.
@@ -8529,12 +9075,11 @@ final class BudAgentManager {
 
     // ── Exécution ──
 
-    func run(_ id: String, simulated: Bool = false) {
+    func run(_ id: String) {
         guard let a = agent(id), state(id).status != .running else { return }
         var st = state(id)
         st.status = .running
-        st.line = simulated ? "Simulation…" : "Démarrage…"
-        st.simulated = simulated
+        st.line = "Démarrage…"
         states[id] = st
         changed(id)
         // « Au travail » tient tant que l'agent tourne ; on le renouvelle
@@ -8542,7 +9087,7 @@ final class BudAgentManager {
         onExpression?(.working, 120)
         onStatus?("\(a.name) : au travail…")
 
-        let ctx = AgentContext(simulated: simulated) { [weak self] line in
+        let ctx = AgentContext { [weak self] line in
             DispatchQueue.main.async {
                 guard let s = self, var st = s.states[id], st.status == .running else { return }
                 st.line = line
@@ -8554,7 +9099,7 @@ final class BudAgentManager {
         let finish: (AgentResult) -> Void = { [weak self] r in
             DispatchQueue.main.async { self?.finish(id, r, ctx: ctx) }
         }
-        if simulated { a.simulate(ctx, done: finish) } else { a.run(ctx, done: finish) }
+        a.run(ctx, done: finish)
     }
 
     func cancel(_ id: String) {
@@ -8625,16 +9170,6 @@ final class BudAgentManager {
         if st.status == .running { onExpression?(.working, 120); return }
         onExpression?(st.result?.expression ?? .neutral, 2.5)
     }
-
-    /// Les agents un par un, sur les données d'exemple : la démonstration
-    /// complète des nœuds et des expressions.
-    func demo() {
-        for (i, a) in agents.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 4.5) { [weak self] in
-                self?.run(a.id, simulated: true)
-            }
-        }
-    }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -8651,6 +9186,7 @@ enum BudAgentCatalog {
         m.register(CleanupAgent())
         m.register(SecurityAgent(mail: mail))
         m.register(WeatherHomeAgent(city: city, runHome: runHome))
+        m.register(FileToolkitAgent.shared)
         // Prochains agents : m.register(MonNouvelAgent())
     }
 }
@@ -8660,14 +9196,15 @@ cat << 'EOF_BUDFLOWAGENTS_SWIFT' > "$SRC_DIR/BudFlowAgents.swift"
 import Cocoa
 
 // ═══════════════════════════════════════════════════════════
-//  Les trois premiers agents du Flux
+//  Les agents du Flux
 //
-//  Chacun suit la même forme : `run` lit le vrai Mac, hors du
-//  fil principal ; `simulate` parcourt le même chemin sur les
-//  données de `BudFlowSamples`. Aucun des deux ne supprime
-//  quoi que ce soit : ce qui touche au disque est rendu sous
-//  forme de fiche d'approbation, et c'est l'utilisateur qui
-//  coche.
+//  Tous lisent le vrai Mac, hors du fil principal, et rendent
+//  ce qu'ils ont réellement trouvé. Il n'y a ni mode démo ni
+//  données d'exemple : un agent sans entrée dit qu'il attend,
+//  un agent qui échoue dit pourquoi. Aucun ne supprime ni ne
+//  déplace quoi que ce soit de lui-même : ce qui toucherait au
+//  disque revient en fiche d'approbation, et c'est
+//  l'utilisateur qui coche.
 // ═══════════════════════════════════════════════════════════
 
 private let tintCleanup  = NSColor(calibratedRed: 0.36, green: 0.84, blue: 0.62, alpha: 1)
@@ -8687,6 +9224,27 @@ struct DormantApp {
     var bytes: Int64
     var fromAppStore: Bool
     var leftovers: [URL]
+}
+
+/// Le nom que l'on donne, dans le plan, à une application proposée à la
+/// désinstallation.
+typealias AppUninstallCandidate = DormantApp
+
+/// Un fichier posé sur le Bureau depuis longtemps, et le dossier où le
+/// ranger.
+struct DeskItem {
+    var url: URL
+    var category: String
+    var bytes: Int64
+    var age: Int
+}
+
+/// Ce que l'agent a réellement trouvé, avant toute décision.
+struct CleanupPlan {
+    var downloads: [ClutterFile] = []
+    var desktop: [DeskItem] = []
+    var apps: [AppUninstallCandidate] = []
+    var isEmpty: Bool { downloads.isEmpty && desktop.isEmpty && apps.isEmpty }
 }
 
 /// Un fichier des téléchargements qui mérite un regard.
@@ -8793,32 +9351,110 @@ enum CleanupScan {
         return out.sorted { $0.bytes > $1.bytes }
     }
 
-    /// Met à la corbeille, jamais à la destruction : une erreur doit rester
-    /// réparable depuis le Finder.
-    static func trash(_ items: [ApprovalItem]) -> (freed: Int64, ok: Int, failed: Int) {
-        var freed: Int64 = 0, ok = 0, failed = 0
+    /// Où ranger le Bureau : un dossier à part dans Documents, une
+    /// sous-catégorie par nature de fichier. Rien n'y est écrasé.
+    static var deskTarget: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Bureau rangé par BUD")
+    }
+
+    static func category(of u: URL) -> String {
+        let n = u.lastPathComponent.lowercased(), e = u.pathExtension.lowercased()
+        if n.hasPrefix("capture d") || n.hasPrefix("screenshot") || n.hasPrefix("capture bud") { return "Captures" }
+        switch e {
+        case "png", "jpg", "jpeg", "heic", "gif", "tiff", "webp", "bmp": return "Images"
+        case "pdf": return "PDF"
+        case "doc", "docx", "pages", "txt", "rtf", "md", "odt", "xls", "xlsx", "numbers", "csv",
+             "ppt", "pptx", "key": return "Documents"
+        case "zip", "rar", "7z", "tar", "gz", "tgz", "dmg", "pkg": return "Archives"
+        case "mov", "mp4", "m4v", "avi", "mkv": return "Vidéos"
+        case "mp3", "m4a", "wav", "aiff", "flac": return "Audio"
+        default: return "Autres"
+        }
+    }
+
+    /// Les fichiers du Bureau qu'on n'a pas touchés depuis `days` jours.
+    /// Les dossiers et les alias restent : un dossier sur le Bureau est
+    /// presque toujours un choix.
+    static func desktop(days: Double = 30, limit: Int = 60) -> [DeskItem] {
+        let fm = FileManager.default
+        guard let desk = fm.urls(for: .desktopDirectory, in: .userDomainMask).first,
+              let items = try? fm.contentsOfDirectory(
+                at: desk, includingPropertiesForKeys: [.contentAccessDateKey, .contentModificationDateKey,
+                                                       .isDirectoryKey, .isAliasFileKey, .isPackageKey],
+                options: [.skipsHiddenFiles]) else { return [] }
+        let now = Date()
+        var out: [DeskItem] = []
+        for u in items {
+            guard let v = try? u.resourceValues(forKeys: [.contentAccessDateKey, .contentModificationDateKey,
+                                                          .isDirectoryKey, .isAliasFileKey, .isPackageKey]),
+                  v.isDirectory != true || v.isPackage == true, v.isAliasFile != true else { continue }
+            let touched = max(v.contentAccessDate ?? .distantPast, v.contentModificationDate ?? .distantPast)
+            let age = now.timeIntervalSince(touched) / day
+            guard age > days else { continue }
+            out.append(DeskItem(url: u, category: category(of: u), bytes: size(u), age: Int(age)))
+            if out.count >= limit { break }
+        }
+        return out.sorted { $0.category < $1.category }
+    }
+
+    /// Un nom libre dans `dir` : « rapport.pdf », puis « rapport 2.pdf »…
+    static func freeName(_ name: String, in dir: URL) -> URL {
+        let fm = FileManager.default
+        var u = dir.appendingPathComponent(name)
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        var i = 2
+        while fm.fileExists(atPath: u.path) {
+            u = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)")
+            i += 1
+        }
+        return u
+    }
+
+    /// Applique les éléments cochés : corbeille, jamais destruction — une
+    /// erreur reste réparable depuis le Finder —, ou rangement sans
+    /// écrasement. Chaque échec garde sa vraie raison.
+    static func apply(_ items: [ApprovalItem]) -> (freed: Int64, trashed: Int, moved: Int, failures: [String]) {
+        let fm = FileManager.default
+        var freed: Int64 = 0, trashed = 0, moved = 0
+        var failures: [String] = []
         for it in items {
             guard let u = it.url else { continue }
-            if (try? FileManager.default.trashItem(at: u, resultingItemURL: nil)) != nil {
-                freed += it.bytes; ok += 1
-            } else {
-                failed += 1
+            guard fm.fileExists(atPath: u.path) else {
+                failures.append("\(it.label) : n'existe plus"); continue
+            }
+            do {
+                if let dir = it.moveTo {
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try fm.moveItem(at: u, to: freeName(u.lastPathComponent, in: dir))
+                    moved += 1
+                } else {
+                    try fm.trashItem(at: u, resultingItemURL: nil)
+                    freed += it.bytes; trashed += 1
+                }
+            } catch {
+                let e = error as NSError
+                let why = e.code == NSFileWriteNoPermissionError || e.code == NSFileReadNoPermissionError
+                    ? "droits insuffisants" : e.localizedDescription
+                failures.append("\(it.label) : \(why)")
             }
         }
-        return (freed, ok, failed)
+        return (freed, trashed, moved, failures)
     }
 }
 
 final class CleanupAgent: BudAgent {
     let id = "cleanup"
     let name = "Nettoyage & Rangement"
-    let summary = "Téléchargements oubliés, installeurs, applications dormantes. Rien ne part sans votre accord."
+    let summary = "Téléchargements oubliés, Bureau encombré, applications dormantes. Rien ne bouge sans votre accord."
     let icon = "sparkles"
     var tint: NSColor { tintCleanup }
     let sources = [
         FlowSource(id: "downloads", title: "Téléchargements", icon: "arrow.down.circle.fill",
                    tint: NSColor(calibratedRed: 0.42, green: 0.66, blue: 1.00, alpha: 1),
                    note: "Noms, tailles et dates du dossier, lus sur place. Le contenu n'est pas ouvert."),
+        FlowSource(id: "desktop", title: "Bureau", icon: "menubar.dock.rectangle",
+                   tint: NSColor(calibratedRed: 0.40, green: 0.80, blue: 0.85, alpha: 1),
+                   note: "Fichiers non ouverts depuis 30 jours, proposés au rangement dans Documents."),
         FlowSource(id: "apps", title: "Applications", icon: "square.grid.2x2.fill",
                    tint: NSColor(calibratedRed: 0.74, green: 0.52, blue: 1.00, alpha: 1),
                    note: "Date de dernier usage selon Spotlight. Apps d'Apple et apps ouvertes exclues.")
@@ -8833,25 +9469,19 @@ final class CleanupAgent: BudAgent {
             ctx.progress("Lecture des téléchargements…")
             let files = CleanupScan.downloads()
             if ctx.cancelled { return done(Self.empty) }
+            ctx.progress("Lecture du Bureau…")
+            let desk = CleanupScan.desktop()
+            if ctx.cancelled { return done(Self.empty) }
             ctx.progress("Applications dormantes…")
             let apps = CleanupScan.dormantApps(excluding: running)
-            done(Self.result(files: files, apps: apps, simulated: false))
-        }
-    }
-
-    func simulate(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
-        ctx.progress("Lecture des téléchargements…")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            ctx.progress("Applications dormantes…")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                done(Self.result(files: BudFlowSamples.clutter, apps: BudFlowSamples.dormant, simulated: true))
-            }
+            done(Self.result(CleanupPlan(downloads: files, desktop: desk, apps: apps)))
         }
     }
 
     private static let empty = AgentResult(status: .idle, expression: .neutral, headline: "Interrompu.")
 
-    static func result(files: [ClutterFile], apps: [DormantApp], simulated: Bool) -> AgentResult {
+    static func result(_ plan: CleanupPlan) -> AgentResult {
+        let files = plan.downloads, apps = plan.apps, desk = plan.desktop
         let fileBytes = files.reduce(Int64(0)) { $0 + $1.bytes }
         let appBytes = apps.reduce(Int64(0)) { $0 + $1.bytes }
         let suspects = files.filter { $0.reason.hasPrefix("Suspect") }.count
@@ -8861,6 +9491,10 @@ final class CleanupAgent: BudAgent {
                     value: files.isEmpty ? "Rangés" : formatBytes(fileBytes),
                     detail: "\(files.count) élément\(files.count > 1 ? "s" : "") à revoir",
                     tint: NSColor(calibratedRed: 0.42, green: 0.66, blue: 1.00, alpha: 1)),
+            BudCard(icon: "menubar.dock.rectangle", title: "BUREAU",
+                    value: desk.isEmpty ? "Dégagé" : "\(desk.count)",
+                    detail: desk.isEmpty ? "Rien d'ancien" : "fichier\(desk.count > 1 ? "s" : "") à ranger",
+                    tint: NSColor(calibratedRed: 0.40, green: 0.80, blue: 0.85, alpha: 1)),
             BudCard(icon: "square.grid.2x2.fill", title: "APPS DORMANTES",
                     value: apps.isEmpty ? "Aucune" : "\(apps.count)",
                     detail: apps.isEmpty ? "Tout sert" : "\(formatBytes(appBytes)) · 120 j sans usage",
@@ -8872,7 +9506,7 @@ final class CleanupAgent: BudAgent {
                                  tint: dangerColor))
         }
 
-        guard !files.isEmpty || !apps.isEmpty else {
+        guard !plan.isEmpty else {
             return AgentResult(status: .success, expression: .happy,
                                headline: "Rien à ranger : tout est propre.", cards: cards)
         }
@@ -8883,6 +9517,14 @@ final class CleanupAgent: BudAgent {
             ApprovalItem(id: $0.url.path, label: $0.url.lastPathComponent, detail: $0.reason,
                          icon: $0.reason.hasPrefix("Suspect") ? "exclamationmark.shield.fill" : "doc.fill",
                          bytes: $0.bytes, selected: $0.preselect, url: $0.url)
+        }
+        // Le Bureau se range, il ne se jette pas.
+        for d in desk {
+            items.append(ApprovalItem(id: d.url.path, label: d.url.lastPathComponent,
+                                      detail: "Bureau → Documents/Bureau rangé par BUD/\(d.category) · \(d.age) j",
+                                      icon: "arrow.right.doc.on.clipboard", bytes: d.bytes, selected: false,
+                                      url: d.url,
+                                      moveTo: CleanupScan.deskTarget.appendingPathComponent(d.category)))
         }
         let df = DateFormatter()
         df.locale = Locale(identifier: "fr_FR")
@@ -8895,36 +9537,31 @@ final class CleanupAgent: BudAgent {
             for l in a.leftovers {
                 items.append(ApprovalItem(id: l.path, label: "Restes de \(a.name)",
                                           detail: "~/Library/" + l.pathComponents.suffix(2).joined(separator: "/"),
-                                          icon: "folder.fill", bytes: simulated ? 0 : CleanupScan.size(l),
+                                          icon: "folder.fill", bytes: CleanupScan.size(l),
                                           selected: false, url: l))
             }
         }
 
         let total = fileBytes + appBytes
         let req = ApprovalRequest(
-            title: "Mettre à la corbeille ?",
-            message: simulated
-                ? "Simulation : aucun fichier réel n'est concerné. Cochez, validez, et regardez BUDs réagir."
-                : "Tout part à la corbeille, d'où vous pouvez le récupérer. Les applications ouvertes et celles d'Apple ne sont jamais proposées.",
+            title: desk.isEmpty ? "Mettre à la corbeille ?" : "Appliquer le plan ?",
+            message: "Ce qui est jeté part à la corbeille, d'où vous pouvez le récupérer ; ce qui est rangé "
+                + "quitte le Bureau pour Documents. Les applications ouvertes et celles d'Apple ne sont jamais proposées.",
             items: items,
-            confirmLabel: "Mettre à la corbeille",
+            confirmLabel: desk.isEmpty ? "Mettre à la corbeille" : "Appliquer",
             destructive: true,
             perform: { chosen, finish in
-                if simulated {
-                    let b = chosen.reduce(Int64(0)) { $0 + $1.bytes }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                        finish(AgentResult(status: .success, expression: .happy,
-                                           headline: "Simulation : \(chosen.count) élément\(chosen.count > 1 ? "s" : ""), \(formatBytes(b)) — rien n'a été touché."))
-                    }
-                    return
-                }
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let r = CleanupScan.trash(chosen)
-                    let expr: BudExpression = r.failed == 0 ? .happy : (r.ok == 0 ? .sad : .dizzy)
-                    let status: NodeStatus = r.failed == 0 ? .success : (r.ok == 0 ? .failure : .warning)
-                    var line = "\(r.ok) à la corbeille, \(formatBytes(r.freed)) libérés."
-                    if r.failed > 0 {
-                        line += " \(r.failed) refusé\(r.failed > 1 ? "s" : "") par macOS (droits ou app protégée)."
+                    let r = CleanupScan.apply(chosen)
+                    let done = r.trashed + r.moved
+                    let expr: BudExpression = r.failures.isEmpty ? .happy : (done == 0 ? .sad : .dizzy)
+                    let status: NodeStatus = r.failures.isEmpty ? .success : (done == 0 ? .failure : .warning)
+                    var parts: [String] = []
+                    if r.trashed > 0 { parts.append("\(r.trashed) à la corbeille (\(formatBytes(r.freed)))") }
+                    if r.moved > 0 { parts.append("\(r.moved) rangé\(r.moved > 1 ? "s" : "")") }
+                    var line = parts.isEmpty ? "Rien n'a pu être fait." : parts.joined(separator: ", ") + "."
+                    if let first = r.failures.first {
+                        line += " \(r.failures.count) échec\(r.failures.count > 1 ? "s" : "") — \(first)"
                     }
                     finish(AgentResult(status: status, expression: expr, headline: line))
                 }
@@ -8968,6 +9605,11 @@ enum LinkGuard {
             t.add(35, "adresse IP au lieu d'un nom")
         }
         if host.contains("xn--") { t.add(35, "nom de domaine en punycode") }
+        // Un port explicite autre que ceux du web : un serveur monté à la
+        // main, rarement celui d'une banque.
+        if let p = URLComponents(string: url)?.port, p != 80, p != 443 {
+            t.add(20, "port inhabituel (\(p))")
+        }
         if MailGuard.hasMixedScript(host) { t.add(50, "lettres cyrilliques ou grecques mêlées") }
         if MailGuard.shorteners.contains(host) { t.add(20, "lien raccourci : destination cachée") }
 
@@ -9056,6 +9698,135 @@ enum SafeBrowsing {
     }
 }
 
+/// VirusTotal, API v3, consultation seule : BUD demande ce que la base
+/// sait déjà d'une adresse, il ne la soumet jamais — soumettre enverrait le
+/// lien à des dizaines de moteurs. Facultatif, avec votre clé, rangée dans
+/// le trousseau. La clé gratuite permet quatre requêtes par minute : BUD
+/// s'en tient à quatre liens par analyse et garde les réponses en cache.
+enum VirusTotal {
+    static let account = "virustotal-key"
+    static var key: String? {
+        guard let k = BudKeychain.get(account), !k.isEmpty else { return nil }
+        return k
+    }
+
+    enum Verdict { case known(malicious: Int, suspicious: Int, engines: Int), unknown, failed(String) }
+
+    /// Appelée hors du fil principal ; l'attente est voulue.
+    static func lookup(_ url: String) -> Verdict {
+        guard let k = key else { return .failed("pas de clé") }
+        // L'identifiant d'une adresse est son encodage base64 « url-safe »,
+        // sans le remplissage final.
+        let id = Data(url.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        guard let u = URL(string: "https://www.virustotal.com/api/v3/urls/\(id)") else { return .failed("adresse invalide") }
+        var req = URLRequest(url: u, timeoutInterval: 10)
+        req.setValue(k, forHTTPHeaderField: "x-apikey")
+        var out: Verdict = .failed("pas de réponse")
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            defer { sem.signal() }
+            if let e = err as NSError? {
+                out = .failed(e.code == NSURLErrorNotConnectedToInternet ? "hors ligne" : "réseau : \(e.localizedDescription)")
+                return
+            }
+            switch (resp as? HTTPURLResponse)?.statusCode ?? 0 {
+            case 200: break
+            case 404: out = .unknown; return
+            case 401, 403: out = .failed("clé refusée"); return
+            case 429: out = .failed("quota atteint"); return
+            case let c: out = .failed("code \(c)"); return
+            }
+            guard let d = data,
+                  let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  let stats = ((o["data"] as? [String: Any])?["attributes"] as? [String: Any])?["last_analysis_stats"] as? [String: Any]
+            else { out = .failed("réponse illisible"); return }
+            func n(_ k: String) -> Int { (stats[k] as? NSNumber)?.intValue ?? 0 }
+            out = .known(malicious: n("malicious"), suspicious: n("suspicious"),
+                         engines: n("malicious") + n("suspicious") + n("harmless") + n("undetected"))
+        }.resume()
+        _ = sem.wait(timeout: .now() + 12)
+        return out
+    }
+}
+
+/// Où mène un lien raccourci, sans y aller : BUD demande au raccourcisseur
+/// sa redirection et s'arrête là. La destination n'est jamais contactée.
+final class RedirectProbe: NSObject, URLSessionTaskDelegate {
+    private var location: String?
+
+    func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        location = request.url?.absoluteString
+        completionHandler(nil)
+    }
+
+    /// Jusqu'à trois sauts, tant qu'on reste chez des raccourcisseurs.
+    static func resolve(_ url: String) -> String? {
+        var current = url
+        for _ in 0..<3 {
+            guard MailGuard.shorteners.contains(MailGuard.host(ofURL: current)),
+                  let u = URL(string: current) else { break }
+            let probe = RedirectProbe()
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 6
+            let s = URLSession(configuration: cfg, delegate: probe, delegateQueue: nil)
+            var req = URLRequest(url: u)
+            req.httpMethod = "HEAD"
+            let sem = DispatchSemaphore(value: 0)
+            s.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
+            _ = sem.wait(timeout: .now() + 7)
+            s.invalidateAndCancel()
+            guard let next = probe.location, next != current else { break }
+            current = next
+        }
+        return current == url ? nil : current
+    }
+}
+
+/// Le cache des vérifications en ligne : une adresse déjà consultée ne
+/// coûte ni requête ni quota pendant vingt-quatre heures. Seuls les
+/// verdicts en ligne y sont gardés ; l'analyse locale, instantanée, est
+/// refaite à chaque fois pour suivre les règles à jour.
+final class LinkVerdictCache {
+    static let shared = LinkVerdictCache()
+    struct Entry: Codable {
+        var date: Date
+        var safeBrowsingHit: Bool?
+        var vtMalicious: Int?
+        var vtSuspicious: Int?
+        var vtEngines: Int?
+        var resolved: String?
+    }
+    private var entries: [String: Entry] = [:]
+    private let file = budSupportDir.appendingPathComponent("link-verdicts.json")
+    private let q = DispatchQueue(label: "fr.lahbib.bud.linkcache")
+
+    private init() {
+        if let d = try? Data(contentsOf: file),
+           let e = try? JSONDecoder().decode([String: Entry].self, from: d) { entries = e }
+    }
+    func get(_ url: String) -> Entry? {
+        q.sync {
+            guard let e = entries[url], Date().timeIntervalSince(e.date) < 86_400 else { return nil }
+            return e
+        }
+    }
+    func put(_ url: String, _ e: Entry) {
+        q.sync {
+            entries[url] = e
+            // Au-delà de cinq cents adresses, on oublie les plus anciennes.
+            if entries.count > 500 {
+                for (k, _) in entries.sorted(by: { $0.value.date < $1.value.date }).prefix(entries.count - 500) {
+                    entries[k] = nil
+                }
+            }
+            if let d = try? JSONEncoder().encode(entries) { try? d.write(to: file, options: .atomic) }
+        }
+    }
+}
+
 final class SecurityAgent: BudAgent {
     let id = "security"
     let name = "Cybersécurité"
@@ -9077,6 +9848,22 @@ final class SecurityAgent: BudAgent {
 
     init(mail: @escaping () -> [MailMessage]) { self.mail = mail }
 
+    var inputPrompt: String? { "Coller un lien ou un domaine à vérifier…" }
+    func accept(input: String) {
+        self.input = input
+        BudAgentManager.shared.run(id)
+    }
+    var actions: [AgentAction] {
+        [AgentAction(title: SafeBrowsing.key == nil ? "Safe Browsing…" : "Safe Browsing ✓", icon: "key.fill",
+                     perform: { BudKeyPrompt.ask(title: "Clé Google Safe Browsing (facultative)",
+                                                 account: SafeBrowsing.account,
+                                                 info: "Avec une clé, les adresses des liens — et seulement elles — sont aussi vérifiées auprès de Google.") }),
+         AgentAction(title: VirusTotal.key == nil ? "VirusTotal…" : "VirusTotal ✓", icon: "key.fill",
+                     perform: { BudKeyPrompt.ask(title: "Clé VirusTotal (facultative)",
+                                                 account: VirusTotal.account,
+                                                 info: "BUD consulte ce que VirusTotal sait déjà d'une adresse, sans jamais la soumettre. Clé gratuite : quatre consultations par minute.") })]
+    }
+
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
         let clip = NSPasteboard.general.string(forType: .string) ?? ""
         let typed = input ?? ""
@@ -9087,50 +9874,110 @@ final class SecurityAgent: BudAgent {
             var links = MailGuard.urls(in: typed + "\n" + clip)
             // Un domaine nu, tapé sans « https:// », est un lien aussi.
             let bare = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-            if links.isEmpty, !bare.isEmpty, !bare.contains(" "), bare.contains(".") {
+            if !bare.isEmpty, !bare.contains(" "), bare.contains("."), !bare.contains("://") {
                 links.append("https://" + bare)
             }
             for m in messages.prefix(30) { links += MailGuard.urls(in: m.snippet) }
             var seen = Set<String>()
-            links = links.filter { seen.insert($0).inserted }
-            let mails = messages.prefix(30).map { ($0, MailGuard.analyze($0)) }
-            let base = links.map { ($0, LinkGuard.analyze($0)) }
+            links = Array(links.filter { seen.insert($0).inserted }.prefix(60))
+            let mails = Array(messages.prefix(30).map { ($0, MailGuard.analyze($0)) })
 
-            guard SafeBrowsing.key != nil, !links.isEmpty else {
-                done(Self.result(links: base, mails: Array(mails), online: nil))
-                return
+            guard !links.isEmpty || !mails.isEmpty else {
+                return done(AgentResult(status: .idle, expression: .neutral,
+                                        headline: "En attente d'URL ou de lien à analyser.",
+                                        cards: [BudCard(icon: "link", title: "LIENS", value: "0",
+                                                        detail: "Collez un lien ou copiez-le", tint: tintSecurity)]))
             }
-            ctx.progress("Vérification Safe Browsing…")
-            SafeBrowsing.check(links) { hits in
-                let merged = base.map { (u, t) -> (String, MailThreat) in
-                    var t = t
-                    if hits?.contains(u) == true { t.add(80, "signalé par Google Safe Browsing") }
-                    return (u, t)
+
+            // ── Les liens raccourcis : où mènent-ils ? ──
+            var resolved: [String: String] = [:]
+            let short = links.filter { MailGuard.shorteners.contains(MailGuard.host(ofURL: $0)) }
+            if !short.isEmpty { ctx.progress("Destination des liens raccourcis…") }
+            for u in short.prefix(5) {
+                if let c = LinkVerdictCache.shared.get(u), let r = c.resolved { resolved[u] = r; continue }
+                if let r = RedirectProbe.resolve(u) {
+                    resolved[u] = r
+                    var e = LinkVerdictCache.shared.get(u) ?? LinkVerdictCache.Entry(date: Date())
+                    e.resolved = r; e.date = Date()
+                    LinkVerdictCache.shared.put(u, e)
                 }
-                done(Self.result(links: merged, mails: Array(mails), online: hits != nil))
             }
+
+            // ── L'analyse locale, destination comprise ──
+            var analyzed: [(String, MailThreat)] = links.map { u in
+                var t = LinkGuard.analyze(u)
+                if let r = resolved[u] {
+                    let d = LinkGuard.analyze(r)
+                    t.add(d.score, "mène à \(MailGuard.host(ofURL: r))")
+                    for why in d.reasons { t.reasons.append(why) }
+                }
+                return (u, t)
+            }
+
+            // ── En ligne, si une clé est là ──
+            var online: [BudCard] = []
+            if SafeBrowsing.key != nil {
+                ctx.progress("Vérification Safe Browsing…")
+                let targets = links + resolved.values
+                let sem = DispatchSemaphore(value: 0)
+                var hits: Set<String>?
+                SafeBrowsing.check(targets) { h in hits = h; sem.signal() }
+                _ = sem.wait(timeout: .now() + 15)
+                if let h = hits {
+                    analyzed = analyzed.map { (u, t) in
+                        var t = t
+                        if h.contains(u) || (resolved[u].map { h.contains($0) } ?? false) {
+                            t.add(80, "signalé par Google Safe Browsing")
+                        }
+                        return (u, t)
+                    }
+                    online.append(BudCard(icon: "globe", title: "SAFE BROWSING",
+                                          value: h.isEmpty ? "Rien signalé" : "\(h.count) signalé\(h.count > 1 ? "s" : "")",
+                                          detail: "\(targets.count) adresse\(targets.count > 1 ? "s" : "") vérifiée\(targets.count > 1 ? "s" : "")",
+                                          tint: h.isEmpty ? tintSky : dangerColor))
+                } else {
+                    online.append(BudCard(icon: "wifi.exclamationmark", title: "SAFE BROWSING", value: "Injoignable",
+                                          detail: "Réseau ou clé : analyse locale seule", tint: warnColor))
+                }
+            }
+            if VirusTotal.key != nil {
+                ctx.progress("Consultation VirusTotal…")
+                // Les plus suspects d'abord : le quota gratuit est petit.
+                let order = analyzed.sorted { $0.1.score > $1.1.score }.map { $0.0 }.prefix(4)
+                var flagged = 0, unknown = 0, failure: String?
+                for u in order {
+                    let target = resolved[u] ?? u
+                    if let c = LinkVerdictCache.shared.get(target), let m = c.vtMalicious {
+                        if m > 0 { flagged += 1; mark(&analyzed, u, m, c.vtEngines ?? 0) }
+                        continue
+                    }
+                    switch VirusTotal.lookup(target) {
+                    case .known(let m, let s, let n):
+                        var e = LinkVerdictCache.shared.get(target) ?? LinkVerdictCache.Entry(date: Date())
+                        e.vtMalicious = m; e.vtSuspicious = s; e.vtEngines = n; e.date = Date()
+                        LinkVerdictCache.shared.put(target, e)
+                        if m > 0 { flagged += 1; mark(&analyzed, u, m, n) }
+                    case .unknown: unknown += 1
+                    case .failed(let why): failure = why
+                    }
+                    if failure != nil { break }
+                }
+                online.append(BudCard(icon: "shield.lefthalf.filled", title: "VIRUSTOTAL",
+                                      value: failure.map { _ in "Échec" } ?? (flagged > 0 ? "\(flagged) signalé\(flagged > 1 ? "s" : "")" : "Rien signalé"),
+                                      detail: failure ?? (unknown > 0 ? "\(unknown) adresse\(unknown > 1 ? "s" : "") inconnue\(unknown > 1 ? "s" : "") de la base" : "\(order.count) consultée\(order.count > 1 ? "s" : "")"),
+                                      tint: failure != nil ? warnColor : (flagged > 0 ? dangerColor : tintSky)))
+            }
+            done(Self.result(links: analyzed, mails: mails, online: online))
         }
     }
 
-    func simulate(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
-        ctx.progress("Analyse locale…")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-            // Les vraies règles, sur de faux liens : la simulation éprouve
-            // l'analyse autant que l'affichage.
-            let links = BudFlowSamples.links.map { ($0, LinkGuard.analyze($0)) }
-            let mails = BudFlowSamples.mails.map { ($0, MailGuard.analyze($0)) }
-            done(Self.result(links: links, mails: mails, online: nil))
-        }
+    private func mark(_ a: inout [(String, MailThreat)], _ u: String, _ m: Int, _ n: Int) {
+        guard let i = a.firstIndex(where: { $0.0 == u }) else { return }
+        a[i].1.add(min(90, 40 + m * 10), "\(m) moteur\(m > 1 ? "s" : "") sur \(n) le signalent (VirusTotal)")
     }
 
     static func result(links: [(String, MailThreat)], mails: [(MailMessage, MailThreat)],
-                       online: Bool?) -> AgentResult {
-        guard !links.isEmpty || !mails.isEmpty else {
-            return AgentResult(status: .idle, expression: .neutral,
-                               headline: "Rien à analyser : copiez un lien ou tapez-le ici.",
-                               cards: [BudCard(icon: "link", title: "LIENS", value: "0",
-                                               detail: "Presse-papiers vide", tint: tintSecurity)])
-        }
+                       online: [BudCard]) -> AgentResult {
         let worstLinks = links.sorted { $0.1.score > $1.1.score }
         let dangerous = links.filter { $0.1.level == .dangerous }.count
             + mails.filter { $0.1.level == .dangerous }.count
@@ -9154,12 +10001,7 @@ final class SecurityAgent: BudAgent {
                                  detail: top.0.shortSender + " · " + (top.1.reasons.first ?? ""),
                                  tint: top.1.level.color))
         }
-        if let o = online {
-            cards.append(BudCard(icon: "globe", title: "SAFE BROWSING",
-                                 value: o ? "Consulté" : "Injoignable",
-                                 detail: o ? "Liens seulement" : "Analyse locale seule",
-                                 tint: tintSky))
-        }
+        cards += online
 
         switch worst {
         case .dangerous:
@@ -9175,6 +10017,26 @@ final class SecurityAgent: BudAgent {
                                headline: "Rien de suspect dans \(links.count + mails.count) élément\(links.count + mails.count > 1 ? "s" : "").",
                                cards: cards)
         }
+    }
+}
+
+/// La saisie d'une clé d'API : jamais affichée en clair, jamais écrite sur
+/// disque, rangée au trousseau. Vide : la clé est retirée.
+enum BudKeyPrompt {
+    static func ask(title: String, account: String, info: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info + " Sans clé, l'analyse reste entièrement locale. Laissez vide pour retirer la clé."
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.placeholderString = BudKeychain.get(account) == nil ? "Clé d'API" : "•••••••• (enregistrée)"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Enregistrer")
+        alert.addButton(withTitle: "Annuler")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let k = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if k.isEmpty { BudKeychain.delete(account) } else { BudKeychain.set(k, account: account) }
+        BudAgentManager.shared.touch("security")
     }
 }
 
@@ -9212,7 +10074,7 @@ final class WeatherHomeAgent: BudAgent {
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
         let w = WeatherService.shared
         if let r = w.report, Date().timeIntervalSince(r.fetchedAt) < 35 * 60 {
-            done(build(r, scenes: HomeShortcuts.shared.scenes.map { $0.name }, simulated: false))
+            done(build(r, scenes: HomeShortcuts.shared.scenes.map { $0.name }))
             return
         }
         ctx.progress("Relevé du ciel…")
@@ -9222,20 +10084,18 @@ final class WeatherHomeAgent: BudAgent {
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] tm in
             tries += 1
             guard let s = self else { tm.invalidate(); return }
-            if w.report?.fetchedAt != before || !w.trouble.isEmpty || tries > 30 || ctx.cancelled {
+            let updated = w.report?.fetchedAt != before
+            if updated || !w.trouble.isEmpty || tries > 30 || ctx.cancelled {
                 tm.invalidate()
-                done(s.build(w.report, scenes: HomeShortcuts.shared.scenes.map { $0.name }, simulated: false))
+                // Pas de relevé neuf : c'est un échec, dit avec sa vraie
+                // raison — jamais l'ancien relevé présenté comme frais.
+                let why: String? = updated ? nil
+                    : (w.trouble.isEmpty ? "Le service météo n'a pas répondu en 15 s." : w.trouble)
+                done(s.build(w.report, scenes: HomeShortcuts.shared.scenes.map { $0.name }, error: why))
             }
         }
     }
 
-    func simulate(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
-        ctx.progress("Relevé du ciel…")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let s = self else { return }
-            done(s.build(BudFlowSamples.weather, scenes: BudFlowSamples.homeScenes, simulated: true))
-        }
-    }
 
     /// Les trois familles de commandes et les mots qui les désignent.
     private static let controls: [(title: String, icon: String, keys: [String], tint: NSColor, fallback: String)] = [
@@ -9247,12 +10107,22 @@ final class WeatherHomeAgent: BudAgent {
          NSColor(calibratedRed: 0.95, green: 0.40, blue: 0.45, alpha: 1), "com.apple.Home")
     ]
 
-    private func build(_ r: WeatherReport?, scenes: [String], simulated: Bool) -> AgentResult {
+    private func build(_ r: WeatherReport?, scenes: [String], error: String? = nil) -> AgentResult {
         var cards: [BudCard] = []
-        let expr: BudExpression
-        let headline: String
+        var expr: BudExpression
+        var headline: String
 
-        if let r = r {
+        if let why = error {
+            expr = .sad
+            headline = why
+            var detail = "Aucun relevé"
+            if let old = r {
+                let h = Int(Date().timeIntervalSince(old.fetchedAt) / 3600)
+                detail = "Dernier : \(old.place.name), \(Int(old.temp.rounded()))°, il y a \(max(1, h)) h"
+            }
+            cards.append(BudCard(icon: "exclamationmark.icloud.fill", title: "MÉTÉO", value: "Échec",
+                                 detail: detail, tint: dangerColor))
+        } else if let r = r {
             let c = r.condition
             var detail = c.label
             if let d = r.days.first { detail += " · \(Int(d.tmin.rounded()))° / \(Int(d.tmax.rounded()))°" }
@@ -9282,16 +10152,10 @@ final class WeatherHomeAgent: BudAgent {
             if let first = matches.first {
                 cards.append(BudCard(style: .control, icon: k.icon, title: k.title,
                                      value: matches.count == 1 ? first : "\(matches.count) commandes",
-                                     detail: simulated ? "Simulation" : "Toucher : « \(first) »",
+                                     detail: "Toucher : « \(first) »",
                                      tint: k.tint,
                                      action: { finish in
-                                        if simulated {
-                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                                                finish(true, "Simulation : « \(first) » lancé.")
-                                            }
-                                        } else {
-                                            runHome(first, finish)
-                                        }
+                                        runHome(first, finish)
                                      }))
             } else {
                 let bundle = k.fallback
@@ -9309,114 +10173,12 @@ final class WeatherHomeAgent: BudAgent {
                                      }))
             }
         }
-        return AgentResult(status: r == nil ? .failure : .success, expression: expr,
-                           headline: headline, cards: cards)
+        let failed = error != nil || r == nil
+        return AgentResult(status: failed ? .failure : .success, expression: expr,
+                           headline: headline, cards: cards, hold: failed ? 5 : 4)
     }
 }
 EOF_BUDFLOWAGENTS_SWIFT
-
-cat << 'EOF_BUDFLOWSAMPLES_SWIFT' > "$SRC_DIR/BudFlowSamples.swift"
-import Foundation
-
-// ═══════════════════════════════════════════════════════════
-//  Données d'exemple du Flux
-//
-//  De quoi tout voir sans rien toucher : le bouton « Démo »
-//  et le mode simulation de chaque agent passent par ici.
-//  Les chemins ne pointent sur rien de réel, et la fiche
-//  d'approbation d'une simulation ne met rien à la corbeille.
-//
-//  Chaque jeu est choisi pour faire apparaître une expression
-//  précise de BUDs :
-//    • nettoyage    → réfléchi (fiche à valider), puis content
-//    • sécurité     → agacé (un sosie de PayPal, une IP nue)
-//    • météo/maison → cool (ciel dégagé)
-//  et `expressionTour` passe les huit en revue.
-// ═══════════════════════════════════════════════════════════
-
-enum BudFlowSamples {
-
-    private static let dl = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads")
-    private static let lib = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library")
-
-    // ── Nettoyage ──
-
-    static let clutter: [ClutterFile] = [
-        ClutterFile(url: dl.appendingPathComponent("Xcode_13.2.1.dmg"),
-                    reason: "Installeur, ouvert il y a 212 j", bytes: 10_900_000_000, preselect: true),
-        ClutterFile(url: dl.appendingPathComponent("zoomusInstallerFull.pkg"),
-                    reason: "Installeur, ouvert il y a 48 j", bytes: 118_000_000, preselect: true),
-        ClutterFile(url: dl.appendingPathComponent("Vacances-2023-export.mov"),
-                    reason: "Pas ouvert depuis 301 j", bytes: 2_400_000_000, preselect: false),
-        ClutterFile(url: dl.appendingPathComponent("Facture_0412.pdf.command"),
-                    reason: "Suspect : double extension : se fait passer pour un PDF",
-                    bytes: 12_000, preselect: false)
-    ]
-
-    static let dormant: [DormantApp] = [
-        DormantApp(url: URL(fileURLWithPath: "/Applications/Skitch.app"), name: "Skitch",
-                   bundleID: "com.skitch.skitch",
-                   lastUsed: Date().addingTimeInterval(-400 * 86_400),
-                   bytes: 61_000_000, fromAppStore: true,
-                   leftovers: [lib.appendingPathComponent("Caches/com.skitch.skitch")]),
-        DormantApp(url: URL(fileURLWithPath: "/Applications/Old Converter.app"), name: "Old Converter",
-                   bundleID: "fr.exemple.converter",
-                   lastUsed: Date().addingTimeInterval(-190 * 86_400),
-                   bytes: 340_000_000, fromAppStore: false,
-                   leftovers: [lib.appendingPathComponent("Application Support/Old Converter"),
-                               lib.appendingPathComponent("Preferences/fr.exemple.converter.plist")])
-    ]
-
-    // ── Cybersécurité ──
-    //  De vrais motifs de fraude, sur des domaines inventés ou réservés.
-
-    static let links: [String] = [
-        "https://paypa1-secure-login.xyz/verify?id=88213",
-        "http://192.0.2.44/colis/frais-de-douane",
-        "https://bit.ly/3xYzBud",
-        "https://www.impots.gouv.fr/accueil"
-    ]
-
-    static let mails: [MailMessage] = {
-        var a = MailMessage(subject: "Votre colis est en attente — frais de douane",
-                            sender: "Chronopost <suivi@chrono-livraison.top>", date: "")
-        a.snippet = "Votre colis est en attente. Réglez 1,99 € sous 24 heures : https://chrono-livraison.top/payer"
-        var b = MailMessage(subject: "Compte rendu de la réunion",
-                            sender: "Camille <camille@exemple.fr>", date: "")
-        b.snippet = "Bonjour, voici le compte rendu de jeudi. Bonne journée."
-        return [a, b]
-    }()
-
-    // ── Météo & Maison ──
-
-    static var weather: WeatherReport {
-        let now = Date()
-        let hours = (0..<12).map {
-            WeatherHour(time: now.addingTimeInterval(Double($0) * 3600),
-                        temp: 14 - Double($0) * 0.4, code: $0 < 6 ? 0 : 1, isDay: $0 < 6)
-        }
-        let days = (0..<7).map {
-            WeatherDay(date: now.addingTimeInterval(Double($0) * 86_400),
-                       code: [0, 1, 2, 61, 3, 0, 1][$0],
-                       tmin: [6.0, 5, 7, 8, 6, 3, 4][$0], tmax: [15.0, 13, 12, 11, 12, 10, 11][$0],
-                       rain: [0, 0, 10, 70, 30, 0, 0][$0])
-        }
-        return WeatherReport(place: WeatherPlace(name: "Paris", country: "France",
-                                                 latitude: 48.85, longitude: 2.35),
-                             fetchedAt: now, temp: 14, feels: 12, code: 0, isDay: true,
-                             wind: 9, humidity: 61, hours: hours, days: days)
-    }
-
-    static let homeScenes = ["Chauffage salon 20°", "Lumière salon", "Lumières éteintes",
-                             "Bonne nuit", "Caméra entrée"]
-
-    // ── Le tour des expressions ──
-
-    static let expressionTour: [BudExpression] = [
-        .neutral, .working, .happy, .reflection, .annoyed, .dizzy, .cool, .sad
-    ]
-}
-EOF_BUDFLOWSAMPLES_SWIFT
 
 cat << 'EOF_BUDFLOWVIEW_SWIFT' > "$SRC_DIR/BudFlowView.swift"
 import Cocoa
@@ -9741,7 +10503,6 @@ final class FlowCanvasView: NSView {
         // En bas : la dernière ligne à gauche, le badge d'état à droite.
         var label = st.status.label
         if st.status == .needsApproval, let n = st.result?.approval?.items.count { label += " · \(n)" }
-        if st.simulated && st.status != .idle { label += " · démo" }
         let bw = textWidth(label, size: 9.5, weight: .bold) + 24
         let badge = NSRect(x: r.maxX - bw - 8, y: r.minY + 7, width: bw, height: 16)
         st.status.color.withAlphaComponent(0.18).setFill()
@@ -10147,6 +10908,8 @@ final class FlowPanelView: NSView {
     private let inspector = NSView()
     private var selection: FlowCanvasView.Selection = .bud
     private var linkField: NSTextField?
+    private var inputAgent: String?
+    private let dropGlow = DropGlowView()
     private var sheet: ApprovalSheetView?
 
     override init(frame: NSRect) {
@@ -10160,14 +10923,13 @@ final class FlowPanelView: NSView {
         addSubview(mkLabel("Sources  →  Agents  →  BUDs", NSRect(x: 70, y: H - 30, width: 220, height: 18),
                            12, .medium, alpha: 0.5))
 
-        let faces = GlassButton(frame: NSRect(x: W - 300, y: H - 36, width: 90, height: 28),
-                                title: "Visages", icon: "face.smiling", compact: true)
-        faces.onClick = { [weak self] _ in self?.expressionTour() }
-        addSubview(faces)
-        let demo = GlassButton(frame: NSRect(x: W - 204, y: H - 36, width: 84, height: 28),
-                               title: "Démo", icon: "play.circle", compact: true)
-        demo.onClick = { _ in BudAgentManager.shared.demo() }
-        addSubview(demo)
+        let pick = GlassButton(frame: NSRect(x: W - 254, y: H - 36, width: 132, height: 28),
+                               title: "Fichiers…", icon: "tray.and.arrow.down.fill", compact: true)
+        pick.toolTip = "Choisir des PDF ou des images pour l'agent Fichiers — ou glissez-les sur le Flux."
+        pick.onClick = { [weak self] _ in
+            if FileToolkitAgent.shared.choose() { self?.select(.agent(FileToolkitAgent.shared.id)) }
+        }
+        addSubview(pick)
         let all = GlassButton(frame: NSRect(x: W - 114, y: H - 36, width: 114, height: 28),
                               title: "Tout lancer", icon: "play.fill", prominent: true, compact: true)
         all.onClick = { _ in
@@ -10193,6 +10955,12 @@ final class FlowPanelView: NSView {
             if case .agent(let id) = s { BudAgentManager.shared.preview(id) }
         }
         canvas.onRun = { id in BudAgentManager.shared.run(id) }
+
+        registerForDraggedTypes([.fileURL])
+        dropGlow.frame = bounds
+        dropGlow.autoresizingMask = [.width, .height]
+        dropGlow.isHidden = true
+        addSubview(dropGlow)
         canvas.selection = .bud
 
         BudAgentManager.shared.observe { [weak self] id in
@@ -10233,15 +11001,6 @@ final class FlowPanelView: NSView {
         }
     }
 
-    /// Les huit expressions à la suite, une seconde et demie chacune.
-    private func expressionTour() {
-        for (i, e) in BudFlowSamples.expressionTour.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.5) {
-                BudAgentManager.shared.onExpression?(e, 1.6)
-                BudAgentManager.shared.onStatus?("Expression : \(e.label)")
-            }
-        }
-    }
 
     // ═════════════ L'inspecteur ═════════════
 
@@ -10271,14 +11030,10 @@ final class FlowPanelView: NSView {
         let m = BudAgentManager.shared
         let st = m.state(a.id)
         let W = inspector.bounds.width, H = inspector.bounds.height
-        header(icon: a.icon, tint: a.tint, title: a.name, subtitle: a.summary, rightInset: 216)
+        // Ce que l'agent a en main passe avant sa description : « 3 fichiers… ».
+        header(icon: a.icon, tint: a.tint, title: a.name, subtitle: a.inputSummary ?? a.summary, rightInset: 120)
 
         let running = st.status == .running
-        let sim = GlassButton(frame: NSRect(x: W - 206, y: H - 50, width: 92, height: 28),
-                              title: "Simuler", icon: "wand.and.stars", compact: true)
-        sim.enabledFlag = !running
-        sim.onClick = { _ in m.run(a.id, simulated: true) }
-        inspector.addSubview(sim)
         let go = GlassButton(frame: NSRect(x: W - 108, y: H - 50, width: 94, height: 28),
                              title: running ? "Arrêter" : "Exécuter",
                              icon: running ? "stop.fill" : "play.fill", prominent: !running, compact: true)
@@ -10290,7 +11045,6 @@ final class FlowPanelView: NSView {
         // L'état, et quand.
         let pill = StatusPillView(frame: NSRect(x: 16, y: H - 86, width: 130, height: 22))
         pill.status = st.status
-        if st.simulated && st.status != .idle { pill.extra = " · démo" }
         inspector.addSubview(pill)
         var line = st.line.isEmpty ? "Jamais exécuté. Double-cliquez sur le nœud, ou « Exécuter »." : st.line
         if let d = st.lastRun {
@@ -10315,29 +11069,47 @@ final class FlowPanelView: NSView {
                                    title: "Ignorer", icon: "xmark", compact: true)
             skip.onClick = { _ in m.decline(a.id) }
             inspector.addSubview(skip)
-        } else if let sec = a as? SecurityAgent {
-            let f = NSTextField(frame: NSRect(x: 16, y: rowY + 2, width: W - 290, height: 24))
-            f.placeholderString = "Coller un lien ou un domaine à vérifier…"
-            f.bezelStyle = .roundedBezel
-            f.font = NSFont.systemFont(ofSize: 12)
-            f.target = self
-            f.action = #selector(analyzeLink)
-            inspector.addSubview(f)
-            linkField = f
-            let check = GlassButton(frame: NSRect(x: W - 266, y: rowY, width: 110, height: 28),
-                                    title: "Analyser", icon: "magnifyingglass", compact: true)
-            check.onClick = { [weak self] _ in self?.analyzeLink() }
-            inspector.addSubview(check)
-            let key = GlassButton(frame: NSRect(x: W - 148, y: rowY, width: 134, height: 28),
-                                  title: SafeBrowsing.key == nil ? "Safe Browsing…" : "Safe Browsing ✓",
-                                  icon: "key.fill", compact: true)
-            key.onClick = { [weak self] _ in self?.askSafeBrowsingKey() }
-            inspector.addSubview(key)
-            _ = sec
         } else {
-            let srcs = a.sources.map { $0.title }.joined(separator: " · ")
-            inspector.addSubview(mkLabel("Lit : " + srcs, NSRect(x: 16, y: rowY + 6, width: W - 32, height: 16),
-                                         11, .medium, alpha: 0.5))
+            // Ce que l'agent déclare : un champ de saisie, des boutons. La vue
+            // n'en connaît aucun par son nom.
+            var x: CGFloat = 16
+            let acts = a.actions
+            let buttons: [GlassButton] = acts.map { act in
+                let b = GlassButton(frame: NSRect(x: 0, y: rowY, width: 100, height: 28),
+                                    title: act.title, icon: act.icon, prominent: act.prominent, compact: true)
+                b.frame.size.width = b.idealWidth()
+                b.enabledFlag = !running
+                b.onClick = { _ in act.perform() }
+                return b
+            }
+            if let prompt = a.inputPrompt {
+                let reserve = buttons.reduce(CGFloat(0)) { $0 + $1.frame.width + 8 } + 112
+                let f = NSTextField(frame: NSRect(x: 16, y: rowY + 2, width: max(140, W - 32 - reserve), height: 24))
+                f.placeholderString = prompt
+                f.bezelStyle = .roundedBezel
+                f.font = NSFont.systemFont(ofSize: 12)
+                f.target = self
+                f.action = #selector(submitInput)
+                inspector.addSubview(f)
+                linkField = f
+                inputAgent = a.id
+                let go = GlassButton(frame: NSRect(x: f.frame.maxX + 8, y: rowY, width: 104, height: 28),
+                                     title: "Analyser", icon: "magnifyingglass", compact: true)
+                go.enabledFlag = !running
+                go.onClick = { [weak self] _ in self?.submitInput() }
+                inspector.addSubview(go)
+                x = go.frame.maxX + 8
+            }
+            for b in buttons {
+                b.frame.origin.x = x
+                inspector.addSubview(b)
+                x += b.frame.width + 8
+            }
+            if a.inputPrompt == nil && buttons.isEmpty {
+                let srcs = a.sources.map { $0.title }.joined(separator: " · ")
+                inspector.addSubview(mkLabel("Lit : " + srcs, NSRect(x: 16, y: rowY + 6, width: W - 32, height: 16),
+                                             11, .medium, alpha: 0.5))
+            }
         }
 
         addCards(st.result?.cards ?? [], placeholder: running ? "Au travail…" : "Les cartes du résultat s'afficheront ici.")
@@ -10368,21 +11140,8 @@ final class FlowPanelView: NSView {
         let W = inspector.bounds.width, H = inspector.bounds.height
         let e = canvas.expression
         header(icon: "face.smiling", tint: e.color, title: "BUDs · \(e.label)",
-               subtitle: "La sortie de tous les agents : l'expression dit le résultat, les cartes le détaillent.",
+               subtitle: "La sortie de tous les agents : l'expression dit le résultat réel, les cartes le détaillent.",
                rightInset: 20)
-        inspector.addSubview(mkLabel("APERÇU DES EXPRESSIONS", NSRect(x: 16, y: H - 84, width: 300, height: 14),
-                                     10, .bold, alpha: 0.5))
-        var x: CGFloat = 16, y = H - 120
-        for ex in BudExpression.allCases {
-            let b = GlassButton(frame: NSRect(x: x, y: y, width: 100, height: 28), title: ex.label, compact: true)
-            b.frame.size.width = b.idealWidth()
-            if x + b.frame.width > W - 16 { x = 16; y -= 36; b.frame.origin = NSPoint(x: x, y: y) }
-            b.accentTint = ex.color
-            b.selected = ex == e
-            b.onClick = { _ in BudAgentManager.shared.onExpression?(ex, 3) }
-            inspector.addSubview(b)
-            x += b.frame.width + 8
-        }
         // Le dernier mot de chaque agent, en cartes.
         let cards = BudAgentManager.shared.agents.map { a -> BudCard in
             let st = BudAgentManager.shared.state(a.id)
@@ -10423,33 +11182,42 @@ final class FlowPanelView: NSView {
 
     // ═════════════ Actions ═════════════
 
-    @objc private func analyzeLink() {
-        guard let f = linkField, let sec = BudAgentManager.shared.agent("security") as? SecurityAgent else { return }
+    @objc private func submitInput() {
+        guard let f = linkField, let id = inputAgent, let a = BudAgentManager.shared.agent(id) else { return }
         let text = f.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        sec.input = text
-        BudAgentManager.shared.run(sec.id)
+        a.accept(input: text)
     }
 
-    /// La clé Safe Browsing se tape ici et file au trousseau. Elle n'est
-    /// jamais affichée en clair, jamais écrite sur disque.
-    private func askSafeBrowsingKey() {
-        let alert = NSAlert()
-        alert.messageText = "Clé Google Safe Browsing (facultative)"
-        alert.informativeText = "Avec une clé, les adresses des liens — et seulement elles — sont aussi vérifiées auprès de Google. Sans clé, l'analyse reste entièrement locale. Laissez vide pour retirer la clé."
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-        field.placeholderString = SafeBrowsing.key == nil ? "Clé d'API" : "•••••••• (enregistrée)"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Enregistrer")
-        alert.addButton(withTitle: "Annuler")
-        guard let w = window else { return }
-        alert.beginSheetModal(for: w) { [weak self] r in
-            guard r == .alertFirstButtonReturn else { return }
-            let k = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if k.isEmpty { BudKeychain.delete(SafeBrowsing.account) }
-            else { BudKeychain.set(k, account: SafeBrowsing.account) }
-            self?.rebuildInspector()
+    // ═════════════ Glisser-déposer ═════════════
+    //
+    //  Des fichiers lâchés n'importe où sur le Flux vont à l'agent qui les
+    //  accepte — aujourd'hui « Fichiers, PDF & OCR » —, dont le nœud est
+    //  aussitôt sélectionné. Un liseré dit, pendant le survol, que le dépôt
+    //  sera pris.
+
+    private func droppedURLs(_ info: NSDraggingInfo) -> [URL] {
+        (info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                             options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let ok = droppedURLs(sender).contains { FileToolkitAgent.usable($0) }
+        dropGlow.isHidden = !ok
+        return ok ? .copy : []
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { dropGlow.isHidden = true }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dropGlow.isHidden = true
+        let urls = droppedURLs(sender)
+        for a in BudAgentManager.shared.agents where a.accept(files: urls) {
+            select(.agent(a.id))
+            BudAgentManager.shared.onStatus?("\(urls.count) fichier\(urls.count > 1 ? "s" : "") pour « \(a.name) »")
+            return true
         }
+        BudAgentManager.shared.onStatus?("Aucun agent ne prend ces fichiers (PDF ou images seulement).")
+        return false
     }
 
     private func openApproval(_ id: String, _ req: ApprovalRequest) {
@@ -10464,6 +11232,25 @@ final class FlowPanelView: NSView {
             s.animator().alphaValue = 1
         }
         BudAgentManager.shared.onExpression?(.reflection, 6)
+    }
+}
+
+/// Le liseré du dépôt : il entoure le Flux tant qu'un fichier acceptable
+/// survole le panneau. Il ne prend aucun clic.
+final class DropGlowView: NSView {
+    override func hitTest(_ p: NSPoint) -> NSView? { nil }
+    override func draw(_ dirty: NSRect) {
+        let r = bounds.insetBy(dx: 2, dy: 2)
+        let p = NSBezierPath(roundedRect: r, xRadius: 18, yRadius: 18)
+        TH.accent.withAlphaComponent(0.08).setFill()
+        p.fill()
+        p.lineWidth = 2
+        p.setLineDash([8, 6], count: 2, phase: 0)
+        TH.accent.withAlphaComponent(0.8).setStroke()
+        p.stroke()
+        drawString("Déposer pour l'agent Fichiers, PDF & OCR",
+                   in: NSRect(x: 0, y: bounds.midY - 9, width: bounds.width, height: 18),
+                   size: 13, weight: .bold, color: TH.accent, align: .center)
     }
 }
 EOF_BUDFLOWVIEW_SWIFT
@@ -19865,10 +20652,11 @@ enum ToolRisk: Equatable {
 }
 
 enum ToolCategory: Int, CaseIterable {
-    case capture, system, agents, more
+    case capture, files, system, agents, more
     var title: String {
         switch self {
         case .capture: return "CAPTURE"
+        case .files:   return "FICHIERS"
         case .system:  return "SYSTÈME"
         case .agents:  return "AGENTS"
         case .more:    return "PLUS"
@@ -20115,6 +20903,20 @@ enum BudToolCatalog {
                              subtitle: "Liens du presse-papiers et courrier", icon: "lock.shield.fill", tint: red,
                              phrases: ["cybersecurite", "verifie ce lien", "analyse ce lien",
                                        "ce lien est il sur", "phishing", "hameconnage"]))
+        // ── Fichiers : le sélecteur d'abord, puis l'agent ──
+        let fk = FileToolkitAgent.shared
+        for (op, tid, title, sub, phrases) in [
+            (FileOp.ocr, "file-ocr", "Texte d'un fichier (OCR)…", "Image ou PDF scanné → texte copié",
+             ["ocr", "extrais le texte", "lis ce document", "texte de l image", "texte du pdf"]),
+            (FileOp.merge, "file-merge", "Fusionner des PDF…", "Plusieurs PDF → un seul",
+             ["fusionne des pdf", "fusionner des pdf", "assemble les pdf", "fusionne les pdf"]),
+            (FileOp.compress, "file-compress", "Compresser des fichiers…", "PDF et images, originaux intacts",
+             ["compresse", "compresser", "reduis la taille", "allege le pdf"])
+        ] {
+            m.register(agentTool(id: tid, agent: fk.id, title: title, subtitle: sub, icon: op.icon,
+                                 tint: orange, phrases: phrases, category: .files,
+                                 prepare: { fk.op = op; return fk.choose(only: op) }))
+        }
         m.register(agentTool(id: "agent-weather", agent: "weatherhome", title: "Météo & Maison",
                              subtitle: "Le ciel et vos commandes", icon: "cloud.sun.fill", tint: blue,
                              phrases: []))
@@ -20254,14 +21056,22 @@ enum BudToolCatalog {
     //  fiche d'approbation.
     // ─────────────────────────────────────────────────────────
 
+    /// `prepare` passe avant l'agent — le sélecteur de fichiers, par
+    /// exemple. S'il rend faux, rien n'est lancé et le chat le dit.
     static func agentTool(id: String, agent: String, title: String, subtitle: String,
-                          icon: String, tint: NSColor, phrases: [String]) -> BudTool {
+                          icon: String, tint: NSColor, phrases: [String],
+                          category: ToolCategory = .agents,
+                          prepare: (() -> Bool)? = nil) -> BudTool {
         let m = BudToolManager.shared
         return BudTool(id: id, title: title, subtitle: subtitle, icon: icon, tint: tint,
-                       category: .agents, phrases: phrases, working: "\(title) au travail…") { progress, done in
+                       category: category, phrases: phrases, working: "\(title)…") { progress, done in
             let am = BudAgentManager.shared
             guard am.agent(agent) != nil else {
                 done(ToolOutcome(ok: false, text: "Cet agent n'est pas disponible."))
+                return
+            }
+            if let p = prepare, !p() {
+                done(ToolOutcome.cancelled("Aucun fichier choisi : rien n'a été lancé."))
                 return
             }
             am.run(agent)
@@ -20278,9 +21088,23 @@ enum BudToolCatalog {
                 let open: () -> Void = { m.host.openTab("flow") }
                 var text = st.line.isEmpty ? "Terminé." : st.line
                 if st.status == .needsApproval { text += "\nRien n'a été touché : la fiche attend votre accord dans le Flux." }
-                done(ToolOutcome(ok: ok, text: text,
-                                 tapLabel: st.status == .needsApproval ? "Examiner dans le Flux" : "Voir les cartes",
-                                 tap: open, expressionHandled: true))
+                // Le texte lu par l'OCR, en extrait : le reste est au
+                // presse-papiers et dans le .txt.
+                if let t = st.result?.outputText, !t.isEmpty {
+                    let cut = t.count > 500 ? String(t.prefix(500)) + "…" : t
+                    text += "\n\n" + cut
+                }
+                var out = ToolOutcome(ok: ok, text: text,
+                                      tapLabel: st.status == .needsApproval ? "Examiner dans le Flux" : "Voir les cartes",
+                                      tap: open, expressionHandled: true)
+                if let u = st.result?.outputURL, st.status != .needsApproval {
+                    out.tapLabel = "Afficher « \(u.lastPathComponent) »"
+                    out.tap = { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+                    if ["png", "jpg", "jpeg", "heic"].contains(u.pathExtension.lowercased()) {
+                        out.image = BudToolCatalog.thumbnail(u, max: 520)
+                    }
+                }
+                done(out)
             }
         }
     }

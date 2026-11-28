@@ -320,7 +320,6 @@ final class FlowCanvasView: NSView {
         // En bas : la dernière ligne à gauche, le badge d'état à droite.
         var label = st.status.label
         if st.status == .needsApproval, let n = st.result?.approval?.items.count { label += " · \(n)" }
-        if st.simulated && st.status != .idle { label += " · démo" }
         let bw = textWidth(label, size: 9.5, weight: .bold) + 24
         let badge = NSRect(x: r.maxX - bw - 8, y: r.minY + 7, width: bw, height: 16)
         st.status.color.withAlphaComponent(0.18).setFill()
@@ -726,6 +725,8 @@ final class FlowPanelView: NSView {
     private let inspector = NSView()
     private var selection: FlowCanvasView.Selection = .bud
     private var linkField: NSTextField?
+    private var inputAgent: String?
+    private let dropGlow = DropGlowView()
     private var sheet: ApprovalSheetView?
 
     override init(frame: NSRect) {
@@ -739,14 +740,13 @@ final class FlowPanelView: NSView {
         addSubview(mkLabel("Sources  →  Agents  →  BUDs", NSRect(x: 70, y: H - 30, width: 220, height: 18),
                            12, .medium, alpha: 0.5))
 
-        let faces = GlassButton(frame: NSRect(x: W - 300, y: H - 36, width: 90, height: 28),
-                                title: "Visages", icon: "face.smiling", compact: true)
-        faces.onClick = { [weak self] _ in self?.expressionTour() }
-        addSubview(faces)
-        let demo = GlassButton(frame: NSRect(x: W - 204, y: H - 36, width: 84, height: 28),
-                               title: "Démo", icon: "play.circle", compact: true)
-        demo.onClick = { _ in BudAgentManager.shared.demo() }
-        addSubview(demo)
+        let pick = GlassButton(frame: NSRect(x: W - 254, y: H - 36, width: 132, height: 28),
+                               title: "Fichiers…", icon: "tray.and.arrow.down.fill", compact: true)
+        pick.toolTip = "Choisir des PDF ou des images pour l'agent Fichiers — ou glissez-les sur le Flux."
+        pick.onClick = { [weak self] _ in
+            if FileToolkitAgent.shared.choose() { self?.select(.agent(FileToolkitAgent.shared.id)) }
+        }
+        addSubview(pick)
         let all = GlassButton(frame: NSRect(x: W - 114, y: H - 36, width: 114, height: 28),
                               title: "Tout lancer", icon: "play.fill", prominent: true, compact: true)
         all.onClick = { _ in
@@ -772,6 +772,12 @@ final class FlowPanelView: NSView {
             if case .agent(let id) = s { BudAgentManager.shared.preview(id) }
         }
         canvas.onRun = { id in BudAgentManager.shared.run(id) }
+
+        registerForDraggedTypes([.fileURL])
+        dropGlow.frame = bounds
+        dropGlow.autoresizingMask = [.width, .height]
+        dropGlow.isHidden = true
+        addSubview(dropGlow)
         canvas.selection = .bud
 
         BudAgentManager.shared.observe { [weak self] id in
@@ -812,15 +818,6 @@ final class FlowPanelView: NSView {
         }
     }
 
-    /// Les huit expressions à la suite, une seconde et demie chacune.
-    private func expressionTour() {
-        for (i, e) in BudFlowSamples.expressionTour.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.5) {
-                BudAgentManager.shared.onExpression?(e, 1.6)
-                BudAgentManager.shared.onStatus?("Expression : \(e.label)")
-            }
-        }
-    }
 
     // ═════════════ L'inspecteur ═════════════
 
@@ -850,14 +847,10 @@ final class FlowPanelView: NSView {
         let m = BudAgentManager.shared
         let st = m.state(a.id)
         let W = inspector.bounds.width, H = inspector.bounds.height
-        header(icon: a.icon, tint: a.tint, title: a.name, subtitle: a.summary, rightInset: 216)
+        // Ce que l'agent a en main passe avant sa description : « 3 fichiers… ».
+        header(icon: a.icon, tint: a.tint, title: a.name, subtitle: a.inputSummary ?? a.summary, rightInset: 120)
 
         let running = st.status == .running
-        let sim = GlassButton(frame: NSRect(x: W - 206, y: H - 50, width: 92, height: 28),
-                              title: "Simuler", icon: "wand.and.stars", compact: true)
-        sim.enabledFlag = !running
-        sim.onClick = { _ in m.run(a.id, simulated: true) }
-        inspector.addSubview(sim)
         let go = GlassButton(frame: NSRect(x: W - 108, y: H - 50, width: 94, height: 28),
                              title: running ? "Arrêter" : "Exécuter",
                              icon: running ? "stop.fill" : "play.fill", prominent: !running, compact: true)
@@ -869,7 +862,6 @@ final class FlowPanelView: NSView {
         // L'état, et quand.
         let pill = StatusPillView(frame: NSRect(x: 16, y: H - 86, width: 130, height: 22))
         pill.status = st.status
-        if st.simulated && st.status != .idle { pill.extra = " · démo" }
         inspector.addSubview(pill)
         var line = st.line.isEmpty ? "Jamais exécuté. Double-cliquez sur le nœud, ou « Exécuter »." : st.line
         if let d = st.lastRun {
@@ -894,29 +886,47 @@ final class FlowPanelView: NSView {
                                    title: "Ignorer", icon: "xmark", compact: true)
             skip.onClick = { _ in m.decline(a.id) }
             inspector.addSubview(skip)
-        } else if let sec = a as? SecurityAgent {
-            let f = NSTextField(frame: NSRect(x: 16, y: rowY + 2, width: W - 290, height: 24))
-            f.placeholderString = "Coller un lien ou un domaine à vérifier…"
-            f.bezelStyle = .roundedBezel
-            f.font = NSFont.systemFont(ofSize: 12)
-            f.target = self
-            f.action = #selector(analyzeLink)
-            inspector.addSubview(f)
-            linkField = f
-            let check = GlassButton(frame: NSRect(x: W - 266, y: rowY, width: 110, height: 28),
-                                    title: "Analyser", icon: "magnifyingglass", compact: true)
-            check.onClick = { [weak self] _ in self?.analyzeLink() }
-            inspector.addSubview(check)
-            let key = GlassButton(frame: NSRect(x: W - 148, y: rowY, width: 134, height: 28),
-                                  title: SafeBrowsing.key == nil ? "Safe Browsing…" : "Safe Browsing ✓",
-                                  icon: "key.fill", compact: true)
-            key.onClick = { [weak self] _ in self?.askSafeBrowsingKey() }
-            inspector.addSubview(key)
-            _ = sec
         } else {
-            let srcs = a.sources.map { $0.title }.joined(separator: " · ")
-            inspector.addSubview(mkLabel("Lit : " + srcs, NSRect(x: 16, y: rowY + 6, width: W - 32, height: 16),
-                                         11, .medium, alpha: 0.5))
+            // Ce que l'agent déclare : un champ de saisie, des boutons. La vue
+            // n'en connaît aucun par son nom.
+            var x: CGFloat = 16
+            let acts = a.actions
+            let buttons: [GlassButton] = acts.map { act in
+                let b = GlassButton(frame: NSRect(x: 0, y: rowY, width: 100, height: 28),
+                                    title: act.title, icon: act.icon, prominent: act.prominent, compact: true)
+                b.frame.size.width = b.idealWidth()
+                b.enabledFlag = !running
+                b.onClick = { _ in act.perform() }
+                return b
+            }
+            if let prompt = a.inputPrompt {
+                let reserve = buttons.reduce(CGFloat(0)) { $0 + $1.frame.width + 8 } + 112
+                let f = NSTextField(frame: NSRect(x: 16, y: rowY + 2, width: max(140, W - 32 - reserve), height: 24))
+                f.placeholderString = prompt
+                f.bezelStyle = .roundedBezel
+                f.font = NSFont.systemFont(ofSize: 12)
+                f.target = self
+                f.action = #selector(submitInput)
+                inspector.addSubview(f)
+                linkField = f
+                inputAgent = a.id
+                let go = GlassButton(frame: NSRect(x: f.frame.maxX + 8, y: rowY, width: 104, height: 28),
+                                     title: "Analyser", icon: "magnifyingglass", compact: true)
+                go.enabledFlag = !running
+                go.onClick = { [weak self] _ in self?.submitInput() }
+                inspector.addSubview(go)
+                x = go.frame.maxX + 8
+            }
+            for b in buttons {
+                b.frame.origin.x = x
+                inspector.addSubview(b)
+                x += b.frame.width + 8
+            }
+            if a.inputPrompt == nil && buttons.isEmpty {
+                let srcs = a.sources.map { $0.title }.joined(separator: " · ")
+                inspector.addSubview(mkLabel("Lit : " + srcs, NSRect(x: 16, y: rowY + 6, width: W - 32, height: 16),
+                                             11, .medium, alpha: 0.5))
+            }
         }
 
         addCards(st.result?.cards ?? [], placeholder: running ? "Au travail…" : "Les cartes du résultat s'afficheront ici.")
@@ -947,21 +957,8 @@ final class FlowPanelView: NSView {
         let W = inspector.bounds.width, H = inspector.bounds.height
         let e = canvas.expression
         header(icon: "face.smiling", tint: e.color, title: "BUDs · \(e.label)",
-               subtitle: "La sortie de tous les agents : l'expression dit le résultat, les cartes le détaillent.",
+               subtitle: "La sortie de tous les agents : l'expression dit le résultat réel, les cartes le détaillent.",
                rightInset: 20)
-        inspector.addSubview(mkLabel("APERÇU DES EXPRESSIONS", NSRect(x: 16, y: H - 84, width: 300, height: 14),
-                                     10, .bold, alpha: 0.5))
-        var x: CGFloat = 16, y = H - 120
-        for ex in BudExpression.allCases {
-            let b = GlassButton(frame: NSRect(x: x, y: y, width: 100, height: 28), title: ex.label, compact: true)
-            b.frame.size.width = b.idealWidth()
-            if x + b.frame.width > W - 16 { x = 16; y -= 36; b.frame.origin = NSPoint(x: x, y: y) }
-            b.accentTint = ex.color
-            b.selected = ex == e
-            b.onClick = { _ in BudAgentManager.shared.onExpression?(ex, 3) }
-            inspector.addSubview(b)
-            x += b.frame.width + 8
-        }
         // Le dernier mot de chaque agent, en cartes.
         let cards = BudAgentManager.shared.agents.map { a -> BudCard in
             let st = BudAgentManager.shared.state(a.id)
@@ -1002,33 +999,42 @@ final class FlowPanelView: NSView {
 
     // ═════════════ Actions ═════════════
 
-    @objc private func analyzeLink() {
-        guard let f = linkField, let sec = BudAgentManager.shared.agent("security") as? SecurityAgent else { return }
+    @objc private func submitInput() {
+        guard let f = linkField, let id = inputAgent, let a = BudAgentManager.shared.agent(id) else { return }
         let text = f.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        sec.input = text
-        BudAgentManager.shared.run(sec.id)
+        a.accept(input: text)
     }
 
-    /// La clé Safe Browsing se tape ici et file au trousseau. Elle n'est
-    /// jamais affichée en clair, jamais écrite sur disque.
-    private func askSafeBrowsingKey() {
-        let alert = NSAlert()
-        alert.messageText = "Clé Google Safe Browsing (facultative)"
-        alert.informativeText = "Avec une clé, les adresses des liens — et seulement elles — sont aussi vérifiées auprès de Google. Sans clé, l'analyse reste entièrement locale. Laissez vide pour retirer la clé."
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-        field.placeholderString = SafeBrowsing.key == nil ? "Clé d'API" : "•••••••• (enregistrée)"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Enregistrer")
-        alert.addButton(withTitle: "Annuler")
-        guard let w = window else { return }
-        alert.beginSheetModal(for: w) { [weak self] r in
-            guard r == .alertFirstButtonReturn else { return }
-            let k = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if k.isEmpty { BudKeychain.delete(SafeBrowsing.account) }
-            else { BudKeychain.set(k, account: SafeBrowsing.account) }
-            self?.rebuildInspector()
+    // ═════════════ Glisser-déposer ═════════════
+    //
+    //  Des fichiers lâchés n'importe où sur le Flux vont à l'agent qui les
+    //  accepte — aujourd'hui « Fichiers, PDF & OCR » —, dont le nœud est
+    //  aussitôt sélectionné. Un liseré dit, pendant le survol, que le dépôt
+    //  sera pris.
+
+    private func droppedURLs(_ info: NSDraggingInfo) -> [URL] {
+        (info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                             options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let ok = droppedURLs(sender).contains { FileToolkitAgent.usable($0) }
+        dropGlow.isHidden = !ok
+        return ok ? .copy : []
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { dropGlow.isHidden = true }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dropGlow.isHidden = true
+        let urls = droppedURLs(sender)
+        for a in BudAgentManager.shared.agents where a.accept(files: urls) {
+            select(.agent(a.id))
+            BudAgentManager.shared.onStatus?("\(urls.count) fichier\(urls.count > 1 ? "s" : "") pour « \(a.name) »")
+            return true
         }
+        BudAgentManager.shared.onStatus?("Aucun agent ne prend ces fichiers (PDF ou images seulement).")
+        return false
     }
 
     private func openApproval(_ id: String, _ req: ApprovalRequest) {
@@ -1043,5 +1049,24 @@ final class FlowPanelView: NSView {
             s.animator().alphaValue = 1
         }
         BudAgentManager.shared.onExpression?(.reflection, 6)
+    }
+}
+
+/// Le liseré du dépôt : il entoure le Flux tant qu'un fichier acceptable
+/// survole le panneau. Il ne prend aucun clic.
+final class DropGlowView: NSView {
+    override func hitTest(_ p: NSPoint) -> NSView? { nil }
+    override func draw(_ dirty: NSRect) {
+        let r = bounds.insetBy(dx: 2, dy: 2)
+        let p = NSBezierPath(roundedRect: r, xRadius: 18, yRadius: 18)
+        TH.accent.withAlphaComponent(0.08).setFill()
+        p.fill()
+        p.lineWidth = 2
+        p.setLineDash([8, 6], count: 2, phase: 0)
+        TH.accent.withAlphaComponent(0.8).setStroke()
+        p.stroke()
+        drawString("Déposer pour l'agent Fichiers, PDF & OCR",
+                   in: NSRect(x: 0, y: bounds.midY - 9, width: bounds.width, height: 18),
+                   size: 13, weight: .bold, color: TH.accent, align: .center)
     }
 }

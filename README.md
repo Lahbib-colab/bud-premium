@@ -4,7 +4,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 Écrit en Swift et AppKit pur. Aucune dépendance externe, aucune télémétrie. Ne quittent votre Mac que ce que vous adressez à Google (votre courrier Gmail), les coordonnées de la ville choisie pour la météo, et — seulement si vous y mettez une clé — les adresses des liens à vérifier.
 
-**Version 25.9** · by Lahbib.AI
+**Version 26.0** · by Lahbib.AI
 
 [![build](https://github.com/Lahbib-colab/bud-premium/actions/workflows/build.yml/badge.svg)](https://github.com/Lahbib-colab/bud-premium/actions/workflows/build.yml)
 
@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.0** | **Agents 100 % réels** : plus de démo ni de données d'exemple. Nouvel agent **Fichiers, PDF & OCR** (Vision, PDFKit, ImageIO), fichiers glissés sur le Flux ou le chat. Rangement réel du Bureau, liens raccourcis déroulés, VirusTotal en option. |
 | **25.6 – 25.9** | **Mise à jour intégrée** de bout en bout : bannière de verre dans la barre latérale, progression détaillée, paquet vérifié avant tout remplacement, mot de passe demandé si le dossier est protégé, retour automatique à l'ancienne version si la nouvelle ne démarre pas. |
 | **25.5** | L'onglet Outils disparaît : capture, veille, verrouillage et agents passent dans le **chat**, derrière une pilule *Outils*. Compte à rebours avant la mise en veille, confirmation avant de vider la corbeille, miniature de la capture dans le fil. |
 | **25.4** | Le **Flux** : les agents en nœuds à la manière de n8n — sources, agents, BUDs — avec liens animés, badges d'état, cartes façon widgets iOS et fiche d'approbation obligatoire. Trois agents : *Nettoyage & Rangement*, *Cybersécurité*, *Météo & Maison*. |
@@ -234,6 +235,7 @@ Les habillages vectoriels d'origine — *À plat*, *Nacré*, *Métal* — resten
 |---|---|
 | Capture | tout l'écran, une fenêtre, une zone, une zone vers le presse-papiers |
 | Système | veille du Mac, veille de l'écran, verrouillage, clair/sombre, vider la corbeille, réseau, batterie |
+| Fichiers | texte d'un fichier (OCR), fusionner des PDF, compresser — le sélecteur du système, puis l'agent |
 | Agents | rangement & nettoyage, cybersécurité, météo & maison — ceux du Flux |
 | Plus | mises à jour, raccourcis clavier, Finder, Terminal |
 
@@ -271,13 +273,16 @@ Les liens sont des courbes qui s'animent dans la couleur de l'agent quand il tra
 
 | Agent | Ce qu'il fait |
 |---|---|
-| **Nettoyage & Rangement** | installeurs déjà utilisés, gros fichiers oubliés et fichiers suspects des téléchargements ; applications non ouvertes depuis 120 jours, avec leurs restes dans la bibliothèque. Jamais proposées : les apps d'Apple, les apps ouvertes, BUD lui-même. |
-| **Cybersécurité** | liens du presse-papiers, d'un champ de saisie et des derniers messages : IP nues, punycode, alphabets mêlés, raccourcisseurs, extensions à risque, « @ » trompeurs, sosies de marques (`paypa1`, `micros0ft`). Analyse locale ; en option, Google Safe Browsing avec votre propre clé, rangée dans le trousseau — seules les adresses des liens partent. |
-| **Météo & Maison** | le ciel du moment, et les commandes de chauffage, de lumières et de caméra trouvées dans votre dossier de raccourcis Maison. |
+| **Nettoyage & Rangement** | installeurs déjà utilisés, gros fichiers oubliés et fichiers suspects des téléchargements ; fichiers du Bureau non ouverts depuis 30 jours, proposés au **rangement** dans `Documents/Bureau rangé par BUD/<type>` ; applications non ouvertes depuis 120 jours, avec leurs restes dans la bibliothèque. Tailles et dates réelles. Jamais proposées : les apps d'Apple, les apps ouvertes, BUD lui-même. |
+| **Cybersécurité** | liens du presse-papiers, d'un champ de saisie et des derniers messages : IP nues, ports inhabituels, punycode, alphabets mêlés, extensions à risque, « @ » trompeurs, sosies de marques (`paypa1`, `micros0ft`). Les liens raccourcis sont **déroulés** auprès du raccourcisseur, sans jamais contacter la destination, qui est analysée à son tour. En option, avec vos propres clés rangées au trousseau : Google Safe Browsing et **VirusTotal** (consultation seule, jamais de soumission). Verdicts en ligne gardés 24 h en cache. Sans lien : « En attente d'URL ou de lien à analyser ». |
+| **Fichiers, PDF & OCR** | des PDF et des images **glissés sur le Flux ou le chat**, ou choisis. *Texte (OCR)* : Vision, en français et en anglais ; pour un PDF, le texte que la page porte déjà, et la reconnaissance seulement pour les pages scannées — le texte va au presse-papiers et dans un `.txt`. *Fusionner* : PDFKit, dans l'ordre reçu. *Compresser* : PDF réécrits avec réduction des images, images réencodées par ImageIO, gain mesuré en octets ; un résultat plus gros que l'original est retiré. Jamais d'écrasement : chaque résultat est un nouveau fichier. |
+| **Météo & Maison** | le ciel du moment, relevé à la demande, et les commandes de chauffage, de lumières et de caméra trouvées dans votre dossier de raccourcis Maison. Un relevé qui échoue est un échec, avec sa raison — jamais l'ancien présenté comme frais. |
 
 **Rien ne se supprime sans fiche.** Ce qui toucherait au disque revient en fiche d'approbation : une case par élément, sa raison, sa taille, le total qui suit les coches. Seuls les installeurs anciens arrivent cochés ; tout part à la **corbeille**, jamais à la destruction.
 
-**Démo** lance les trois agents sur des données d'exemple (`Sources/BudFlowSamples.swift`) — la fiche se coche, la corbeille n'est pas touchée. **Visages** passe les huit expressions en revue. Un nouvel agent est une classe conforme à `BudAgent`, inscrite d'une ligne dans `BudAgentCatalog` : le graphe, les liens, les états et la fiche suivent seuls.
+**Aucun mode démo, aucune donnée d'exemple.** Chaque agent lit le vrai Mac et rend ce qu'il a réellement trouvé : un agent sans entrée dit qu'il attend, un agent qui échoue dit pourquoi — fichier introuvable, PDF protégé, réseau absent, quota atteint, clé refusée. L'expression de BUDs suit le résultat réel.
+
+Un nouvel agent est une classe conforme à `BudAgent`, inscrite d'une ligne dans `BudAgentCatalog` : le graphe, les liens, les états et la fiche suivent seuls.
 
 ### Communication
 
@@ -473,13 +478,14 @@ Les choix vivent dans un dictionnaire indexé par action, et non dans un champ p
 ├── reminders.json          vos rappels
 ├── quicknotes.md           journal des captures
 ├── weather.json            le dernier relevé météo
+├── link-verdicts.json      verdicts en ligne des liens, 24 h
 ├── update.log              le journal des mises à jour
 ├── agents/                 demandes et réponses des agents
 ├── scripts/                vos sous-agents
 └── bud-ask                 passerelle en ligne de commande
 ```
 
-Le trousseau macOS garde les jetons OAuth, l'identifiant client, les mots de passe d'application et la clé Google Safe Browsing facultative, sous le service `fr.lahbib.bud.gmail`. Rien de sensible n'est écrit sur disque.
+Le trousseau macOS garde les jetons OAuth, l'identifiant client, les mots de passe d'application et les clés Google Safe Browsing et VirusTotal facultatives, sous le service `fr.lahbib.bud.gmail`. Rien de sensible n'est écrit sur disque.
 
 Le schéma JSON est tolérant : chaque clé inconnue est ignorée, chaque clé absente prend sa valeur par défaut, et les clés devenues inutiles sont conservées. Une ancienne configuration survit à toutes les montées de version.
 

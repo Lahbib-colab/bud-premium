@@ -2,6 +2,24 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.0 — des agents réels, et un quatrième
+
+**Plus de démo, plus de simulation, plus de données d'exemple.** Le bouton *Démo* et le bouton *Visages* quittent le Flux, *Simuler* quitte l'inspecteur, et `BudFlowSamples.swift` quitte le dépôt ; le bouton *Simuler* de l'onglet Agents, qui fabriquait une fausse demande, devient *Relire*. Le contrat `BudAgent` n'a plus de méthode `simulate` : un agent tourne sur le vrai Mac ou ne tourne pas. Sans entrée, il dit qu'il attend ; en échec, il dit pourquoi ; et BUDs prend l'expression du résultat réel.
+
+**Fichiers, PDF & OCR**, nouvel agent, entièrement local. Des PDF ou des images glissés sur le Flux — un liseré dit que le dépôt sera pris — ou sur le chat — BUD répond par une bulle avec les opérations possibles —, ou choisis par *Fichiers…* et par la pilule *Outils*.
+- *Texte (OCR)* : `VNRecognizeTextRequest`, mode précis, français et anglais. Pour un PDF, le texte que la page porte déjà d'abord, la reconnaissance seulement pour les pages scannées. Le texte va au presse-papiers, dans un `.txt` à côté de l'original, et en extrait dans le chat.
+- *Fusionner* : PDFKit, dans l'ordre reçu. Moins de deux PDF, un PDF protégé : refus, avec la raison.
+- *Compresser* : PDF réécrits avec réduction des images (options PDFKit à partir de Ventura, filtre « Réduire la taille du fichier » d'Aperçu sur Monterey), images réencodées par ImageIO à leur résolution, métadonnées et orientation comprises — JPEG, ou HEIC quand il y a de la transparence. Le gain est mesuré en octets ; un résultat plus gros que l'original est retiré et dit « déjà optimisé ».
+- Jamais d'écrasement : « rapport (fusion).pdf », « photo (compressé).jpg », un numéro si le nom est pris, Téléchargements si le dossier est en lecture seule.
+
+**Nettoyage & Rangement range vraiment.** Le Bureau rejoint les sources : les fichiers non ouverts depuis 30 jours sont proposés au rangement dans `Documents/Bureau rangé par BUD/<Images|PDF|Documents|Captures…>`, sans écrasement. La fiche mêle désormais corbeille et rangement, et chaque échec garde sa vraie raison — droits insuffisants, fichier disparu entre l'analyse et la validation.
+
+**Cybersécurité** : ports inhabituels repérés ; liens raccourcis déroulés auprès du raccourcisseur, jusqu'à trois sauts, sans jamais contacter la destination — analysée à son tour ; **VirusTotal** en option, avec votre clé, en consultation seule (jamais de soumission), quatre adresses par analyse pour tenir dans le quota gratuit ; erreurs réelles distinguées — hors ligne, clé refusée, quota atteint. Les verdicts en ligne sont gardés 24 h. Sans lien : « En attente d'URL ou de lien à analyser ».
+
+**Météo & Maison** : un relevé qui échoue — ville introuvable, service muet — est un échec avec sa raison, et l'ancien relevé n'est plus présenté comme frais.
+
+**L'inspecteur ne connaît plus les agents par leur nom.** Chaque agent déclare ses boutons, son champ de saisie, ce qu'il a en main, et s'il prend des fichiers déposés : un cinquième agent n'aura rien à demander à la vue.
+
 ## 25.9 — la mise à jour, aussi depuis le chat
 
 **« Mets à jour BUD »**, ou *Outils → Mises à jour* : BUD interroge les releases et répond dans le fil. Une version trouvée devient une bulle avec « Installer et redémarrer », qui passe par la même confirmation que la bannière. BUD à jour : il le dit, l'air content. Canal injoignable : il le dit aussi, l'air déçu. Une installation déjà en cours n'en déclenche pas une seconde.

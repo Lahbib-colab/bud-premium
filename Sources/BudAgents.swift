@@ -97,17 +97,6 @@ final class AgentCenter {
 
     func clearAll() { for r in requests { answer(r, reply: "dismissed") } }
 
-    func createDemoRequest() {
-        let r = AgentRequest(id: UUID().uuidString, source: "Démo",
-                             title: "Lancer la commande ?",
-                             detail: "L'agent veut exécuter une migration de base de données.",
-                             path: FileManager.default.homeDirectoryForCurrentUser.path,
-                             kind: "approval", created: Date().timeIntervalSince1970)
-        if let d = try? JSONEncoder().encode(r) {
-            try? d.write(to: dir.appendingPathComponent("\(r.id).json"))
-        }
-        reload(announce: true)
-    }
 }
 
 final class AgentsPanelView: NSView {
@@ -155,7 +144,7 @@ final class AgentsPanelView: NSView {
 
         let bw = (W - 36) / 4
         let items: [(String, String, () -> Void)] = [
-            ("Simuler", "wand.and.stars", { AgentCenter.shared.createDemoRequest() }),
+            ("Relire", "arrow.clockwise", { AgentCenter.shared.reload(announce: false) }),
             ("Tout ignorer", "xmark.circle", { [weak self] in
                 AgentCenter.shared.clearAll()
                 self?.onAnswered?("Demandes ignorées")

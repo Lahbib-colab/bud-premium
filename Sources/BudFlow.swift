@@ -159,6 +159,9 @@ struct ApprovalItem {
     var bytes: Int64 = 0
     var selected: Bool
     var url: URL? = nil
+    /// Vide : l'élément part à la corbeille. Renseigné : il est rangé dans
+    /// ce dossier, sous un nom qui n'écrase rien.
+    var moveTo: URL? = nil
 }
 
 struct ApprovalRequest {
@@ -184,20 +187,30 @@ struct AgentResult {
     var approval: ApprovalRequest? = nil
     /// Combien de temps BUDs garde l'expression.
     var hold: TimeInterval = 4
+    /// Ce que le chat peut montrer en plus : le texte lu par l'OCR, le
+    /// fichier produit.
+    var outputText: String? = nil
+    var outputURL: URL? = nil
 }
 
 /// Ce qu'un agent reçoit pour travailler.
 final class AgentContext {
-    let simulated: Bool
     /// Une ligne d'avancement, affichée sous le nœud. Appelable de
     /// n'importe quel fil.
     let progress: (String) -> Void
     private(set) var cancelled = false
-    init(simulated: Bool, progress: @escaping (String) -> Void) {
-        self.simulated = simulated
-        self.progress = progress
-    }
+    init(progress: @escaping (String) -> Void) { self.progress = progress }
     func cancel() { cancelled = true }
+}
+
+/// Un bouton propre à un agent, posé par l'inspecteur du Flux : « Choisir
+/// des fichiers… », « Fusionner les PDF »… L'inspecteur ne connaît aucun
+/// agent ; il pose ce que l'agent déclare.
+struct AgentAction {
+    let title: String
+    let icon: String
+    var prominent = false
+    let perform: () -> Void
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -212,12 +225,31 @@ protocol BudAgent: AnyObject {
     var icon: String { get }
     var tint: NSColor { get }
     var sources: [FlowSource] { get }
-    /// Le vrai travail. `done` peut être appelé de n'importe quel fil ;
-    /// le gestionnaire le ramène sur le fil principal.
+    /// Le travail, sur le vrai Mac. `done` peut être appelé de n'importe
+    /// quel fil ; le gestionnaire le ramène sur le fil principal. Il n'y a
+    /// pas de mode simulé : un agent sans entrée le dit (`.idle`), un agent
+    /// qui échoue le dit (`.failure`), avec la vraie raison.
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void)
-    /// Le même parcours sur des données d'exemple, sans rien lire ni
-    /// toucher. Sert à la démonstration et aux essais d'interface.
-    func simulate(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void)
+
+    // ── Facultatif ──
+    /// Les boutons de l'agent dans l'inspecteur.
+    var actions: [AgentAction] { get }
+    /// Un champ de saisie dans l'inspecteur (un lien à vérifier…), et ce
+    /// qu'en fait l'agent.
+    var inputPrompt: String? { get }
+    func accept(input: String)
+    /// Des fichiers glissés sur le Flux ou le chat. Vrai s'il les prend.
+    func accept(files: [URL]) -> Bool
+    /// Ce que l'agent a en main avant de tourner : « 3 fichiers… ».
+    var inputSummary: String? { get }
+}
+
+extension BudAgent {
+    var actions: [AgentAction] { [] }
+    var inputPrompt: String? { nil }
+    func accept(input: String) {}
+    func accept(files: [URL]) -> Bool { false }
+    var inputSummary: String? { nil }
 }
 
 /// Ce que voit la vue d'un agent à un instant donné.
@@ -226,7 +258,6 @@ struct AgentState {
     var line = ""
     var lastRun: Date?
     var result: AgentResult?
-    var simulated = false
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -258,6 +289,10 @@ final class BudAgentManager {
     }
 
     func agent(_ id: String) -> BudAgent? { agents.first { $0.id == id } }
+
+    /// Prévient la vue qu'un agent a changé hors exécution : fichiers
+    /// reçus, clé enregistrée.
+    func touch(_ id: String) { changed(id) }
     func state(_ id: String) -> AgentState { states[id] ?? AgentState() }
 
     /// Toutes les sources, dans l'ordre des agents, sans doublon.
@@ -271,12 +306,11 @@ final class BudAgentManager {
 
     // ── Exécution ──
 
-    func run(_ id: String, simulated: Bool = false) {
+    func run(_ id: String) {
         guard let a = agent(id), state(id).status != .running else { return }
         var st = state(id)
         st.status = .running
-        st.line = simulated ? "Simulation…" : "Démarrage…"
-        st.simulated = simulated
+        st.line = "Démarrage…"
         states[id] = st
         changed(id)
         // « Au travail » tient tant que l'agent tourne ; on le renouvelle
@@ -284,7 +318,7 @@ final class BudAgentManager {
         onExpression?(.working, 120)
         onStatus?("\(a.name) : au travail…")
 
-        let ctx = AgentContext(simulated: simulated) { [weak self] line in
+        let ctx = AgentContext { [weak self] line in
             DispatchQueue.main.async {
                 guard let s = self, var st = s.states[id], st.status == .running else { return }
                 st.line = line
@@ -296,7 +330,7 @@ final class BudAgentManager {
         let finish: (AgentResult) -> Void = { [weak self] r in
             DispatchQueue.main.async { self?.finish(id, r, ctx: ctx) }
         }
-        if simulated { a.simulate(ctx, done: finish) } else { a.run(ctx, done: finish) }
+        a.run(ctx, done: finish)
     }
 
     func cancel(_ id: String) {
@@ -367,16 +401,6 @@ final class BudAgentManager {
         if st.status == .running { onExpression?(.working, 120); return }
         onExpression?(st.result?.expression ?? .neutral, 2.5)
     }
-
-    /// Les agents un par un, sur les données d'exemple : la démonstration
-    /// complète des nœuds et des expressions.
-    func demo() {
-        for (i, a) in agents.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 4.5) { [weak self] in
-                self?.run(a.id, simulated: true)
-            }
-        }
-    }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -393,6 +417,7 @@ enum BudAgentCatalog {
         m.register(CleanupAgent())
         m.register(SecurityAgent(mail: mail))
         m.register(WeatherHomeAgent(city: city, runHome: runHome))
+        m.register(FileToolkitAgent.shared)
         // Prochains agents : m.register(MonNouvelAgent())
     }
 }

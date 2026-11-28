@@ -33,10 +33,11 @@ enum ToolRisk: Equatable {
 }
 
 enum ToolCategory: Int, CaseIterable {
-    case capture, system, agents, more
+    case capture, files, system, agents, more
     var title: String {
         switch self {
         case .capture: return "CAPTURE"
+        case .files:   return "FICHIERS"
         case .system:  return "SYSTÈME"
         case .agents:  return "AGENTS"
         case .more:    return "PLUS"
@@ -283,6 +284,20 @@ enum BudToolCatalog {
                              subtitle: "Liens du presse-papiers et courrier", icon: "lock.shield.fill", tint: red,
                              phrases: ["cybersecurite", "verifie ce lien", "analyse ce lien",
                                        "ce lien est il sur", "phishing", "hameconnage"]))
+        // ── Fichiers : le sélecteur d'abord, puis l'agent ──
+        let fk = FileToolkitAgent.shared
+        for (op, tid, title, sub, phrases) in [
+            (FileOp.ocr, "file-ocr", "Texte d'un fichier (OCR)…", "Image ou PDF scanné → texte copié",
+             ["ocr", "extrais le texte", "lis ce document", "texte de l image", "texte du pdf"]),
+            (FileOp.merge, "file-merge", "Fusionner des PDF…", "Plusieurs PDF → un seul",
+             ["fusionne des pdf", "fusionner des pdf", "assemble les pdf", "fusionne les pdf"]),
+            (FileOp.compress, "file-compress", "Compresser des fichiers…", "PDF et images, originaux intacts",
+             ["compresse", "compresser", "reduis la taille", "allege le pdf"])
+        ] {
+            m.register(agentTool(id: tid, agent: fk.id, title: title, subtitle: sub, icon: op.icon,
+                                 tint: orange, phrases: phrases, category: .files,
+                                 prepare: { fk.op = op; return fk.choose(only: op) }))
+        }
         m.register(agentTool(id: "agent-weather", agent: "weatherhome", title: "Météo & Maison",
                              subtitle: "Le ciel et vos commandes", icon: "cloud.sun.fill", tint: blue,
                              phrases: []))
@@ -422,14 +437,22 @@ enum BudToolCatalog {
     //  fiche d'approbation.
     // ─────────────────────────────────────────────────────────
 
+    /// `prepare` passe avant l'agent — le sélecteur de fichiers, par
+    /// exemple. S'il rend faux, rien n'est lancé et le chat le dit.
     static func agentTool(id: String, agent: String, title: String, subtitle: String,
-                          icon: String, tint: NSColor, phrases: [String]) -> BudTool {
+                          icon: String, tint: NSColor, phrases: [String],
+                          category: ToolCategory = .agents,
+                          prepare: (() -> Bool)? = nil) -> BudTool {
         let m = BudToolManager.shared
         return BudTool(id: id, title: title, subtitle: subtitle, icon: icon, tint: tint,
-                       category: .agents, phrases: phrases, working: "\(title) au travail…") { progress, done in
+                       category: category, phrases: phrases, working: "\(title)…") { progress, done in
             let am = BudAgentManager.shared
             guard am.agent(agent) != nil else {
                 done(ToolOutcome(ok: false, text: "Cet agent n'est pas disponible."))
+                return
+            }
+            if let p = prepare, !p() {
+                done(ToolOutcome.cancelled("Aucun fichier choisi : rien n'a été lancé."))
                 return
             }
             am.run(agent)
@@ -446,9 +469,23 @@ enum BudToolCatalog {
                 let open: () -> Void = { m.host.openTab("flow") }
                 var text = st.line.isEmpty ? "Terminé." : st.line
                 if st.status == .needsApproval { text += "\nRien n'a été touché : la fiche attend votre accord dans le Flux." }
-                done(ToolOutcome(ok: ok, text: text,
-                                 tapLabel: st.status == .needsApproval ? "Examiner dans le Flux" : "Voir les cartes",
-                                 tap: open, expressionHandled: true))
+                // Le texte lu par l'OCR, en extrait : le reste est au
+                // presse-papiers et dans le .txt.
+                if let t = st.result?.outputText, !t.isEmpty {
+                    let cut = t.count > 500 ? String(t.prefix(500)) + "…" : t
+                    text += "\n\n" + cut
+                }
+                var out = ToolOutcome(ok: ok, text: text,
+                                      tapLabel: st.status == .needsApproval ? "Examiner dans le Flux" : "Voir les cartes",
+                                      tap: open, expressionHandled: true)
+                if let u = st.result?.outputURL, st.status != .needsApproval {
+                    out.tapLabel = "Afficher « \(u.lastPathComponent) »"
+                    out.tap = { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+                    if ["png", "jpg", "jpeg", "heic"].contains(u.pathExtension.lowercased()) {
+                        out.image = BudToolCatalog.thumbnail(u, max: 520)
+                    }
+                }
+                done(out)
             }
         }
     }

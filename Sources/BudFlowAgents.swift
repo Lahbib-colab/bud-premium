@@ -1,14 +1,15 @@
 import Cocoa
 
 // ═══════════════════════════════════════════════════════════
-//  Les trois premiers agents du Flux
+//  Les agents du Flux
 //
-//  Chacun suit la même forme : `run` lit le vrai Mac, hors du
-//  fil principal ; `simulate` parcourt le même chemin sur les
-//  données de `BudFlowSamples`. Aucun des deux ne supprime
-//  quoi que ce soit : ce qui touche au disque est rendu sous
-//  forme de fiche d'approbation, et c'est l'utilisateur qui
-//  coche.
+//  Tous lisent le vrai Mac, hors du fil principal, et rendent
+//  ce qu'ils ont réellement trouvé. Il n'y a ni mode démo ni
+//  données d'exemple : un agent sans entrée dit qu'il attend,
+//  un agent qui échoue dit pourquoi. Aucun ne supprime ni ne
+//  déplace quoi que ce soit de lui-même : ce qui toucherait au
+//  disque revient en fiche d'approbation, et c'est
+//  l'utilisateur qui coche.
 // ═══════════════════════════════════════════════════════════
 
 private let tintCleanup  = NSColor(calibratedRed: 0.36, green: 0.84, blue: 0.62, alpha: 1)
@@ -28,6 +29,27 @@ struct DormantApp {
     var bytes: Int64
     var fromAppStore: Bool
     var leftovers: [URL]
+}
+
+/// Le nom que l'on donne, dans le plan, à une application proposée à la
+/// désinstallation.
+typealias AppUninstallCandidate = DormantApp
+
+/// Un fichier posé sur le Bureau depuis longtemps, et le dossier où le
+/// ranger.
+struct DeskItem {
+    var url: URL
+    var category: String
+    var bytes: Int64
+    var age: Int
+}
+
+/// Ce que l'agent a réellement trouvé, avant toute décision.
+struct CleanupPlan {
+    var downloads: [ClutterFile] = []
+    var desktop: [DeskItem] = []
+    var apps: [AppUninstallCandidate] = []
+    var isEmpty: Bool { downloads.isEmpty && desktop.isEmpty && apps.isEmpty }
 }
 
 /// Un fichier des téléchargements qui mérite un regard.
@@ -134,32 +156,110 @@ enum CleanupScan {
         return out.sorted { $0.bytes > $1.bytes }
     }
 
-    /// Met à la corbeille, jamais à la destruction : une erreur doit rester
-    /// réparable depuis le Finder.
-    static func trash(_ items: [ApprovalItem]) -> (freed: Int64, ok: Int, failed: Int) {
-        var freed: Int64 = 0, ok = 0, failed = 0
+    /// Où ranger le Bureau : un dossier à part dans Documents, une
+    /// sous-catégorie par nature de fichier. Rien n'y est écrasé.
+    static var deskTarget: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Bureau rangé par BUD")
+    }
+
+    static func category(of u: URL) -> String {
+        let n = u.lastPathComponent.lowercased(), e = u.pathExtension.lowercased()
+        if n.hasPrefix("capture d") || n.hasPrefix("screenshot") || n.hasPrefix("capture bud") { return "Captures" }
+        switch e {
+        case "png", "jpg", "jpeg", "heic", "gif", "tiff", "webp", "bmp": return "Images"
+        case "pdf": return "PDF"
+        case "doc", "docx", "pages", "txt", "rtf", "md", "odt", "xls", "xlsx", "numbers", "csv",
+             "ppt", "pptx", "key": return "Documents"
+        case "zip", "rar", "7z", "tar", "gz", "tgz", "dmg", "pkg": return "Archives"
+        case "mov", "mp4", "m4v", "avi", "mkv": return "Vidéos"
+        case "mp3", "m4a", "wav", "aiff", "flac": return "Audio"
+        default: return "Autres"
+        }
+    }
+
+    /// Les fichiers du Bureau qu'on n'a pas touchés depuis `days` jours.
+    /// Les dossiers et les alias restent : un dossier sur le Bureau est
+    /// presque toujours un choix.
+    static func desktop(days: Double = 30, limit: Int = 60) -> [DeskItem] {
+        let fm = FileManager.default
+        guard let desk = fm.urls(for: .desktopDirectory, in: .userDomainMask).first,
+              let items = try? fm.contentsOfDirectory(
+                at: desk, includingPropertiesForKeys: [.contentAccessDateKey, .contentModificationDateKey,
+                                                       .isDirectoryKey, .isAliasFileKey, .isPackageKey],
+                options: [.skipsHiddenFiles]) else { return [] }
+        let now = Date()
+        var out: [DeskItem] = []
+        for u in items {
+            guard let v = try? u.resourceValues(forKeys: [.contentAccessDateKey, .contentModificationDateKey,
+                                                          .isDirectoryKey, .isAliasFileKey, .isPackageKey]),
+                  v.isDirectory != true || v.isPackage == true, v.isAliasFile != true else { continue }
+            let touched = max(v.contentAccessDate ?? .distantPast, v.contentModificationDate ?? .distantPast)
+            let age = now.timeIntervalSince(touched) / day
+            guard age > days else { continue }
+            out.append(DeskItem(url: u, category: category(of: u), bytes: size(u), age: Int(age)))
+            if out.count >= limit { break }
+        }
+        return out.sorted { $0.category < $1.category }
+    }
+
+    /// Un nom libre dans `dir` : « rapport.pdf », puis « rapport 2.pdf »…
+    static func freeName(_ name: String, in dir: URL) -> URL {
+        let fm = FileManager.default
+        var u = dir.appendingPathComponent(name)
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        var i = 2
+        while fm.fileExists(atPath: u.path) {
+            u = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)")
+            i += 1
+        }
+        return u
+    }
+
+    /// Applique les éléments cochés : corbeille, jamais destruction — une
+    /// erreur reste réparable depuis le Finder —, ou rangement sans
+    /// écrasement. Chaque échec garde sa vraie raison.
+    static func apply(_ items: [ApprovalItem]) -> (freed: Int64, trashed: Int, moved: Int, failures: [String]) {
+        let fm = FileManager.default
+        var freed: Int64 = 0, trashed = 0, moved = 0
+        var failures: [String] = []
         for it in items {
             guard let u = it.url else { continue }
-            if (try? FileManager.default.trashItem(at: u, resultingItemURL: nil)) != nil {
-                freed += it.bytes; ok += 1
-            } else {
-                failed += 1
+            guard fm.fileExists(atPath: u.path) else {
+                failures.append("\(it.label) : n'existe plus"); continue
+            }
+            do {
+                if let dir = it.moveTo {
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try fm.moveItem(at: u, to: freeName(u.lastPathComponent, in: dir))
+                    moved += 1
+                } else {
+                    try fm.trashItem(at: u, resultingItemURL: nil)
+                    freed += it.bytes; trashed += 1
+                }
+            } catch {
+                let e = error as NSError
+                let why = e.code == NSFileWriteNoPermissionError || e.code == NSFileReadNoPermissionError
+                    ? "droits insuffisants" : e.localizedDescription
+                failures.append("\(it.label) : \(why)")
             }
         }
-        return (freed, ok, failed)
+        return (freed, trashed, moved, failures)
     }
 }
 
 final class CleanupAgent: BudAgent {
     let id = "cleanup"
     let name = "Nettoyage & Rangement"
-    let summary = "Téléchargements oubliés, installeurs, applications dormantes. Rien ne part sans votre accord."
+    let summary = "Téléchargements oubliés, Bureau encombré, applications dormantes. Rien ne bouge sans votre accord."
     let icon = "sparkles"
     var tint: NSColor { tintCleanup }
     let sources = [
         FlowSource(id: "downloads", title: "Téléchargements", icon: "arrow.down.circle.fill",
                    tint: NSColor(calibratedRed: 0.42, green: 0.66, blue: 1.00, alpha: 1),
                    note: "Noms, tailles et dates du dossier, lus sur place. Le contenu n'est pas ouvert."),
+        FlowSource(id: "desktop", title: "Bureau", icon: "menubar.dock.rectangle",
+                   tint: NSColor(calibratedRed: 0.40, green: 0.80, blue: 0.85, alpha: 1),
+                   note: "Fichiers non ouverts depuis 30 jours, proposés au rangement dans Documents."),
         FlowSource(id: "apps", title: "Applications", icon: "square.grid.2x2.fill",
                    tint: NSColor(calibratedRed: 0.74, green: 0.52, blue: 1.00, alpha: 1),
                    note: "Date de dernier usage selon Spotlight. Apps d'Apple et apps ouvertes exclues.")
@@ -174,25 +274,19 @@ final class CleanupAgent: BudAgent {
             ctx.progress("Lecture des téléchargements…")
             let files = CleanupScan.downloads()
             if ctx.cancelled { return done(Self.empty) }
+            ctx.progress("Lecture du Bureau…")
+            let desk = CleanupScan.desktop()
+            if ctx.cancelled { return done(Self.empty) }
             ctx.progress("Applications dormantes…")
             let apps = CleanupScan.dormantApps(excluding: running)
-            done(Self.result(files: files, apps: apps, simulated: false))
-        }
-    }
-
-    func simulate(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
-        ctx.progress("Lecture des téléchargements…")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            ctx.progress("Applications dormantes…")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                done(Self.result(files: BudFlowSamples.clutter, apps: BudFlowSamples.dormant, simulated: true))
-            }
+            done(Self.result(CleanupPlan(downloads: files, desktop: desk, apps: apps)))
         }
     }
 
     private static let empty = AgentResult(status: .idle, expression: .neutral, headline: "Interrompu.")
 
-    static func result(files: [ClutterFile], apps: [DormantApp], simulated: Bool) -> AgentResult {
+    static func result(_ plan: CleanupPlan) -> AgentResult {
+        let files = plan.downloads, apps = plan.apps, desk = plan.desktop
         let fileBytes = files.reduce(Int64(0)) { $0 + $1.bytes }
         let appBytes = apps.reduce(Int64(0)) { $0 + $1.bytes }
         let suspects = files.filter { $0.reason.hasPrefix("Suspect") }.count
@@ -202,6 +296,10 @@ final class CleanupAgent: BudAgent {
                     value: files.isEmpty ? "Rangés" : formatBytes(fileBytes),
                     detail: "\(files.count) élément\(files.count > 1 ? "s" : "") à revoir",
                     tint: NSColor(calibratedRed: 0.42, green: 0.66, blue: 1.00, alpha: 1)),
+            BudCard(icon: "menubar.dock.rectangle", title: "BUREAU",
+                    value: desk.isEmpty ? "Dégagé" : "\(desk.count)",
+                    detail: desk.isEmpty ? "Rien d'ancien" : "fichier\(desk.count > 1 ? "s" : "") à ranger",
+                    tint: NSColor(calibratedRed: 0.40, green: 0.80, blue: 0.85, alpha: 1)),
             BudCard(icon: "square.grid.2x2.fill", title: "APPS DORMANTES",
                     value: apps.isEmpty ? "Aucune" : "\(apps.count)",
                     detail: apps.isEmpty ? "Tout sert" : "\(formatBytes(appBytes)) · 120 j sans usage",
@@ -213,7 +311,7 @@ final class CleanupAgent: BudAgent {
                                  tint: dangerColor))
         }
 
-        guard !files.isEmpty || !apps.isEmpty else {
+        guard !plan.isEmpty else {
             return AgentResult(status: .success, expression: .happy,
                                headline: "Rien à ranger : tout est propre.", cards: cards)
         }
@@ -224,6 +322,14 @@ final class CleanupAgent: BudAgent {
             ApprovalItem(id: $0.url.path, label: $0.url.lastPathComponent, detail: $0.reason,
                          icon: $0.reason.hasPrefix("Suspect") ? "exclamationmark.shield.fill" : "doc.fill",
                          bytes: $0.bytes, selected: $0.preselect, url: $0.url)
+        }
+        // Le Bureau se range, il ne se jette pas.
+        for d in desk {
+            items.append(ApprovalItem(id: d.url.path, label: d.url.lastPathComponent,
+                                      detail: "Bureau → Documents/Bureau rangé par BUD/\(d.category) · \(d.age) j",
+                                      icon: "arrow.right.doc.on.clipboard", bytes: d.bytes, selected: false,
+                                      url: d.url,
+                                      moveTo: CleanupScan.deskTarget.appendingPathComponent(d.category)))
         }
         let df = DateFormatter()
         df.locale = Locale(identifier: "fr_FR")
@@ -236,36 +342,31 @@ final class CleanupAgent: BudAgent {
             for l in a.leftovers {
                 items.append(ApprovalItem(id: l.path, label: "Restes de \(a.name)",
                                           detail: "~/Library/" + l.pathComponents.suffix(2).joined(separator: "/"),
-                                          icon: "folder.fill", bytes: simulated ? 0 : CleanupScan.size(l),
+                                          icon: "folder.fill", bytes: CleanupScan.size(l),
                                           selected: false, url: l))
             }
         }
 
         let total = fileBytes + appBytes
         let req = ApprovalRequest(
-            title: "Mettre à la corbeille ?",
-            message: simulated
-                ? "Simulation : aucun fichier réel n'est concerné. Cochez, validez, et regardez BUDs réagir."
-                : "Tout part à la corbeille, d'où vous pouvez le récupérer. Les applications ouvertes et celles d'Apple ne sont jamais proposées.",
+            title: desk.isEmpty ? "Mettre à la corbeille ?" : "Appliquer le plan ?",
+            message: "Ce qui est jeté part à la corbeille, d'où vous pouvez le récupérer ; ce qui est rangé "
+                + "quitte le Bureau pour Documents. Les applications ouvertes et celles d'Apple ne sont jamais proposées.",
             items: items,
-            confirmLabel: "Mettre à la corbeille",
+            confirmLabel: desk.isEmpty ? "Mettre à la corbeille" : "Appliquer",
             destructive: true,
             perform: { chosen, finish in
-                if simulated {
-                    let b = chosen.reduce(Int64(0)) { $0 + $1.bytes }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                        finish(AgentResult(status: .success, expression: .happy,
-                                           headline: "Simulation : \(chosen.count) élément\(chosen.count > 1 ? "s" : ""), \(formatBytes(b)) — rien n'a été touché."))
-                    }
-                    return
-                }
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let r = CleanupScan.trash(chosen)
-                    let expr: BudExpression = r.failed == 0 ? .happy : (r.ok == 0 ? .sad : .dizzy)
-                    let status: NodeStatus = r.failed == 0 ? .success : (r.ok == 0 ? .failure : .warning)
-                    var line = "\(r.ok) à la corbeille, \(formatBytes(r.freed)) libérés."
-                    if r.failed > 0 {
-                        line += " \(r.failed) refusé\(r.failed > 1 ? "s" : "") par macOS (droits ou app protégée)."
+                    let r = CleanupScan.apply(chosen)
+                    let done = r.trashed + r.moved
+                    let expr: BudExpression = r.failures.isEmpty ? .happy : (done == 0 ? .sad : .dizzy)
+                    let status: NodeStatus = r.failures.isEmpty ? .success : (done == 0 ? .failure : .warning)
+                    var parts: [String] = []
+                    if r.trashed > 0 { parts.append("\(r.trashed) à la corbeille (\(formatBytes(r.freed)))") }
+                    if r.moved > 0 { parts.append("\(r.moved) rangé\(r.moved > 1 ? "s" : "")") }
+                    var line = parts.isEmpty ? "Rien n'a pu être fait." : parts.joined(separator: ", ") + "."
+                    if let first = r.failures.first {
+                        line += " \(r.failures.count) échec\(r.failures.count > 1 ? "s" : "") — \(first)"
                     }
                     finish(AgentResult(status: status, expression: expr, headline: line))
                 }
@@ -309,6 +410,11 @@ enum LinkGuard {
             t.add(35, "adresse IP au lieu d'un nom")
         }
         if host.contains("xn--") { t.add(35, "nom de domaine en punycode") }
+        // Un port explicite autre que ceux du web : un serveur monté à la
+        // main, rarement celui d'une banque.
+        if let p = URLComponents(string: url)?.port, p != 80, p != 443 {
+            t.add(20, "port inhabituel (\(p))")
+        }
         if MailGuard.hasMixedScript(host) { t.add(50, "lettres cyrilliques ou grecques mêlées") }
         if MailGuard.shorteners.contains(host) { t.add(20, "lien raccourci : destination cachée") }
 
@@ -397,6 +503,135 @@ enum SafeBrowsing {
     }
 }
 
+/// VirusTotal, API v3, consultation seule : BUD demande ce que la base
+/// sait déjà d'une adresse, il ne la soumet jamais — soumettre enverrait le
+/// lien à des dizaines de moteurs. Facultatif, avec votre clé, rangée dans
+/// le trousseau. La clé gratuite permet quatre requêtes par minute : BUD
+/// s'en tient à quatre liens par analyse et garde les réponses en cache.
+enum VirusTotal {
+    static let account = "virustotal-key"
+    static var key: String? {
+        guard let k = BudKeychain.get(account), !k.isEmpty else { return nil }
+        return k
+    }
+
+    enum Verdict { case known(malicious: Int, suspicious: Int, engines: Int), unknown, failed(String) }
+
+    /// Appelée hors du fil principal ; l'attente est voulue.
+    static func lookup(_ url: String) -> Verdict {
+        guard let k = key else { return .failed("pas de clé") }
+        // L'identifiant d'une adresse est son encodage base64 « url-safe »,
+        // sans le remplissage final.
+        let id = Data(url.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        guard let u = URL(string: "https://www.virustotal.com/api/v3/urls/\(id)") else { return .failed("adresse invalide") }
+        var req = URLRequest(url: u, timeoutInterval: 10)
+        req.setValue(k, forHTTPHeaderField: "x-apikey")
+        var out: Verdict = .failed("pas de réponse")
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            defer { sem.signal() }
+            if let e = err as NSError? {
+                out = .failed(e.code == NSURLErrorNotConnectedToInternet ? "hors ligne" : "réseau : \(e.localizedDescription)")
+                return
+            }
+            switch (resp as? HTTPURLResponse)?.statusCode ?? 0 {
+            case 200: break
+            case 404: out = .unknown; return
+            case 401, 403: out = .failed("clé refusée"); return
+            case 429: out = .failed("quota atteint"); return
+            case let c: out = .failed("code \(c)"); return
+            }
+            guard let d = data,
+                  let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  let stats = ((o["data"] as? [String: Any])?["attributes"] as? [String: Any])?["last_analysis_stats"] as? [String: Any]
+            else { out = .failed("réponse illisible"); return }
+            func n(_ k: String) -> Int { (stats[k] as? NSNumber)?.intValue ?? 0 }
+            out = .known(malicious: n("malicious"), suspicious: n("suspicious"),
+                         engines: n("malicious") + n("suspicious") + n("harmless") + n("undetected"))
+        }.resume()
+        _ = sem.wait(timeout: .now() + 12)
+        return out
+    }
+}
+
+/// Où mène un lien raccourci, sans y aller : BUD demande au raccourcisseur
+/// sa redirection et s'arrête là. La destination n'est jamais contactée.
+final class RedirectProbe: NSObject, URLSessionTaskDelegate {
+    private var location: String?
+
+    func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        location = request.url?.absoluteString
+        completionHandler(nil)
+    }
+
+    /// Jusqu'à trois sauts, tant qu'on reste chez des raccourcisseurs.
+    static func resolve(_ url: String) -> String? {
+        var current = url
+        for _ in 0..<3 {
+            guard MailGuard.shorteners.contains(MailGuard.host(ofURL: current)),
+                  let u = URL(string: current) else { break }
+            let probe = RedirectProbe()
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 6
+            let s = URLSession(configuration: cfg, delegate: probe, delegateQueue: nil)
+            var req = URLRequest(url: u)
+            req.httpMethod = "HEAD"
+            let sem = DispatchSemaphore(value: 0)
+            s.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
+            _ = sem.wait(timeout: .now() + 7)
+            s.invalidateAndCancel()
+            guard let next = probe.location, next != current else { break }
+            current = next
+        }
+        return current == url ? nil : current
+    }
+}
+
+/// Le cache des vérifications en ligne : une adresse déjà consultée ne
+/// coûte ni requête ni quota pendant vingt-quatre heures. Seuls les
+/// verdicts en ligne y sont gardés ; l'analyse locale, instantanée, est
+/// refaite à chaque fois pour suivre les règles à jour.
+final class LinkVerdictCache {
+    static let shared = LinkVerdictCache()
+    struct Entry: Codable {
+        var date: Date
+        var safeBrowsingHit: Bool?
+        var vtMalicious: Int?
+        var vtSuspicious: Int?
+        var vtEngines: Int?
+        var resolved: String?
+    }
+    private var entries: [String: Entry] = [:]
+    private let file = budSupportDir.appendingPathComponent("link-verdicts.json")
+    private let q = DispatchQueue(label: "fr.lahbib.bud.linkcache")
+
+    private init() {
+        if let d = try? Data(contentsOf: file),
+           let e = try? JSONDecoder().decode([String: Entry].self, from: d) { entries = e }
+    }
+    func get(_ url: String) -> Entry? {
+        q.sync {
+            guard let e = entries[url], Date().timeIntervalSince(e.date) < 86_400 else { return nil }
+            return e
+        }
+    }
+    func put(_ url: String, _ e: Entry) {
+        q.sync {
+            entries[url] = e
+            // Au-delà de cinq cents adresses, on oublie les plus anciennes.
+            if entries.count > 500 {
+                for (k, _) in entries.sorted(by: { $0.value.date < $1.value.date }).prefix(entries.count - 500) {
+                    entries[k] = nil
+                }
+            }
+            if let d = try? JSONEncoder().encode(entries) { try? d.write(to: file, options: .atomic) }
+        }
+    }
+}
+
 final class SecurityAgent: BudAgent {
     let id = "security"
     let name = "Cybersécurité"
@@ -418,6 +653,22 @@ final class SecurityAgent: BudAgent {
 
     init(mail: @escaping () -> [MailMessage]) { self.mail = mail }
 
+    var inputPrompt: String? { "Coller un lien ou un domaine à vérifier…" }
+    func accept(input: String) {
+        self.input = input
+        BudAgentManager.shared.run(id)
+    }
+    var actions: [AgentAction] {
+        [AgentAction(title: SafeBrowsing.key == nil ? "Safe Browsing…" : "Safe Browsing ✓", icon: "key.fill",
+                     perform: { BudKeyPrompt.ask(title: "Clé Google Safe Browsing (facultative)",
+                                                 account: SafeBrowsing.account,
+                                                 info: "Avec une clé, les adresses des liens — et seulement elles — sont aussi vérifiées auprès de Google.") }),
+         AgentAction(title: VirusTotal.key == nil ? "VirusTotal…" : "VirusTotal ✓", icon: "key.fill",
+                     perform: { BudKeyPrompt.ask(title: "Clé VirusTotal (facultative)",
+                                                 account: VirusTotal.account,
+                                                 info: "BUD consulte ce que VirusTotal sait déjà d'une adresse, sans jamais la soumettre. Clé gratuite : quatre consultations par minute.") })]
+    }
+
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
         let clip = NSPasteboard.general.string(forType: .string) ?? ""
         let typed = input ?? ""
@@ -428,50 +679,110 @@ final class SecurityAgent: BudAgent {
             var links = MailGuard.urls(in: typed + "\n" + clip)
             // Un domaine nu, tapé sans « https:// », est un lien aussi.
             let bare = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-            if links.isEmpty, !bare.isEmpty, !bare.contains(" "), bare.contains(".") {
+            if !bare.isEmpty, !bare.contains(" "), bare.contains("."), !bare.contains("://") {
                 links.append("https://" + bare)
             }
             for m in messages.prefix(30) { links += MailGuard.urls(in: m.snippet) }
             var seen = Set<String>()
-            links = links.filter { seen.insert($0).inserted }
-            let mails = messages.prefix(30).map { ($0, MailGuard.analyze($0)) }
-            let base = links.map { ($0, LinkGuard.analyze($0)) }
+            links = Array(links.filter { seen.insert($0).inserted }.prefix(60))
+            let mails = Array(messages.prefix(30).map { ($0, MailGuard.analyze($0)) })
 
-            guard SafeBrowsing.key != nil, !links.isEmpty else {
-                done(Self.result(links: base, mails: Array(mails), online: nil))
-                return
+            guard !links.isEmpty || !mails.isEmpty else {
+                return done(AgentResult(status: .idle, expression: .neutral,
+                                        headline: "En attente d'URL ou de lien à analyser.",
+                                        cards: [BudCard(icon: "link", title: "LIENS", value: "0",
+                                                        detail: "Collez un lien ou copiez-le", tint: tintSecurity)]))
             }
-            ctx.progress("Vérification Safe Browsing…")
-            SafeBrowsing.check(links) { hits in
-                let merged = base.map { (u, t) -> (String, MailThreat) in
-                    var t = t
-                    if hits?.contains(u) == true { t.add(80, "signalé par Google Safe Browsing") }
-                    return (u, t)
+
+            // ── Les liens raccourcis : où mènent-ils ? ──
+            var resolved: [String: String] = [:]
+            let short = links.filter { MailGuard.shorteners.contains(MailGuard.host(ofURL: $0)) }
+            if !short.isEmpty { ctx.progress("Destination des liens raccourcis…") }
+            for u in short.prefix(5) {
+                if let c = LinkVerdictCache.shared.get(u), let r = c.resolved { resolved[u] = r; continue }
+                if let r = RedirectProbe.resolve(u) {
+                    resolved[u] = r
+                    var e = LinkVerdictCache.shared.get(u) ?? LinkVerdictCache.Entry(date: Date())
+                    e.resolved = r; e.date = Date()
+                    LinkVerdictCache.shared.put(u, e)
                 }
-                done(Self.result(links: merged, mails: Array(mails), online: hits != nil))
             }
+
+            // ── L'analyse locale, destination comprise ──
+            var analyzed: [(String, MailThreat)] = links.map { u in
+                var t = LinkGuard.analyze(u)
+                if let r = resolved[u] {
+                    let d = LinkGuard.analyze(r)
+                    t.add(d.score, "mène à \(MailGuard.host(ofURL: r))")
+                    for why in d.reasons { t.reasons.append(why) }
+                }
+                return (u, t)
+            }
+
+            // ── En ligne, si une clé est là ──
+            var online: [BudCard] = []
+            if SafeBrowsing.key != nil {
+                ctx.progress("Vérification Safe Browsing…")
+                let targets = links + resolved.values
+                let sem = DispatchSemaphore(value: 0)
+                var hits: Set<String>?
+                SafeBrowsing.check(targets) { h in hits = h; sem.signal() }
+                _ = sem.wait(timeout: .now() + 15)
+                if let h = hits {
+                    analyzed = analyzed.map { (u, t) in
+                        var t = t
+                        if h.contains(u) || (resolved[u].map { h.contains($0) } ?? false) {
+                            t.add(80, "signalé par Google Safe Browsing")
+                        }
+                        return (u, t)
+                    }
+                    online.append(BudCard(icon: "globe", title: "SAFE BROWSING",
+                                          value: h.isEmpty ? "Rien signalé" : "\(h.count) signalé\(h.count > 1 ? "s" : "")",
+                                          detail: "\(targets.count) adresse\(targets.count > 1 ? "s" : "") vérifiée\(targets.count > 1 ? "s" : "")",
+                                          tint: h.isEmpty ? tintSky : dangerColor))
+                } else {
+                    online.append(BudCard(icon: "wifi.exclamationmark", title: "SAFE BROWSING", value: "Injoignable",
+                                          detail: "Réseau ou clé : analyse locale seule", tint: warnColor))
+                }
+            }
+            if VirusTotal.key != nil {
+                ctx.progress("Consultation VirusTotal…")
+                // Les plus suspects d'abord : le quota gratuit est petit.
+                let order = analyzed.sorted { $0.1.score > $1.1.score }.map { $0.0 }.prefix(4)
+                var flagged = 0, unknown = 0, failure: String?
+                for u in order {
+                    let target = resolved[u] ?? u
+                    if let c = LinkVerdictCache.shared.get(target), let m = c.vtMalicious {
+                        if m > 0 { flagged += 1; mark(&analyzed, u, m, c.vtEngines ?? 0) }
+                        continue
+                    }
+                    switch VirusTotal.lookup(target) {
+                    case .known(let m, let s, let n):
+                        var e = LinkVerdictCache.shared.get(target) ?? LinkVerdictCache.Entry(date: Date())
+                        e.vtMalicious = m; e.vtSuspicious = s; e.vtEngines = n; e.date = Date()
+                        LinkVerdictCache.shared.put(target, e)
+                        if m > 0 { flagged += 1; mark(&analyzed, u, m, n) }
+                    case .unknown: unknown += 1
+                    case .failed(let why): failure = why
+                    }
+                    if failure != nil { break }
+                }
+                online.append(BudCard(icon: "shield.lefthalf.filled", title: "VIRUSTOTAL",
+                                      value: failure.map { _ in "Échec" } ?? (flagged > 0 ? "\(flagged) signalé\(flagged > 1 ? "s" : "")" : "Rien signalé"),
+                                      detail: failure ?? (unknown > 0 ? "\(unknown) adresse\(unknown > 1 ? "s" : "") inconnue\(unknown > 1 ? "s" : "") de la base" : "\(order.count) consultée\(order.count > 1 ? "s" : "")"),
+                                      tint: failure != nil ? warnColor : (flagged > 0 ? dangerColor : tintSky)))
+            }
+            done(Self.result(links: analyzed, mails: mails, online: online))
         }
     }
 
-    func simulate(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
-        ctx.progress("Analyse locale…")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-            // Les vraies règles, sur de faux liens : la simulation éprouve
-            // l'analyse autant que l'affichage.
-            let links = BudFlowSamples.links.map { ($0, LinkGuard.analyze($0)) }
-            let mails = BudFlowSamples.mails.map { ($0, MailGuard.analyze($0)) }
-            done(Self.result(links: links, mails: mails, online: nil))
-        }
+    private func mark(_ a: inout [(String, MailThreat)], _ u: String, _ m: Int, _ n: Int) {
+        guard let i = a.firstIndex(where: { $0.0 == u }) else { return }
+        a[i].1.add(min(90, 40 + m * 10), "\(m) moteur\(m > 1 ? "s" : "") sur \(n) le signalent (VirusTotal)")
     }
 
     static func result(links: [(String, MailThreat)], mails: [(MailMessage, MailThreat)],
-                       online: Bool?) -> AgentResult {
-        guard !links.isEmpty || !mails.isEmpty else {
-            return AgentResult(status: .idle, expression: .neutral,
-                               headline: "Rien à analyser : copiez un lien ou tapez-le ici.",
-                               cards: [BudCard(icon: "link", title: "LIENS", value: "0",
-                                               detail: "Presse-papiers vide", tint: tintSecurity)])
-        }
+                       online: [BudCard]) -> AgentResult {
         let worstLinks = links.sorted { $0.1.score > $1.1.score }
         let dangerous = links.filter { $0.1.level == .dangerous }.count
             + mails.filter { $0.1.level == .dangerous }.count
@@ -495,12 +806,7 @@ final class SecurityAgent: BudAgent {
                                  detail: top.0.shortSender + " · " + (top.1.reasons.first ?? ""),
                                  tint: top.1.level.color))
         }
-        if let o = online {
-            cards.append(BudCard(icon: "globe", title: "SAFE BROWSING",
-                                 value: o ? "Consulté" : "Injoignable",
-                                 detail: o ? "Liens seulement" : "Analyse locale seule",
-                                 tint: tintSky))
-        }
+        cards += online
 
         switch worst {
         case .dangerous:
@@ -516,6 +822,26 @@ final class SecurityAgent: BudAgent {
                                headline: "Rien de suspect dans \(links.count + mails.count) élément\(links.count + mails.count > 1 ? "s" : "").",
                                cards: cards)
         }
+    }
+}
+
+/// La saisie d'une clé d'API : jamais affichée en clair, jamais écrite sur
+/// disque, rangée au trousseau. Vide : la clé est retirée.
+enum BudKeyPrompt {
+    static func ask(title: String, account: String, info: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info + " Sans clé, l'analyse reste entièrement locale. Laissez vide pour retirer la clé."
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.placeholderString = BudKeychain.get(account) == nil ? "Clé d'API" : "•••••••• (enregistrée)"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Enregistrer")
+        alert.addButton(withTitle: "Annuler")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let k = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if k.isEmpty { BudKeychain.delete(account) } else { BudKeychain.set(k, account: account) }
+        BudAgentManager.shared.touch("security")
     }
 }
 
@@ -553,7 +879,7 @@ final class WeatherHomeAgent: BudAgent {
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
         let w = WeatherService.shared
         if let r = w.report, Date().timeIntervalSince(r.fetchedAt) < 35 * 60 {
-            done(build(r, scenes: HomeShortcuts.shared.scenes.map { $0.name }, simulated: false))
+            done(build(r, scenes: HomeShortcuts.shared.scenes.map { $0.name }))
             return
         }
         ctx.progress("Relevé du ciel…")
@@ -563,20 +889,18 @@ final class WeatherHomeAgent: BudAgent {
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] tm in
             tries += 1
             guard let s = self else { tm.invalidate(); return }
-            if w.report?.fetchedAt != before || !w.trouble.isEmpty || tries > 30 || ctx.cancelled {
+            let updated = w.report?.fetchedAt != before
+            if updated || !w.trouble.isEmpty || tries > 30 || ctx.cancelled {
                 tm.invalidate()
-                done(s.build(w.report, scenes: HomeShortcuts.shared.scenes.map { $0.name }, simulated: false))
+                // Pas de relevé neuf : c'est un échec, dit avec sa vraie
+                // raison — jamais l'ancien relevé présenté comme frais.
+                let why: String? = updated ? nil
+                    : (w.trouble.isEmpty ? "Le service météo n'a pas répondu en 15 s." : w.trouble)
+                done(s.build(w.report, scenes: HomeShortcuts.shared.scenes.map { $0.name }, error: why))
             }
         }
     }
 
-    func simulate(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
-        ctx.progress("Relevé du ciel…")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let s = self else { return }
-            done(s.build(BudFlowSamples.weather, scenes: BudFlowSamples.homeScenes, simulated: true))
-        }
-    }
 
     /// Les trois familles de commandes et les mots qui les désignent.
     private static let controls: [(title: String, icon: String, keys: [String], tint: NSColor, fallback: String)] = [
@@ -588,12 +912,22 @@ final class WeatherHomeAgent: BudAgent {
          NSColor(calibratedRed: 0.95, green: 0.40, blue: 0.45, alpha: 1), "com.apple.Home")
     ]
 
-    private func build(_ r: WeatherReport?, scenes: [String], simulated: Bool) -> AgentResult {
+    private func build(_ r: WeatherReport?, scenes: [String], error: String? = nil) -> AgentResult {
         var cards: [BudCard] = []
-        let expr: BudExpression
-        let headline: String
+        var expr: BudExpression
+        var headline: String
 
-        if let r = r {
+        if let why = error {
+            expr = .sad
+            headline = why
+            var detail = "Aucun relevé"
+            if let old = r {
+                let h = Int(Date().timeIntervalSince(old.fetchedAt) / 3600)
+                detail = "Dernier : \(old.place.name), \(Int(old.temp.rounded()))°, il y a \(max(1, h)) h"
+            }
+            cards.append(BudCard(icon: "exclamationmark.icloud.fill", title: "MÉTÉO", value: "Échec",
+                                 detail: detail, tint: dangerColor))
+        } else if let r = r {
             let c = r.condition
             var detail = c.label
             if let d = r.days.first { detail += " · \(Int(d.tmin.rounded()))° / \(Int(d.tmax.rounded()))°" }
@@ -623,16 +957,10 @@ final class WeatherHomeAgent: BudAgent {
             if let first = matches.first {
                 cards.append(BudCard(style: .control, icon: k.icon, title: k.title,
                                      value: matches.count == 1 ? first : "\(matches.count) commandes",
-                                     detail: simulated ? "Simulation" : "Toucher : « \(first) »",
+                                     detail: "Toucher : « \(first) »",
                                      tint: k.tint,
                                      action: { finish in
-                                        if simulated {
-                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                                                finish(true, "Simulation : « \(first) » lancé.")
-                                            }
-                                        } else {
-                                            runHome(first, finish)
-                                        }
+                                        runHome(first, finish)
                                      }))
             } else {
                 let bundle = k.fallback
@@ -650,7 +978,8 @@ final class WeatherHomeAgent: BudAgent {
                                      }))
             }
         }
-        return AgentResult(status: r == nil ? .failure : .success, expression: expr,
-                           headline: headline, cards: cards)
+        let failed = error != nil || r == nil
+        return AgentResult(status: failed ? .failure : .success, expression: expr,
+                           headline: headline, cards: cards, hold: failed ? 5 : 4)
     }
 }
