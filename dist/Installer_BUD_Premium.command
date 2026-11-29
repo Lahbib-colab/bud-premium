@@ -25510,7 +25510,7 @@ final class RemindersPanelView: NSView {
                 } else {
                     s.onStatus?("✕ Impossible : « \(r.title) » est déjà une sous-tâche de celle-ci.")
                 }
-            })
+            }))
         }
         // Le fond : remettre à la racine. En dernier, il ne prend que ce
         // qu'aucun nœud n'a pris.
