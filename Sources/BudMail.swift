@@ -1968,7 +1968,7 @@ final class MailPanelView: NSView {
         // n'est plus en route.
         if !pending {
             let present = Set(c.messages.map { $0.uid })
-            hidden = masked.filter { deleting.contains($0) || present.contains($0) }
+            masked = masked.filter { deleting.contains($0) || present.contains($0) }
         }
         let gone = c.messages.filter { masked.contains($0.uid) && $0.unread }.count
         let n = max(0, c.unread - gone)
