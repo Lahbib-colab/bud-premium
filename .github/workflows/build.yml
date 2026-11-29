@@ -191,8 +191,9 @@ jobs:
           V="${{ steps.v.outputs.version }}"
           NOTES="$RUNNER_TEMP/notes.md"
           # La section correspondante du journal des versions.
+          # « ## 26.4 » seul ou suivi d'un titre : « ## 26.4 — Le courrier… ».
           awk -v v="## $V" '
-            $0 == v {found=1; next}
+            ($0 == v || index($0, v " ") == 1) {found=1; next}
             found && /^## / {exit}
             found {print}
           ' CHANGELOG.md > "$NOTES"
