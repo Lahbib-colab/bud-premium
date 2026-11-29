@@ -601,7 +601,10 @@ final class BudUpdateManager: NSObject, URLSessionDownloadDelegate {
           /usr/sbin/chown -R "$(/usr/bin/stat -f '%u:%g' "$BACKUP")" "$APP"
         fi
         /usr/bin/xattr -dr com.apple.quarantine "$APP" 2>/dev/null
-        /usr/bin/codesign --force --sign - "$APP" 2>/dev/null
+        # Même identité stable que build.sh : sans elle, le trousseau et
+        # l'enregistrement de l'écran ne reconnaîtraient plus BUD.
+        /usr/bin/codesign --force --sign - --requirements '=designated => identifier "local.lahbib.bud.assistant.monterey"' "$APP" 2>/dev/null \\
+          || /usr/bin/codesign --force --sign - "$APP" 2>/dev/null
 
         # 4. Relancer, et vérifier qu'il tient : présent en 15 s, encore là 4 s après.
         #    Un processus est « le nôtre » si sa commande COMMENCE par le chemin

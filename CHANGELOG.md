@@ -2,6 +2,14 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.6 — Les autorisations tiennent d'une version à l'autre
+
+BUD est signé « ad hoc » (sans certificat Apple payant). Une telle signature désigne l'application par l'empreinte exacte de son binaire : pour macOS, chaque version était une **autre** application. D'où, après chaque mise à jour, le mot de passe de session demandé pour `fr.lahbib.bud.gmail` et `fr.lahbib.bud.home`, et l'enregistrement de l'écran refusé alors que BUD restait coché dans les réglages.
+
+La signature porte désormais une exigence fixe — l'identifiant du paquet, `local.lahbib.bud.assistant.monterey` — à la compilation comme au remplacement par la mise à jour intégrée, et la CI refuse de publier un paquet qui ne la porte pas. **Une dernière fois** après l'installation de la 26.6 : « Toujours autoriser » sur chaque demande du trousseau, et dans Enregistrement de l'écran, retirer BUD avec « − » puis le rajouter. Ensuite, les versions suivantes gardent ces accords.
+
+Le message du chat sur la capture d'écran le dit maintenant : une coche présente peut appartenir à une version précédente.
+
 ## 26.5 — La mise à jour retrouve son archive
 
 **« Cette version ne fournit pas d'archive installable. »** Une installation qui avait gardé dans ses réglages l'ancien canal de BUD — le fichier `version.json` du dépôt — y lisait l'adresse du disque `.dmg`, faite pour les très vieilles versions qui ne savent qu'ouvrir le navigateur. Le bouton « Mettre à jour » attend l'archive `.zip`, et s'arrêtait là.

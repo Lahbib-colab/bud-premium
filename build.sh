@@ -358,10 +358,19 @@ PLIST
 
 xattr -cr "$APP_DIR" 2>/dev/null || true
 
-# ── Signature ad hoc ──
+# ── Signature ad hoc, à identité stable ──
 #  Obligatoire pour exécuter du arm64 : remplacer le binaire d'un
 #  paquet signé invalide la signature et macOS tue l'application.
-if codesign --force --sign - "$APP_DIR" 2>/dev/null; then
+#
+#  Une signature ad hoc ordinaire a pour « exigence désignée » l'empreinte
+#  exacte du binaire : chaque version est, pour macOS, une autre
+#  application. Le trousseau redemandait donc le mot de passe de session
+#  après chaque mise à jour, et l'autorisation d'enregistrer l'écran
+#  restait cochée mais ne valait plus. On fixe l'exigence sur
+#  l'identifiant du paquet : elle reste la même d'une version à l'autre.
+BUD_REQ='=designated => identifier "local.lahbib.bud.assistant.monterey"'
+if codesign --force --sign - --requirements "$BUD_REQ" "$APP_DIR" 2>/dev/null \
+   || codesign --force --sign - "$APP_DIR" 2>/dev/null; then
   echo "Signature ad hoc apposée."
 else
   echo "Signature ad hoc impossible (sans effet sur Intel)."

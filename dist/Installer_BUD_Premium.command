@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.5 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.6 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -6658,7 +6658,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.5"
+let budVersion = "26.6"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -24279,8 +24279,10 @@ enum BudToolCatalog {
                 // macOS ne la remontre plus, d'où le lien vers les réglages.
                 _ = CGRequestScreenCaptureAccess()
                 done(ToolOutcome(ok: false,
-                                 text: "BUD n'a pas encore le droit d'enregistrer l'écran. Autorisez-le dans "
-                                     + "Confidentialité et sécurité → Enregistrement de l'écran, puis relancez BUD.",
+                                 text: "BUD n'a pas le droit d'enregistrer l'écran. Dans Confidentialité → "
+                                     + "Enregistrement de l'écran : si BUD est déjà coché, la coche appartient à une "
+                                     + "version précédente — sélectionnez BUD, retirez-le avec « − », rajoutez-le avec "
+                                     + "« + » (Applications → BUD), puis relancez BUD.",
                                  tapLabel: "Ouvrir les réglages",
                                  tap: { BudToolCatalog.screenSettingsOpen() }))
                 return
@@ -26721,7 +26723,10 @@ final class BudUpdateManager: NSObject, URLSessionDownloadDelegate {
           /usr/sbin/chown -R "$(/usr/bin/stat -f '%u:%g' "$BACKUP")" "$APP"
         fi
         /usr/bin/xattr -dr com.apple.quarantine "$APP" 2>/dev/null
-        /usr/bin/codesign --force --sign - "$APP" 2>/dev/null
+        # Même identité stable que build.sh : sans elle, le trousseau et
+        # l'enregistrement de l'écran ne reconnaîtraient plus BUD.
+        /usr/bin/codesign --force --sign - --requirements '=designated => identifier "local.lahbib.bud.assistant.monterey"' "$APP" 2>/dev/null \\
+          || /usr/bin/codesign --force --sign - "$APP" 2>/dev/null
 
         # 4. Relancer, et vérifier qu'il tient : présent en 15 s, encore là 4 s après.
         #    Un processus est « le nôtre » si sa commande COMMENCE par le chemin
@@ -29793,10 +29798,19 @@ PLIST
 
 xattr -cr "$APP_DIR" 2>/dev/null || true
 
-# ── Signature ad hoc ──
+# ── Signature ad hoc, à identité stable ──
 #  Obligatoire pour exécuter du arm64 : remplacer le binaire d'un
 #  paquet signé invalide la signature et macOS tue l'application.
-if codesign --force --sign - "$APP_DIR" 2>/dev/null; then
+#
+#  Une signature ad hoc ordinaire a pour « exigence désignée » l'empreinte
+#  exacte du binaire : chaque version est, pour macOS, une autre
+#  application. Le trousseau redemandait donc le mot de passe de session
+#  après chaque mise à jour, et l'autorisation d'enregistrer l'écran
+#  restait cochée mais ne valait plus. On fixe l'exigence sur
+#  l'identifiant du paquet : elle reste la même d'une version à l'autre.
+BUD_REQ='=designated => identifier "local.lahbib.bud.assistant.monterey"'
+if codesign --force --sign - --requirements "$BUD_REQ" "$APP_DIR" 2>/dev/null \
+   || codesign --force --sign - "$APP_DIR" 2>/dev/null; then
   echo "Signature ad hoc apposée."
 else
   echo "Signature ad hoc impossible (sans effet sur Intel)."

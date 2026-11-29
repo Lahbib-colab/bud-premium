@@ -380,8 +380,10 @@ enum BudToolCatalog {
                 // macOS ne la remontre plus, d'où le lien vers les réglages.
                 _ = CGRequestScreenCaptureAccess()
                 done(ToolOutcome(ok: false,
-                                 text: "BUD n'a pas encore le droit d'enregistrer l'écran. Autorisez-le dans "
-                                     + "Confidentialité et sécurité → Enregistrement de l'écran, puis relancez BUD.",
+                                 text: "BUD n'a pas le droit d'enregistrer l'écran. Dans Confidentialité → "
+                                     + "Enregistrement de l'écran : si BUD est déjà coché, la coche appartient à une "
+                                     + "version précédente — sélectionnez BUD, retirez-le avec « − », rajoutez-le avec "
+                                     + "« + » (Applications → BUD), puis relancez BUD.",
                                  tapLabel: "Ouvrir les réglages",
                                  tap: { BudToolCatalog.screenSettingsOpen() }))
                 return

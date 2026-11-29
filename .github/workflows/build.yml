@@ -143,6 +143,10 @@ jobs:
           echo "Architectures : $(lipo -archs "$RUNNER_TEMP/BUD.app/Contents/MacOS/BUD")"
           lipo -archs "$RUNNER_TEMP/BUD.app/Contents/MacOS/BUD" | grep -q arm64
           lipo -archs "$RUNNER_TEMP/BUD.app/Contents/MacOS/BUD" | grep -q x86_64
+          # L'identité stable : sans elle, trousseau et enregistrement de
+          # l'écran redemandent tout à chaque mise à jour.
+          codesign -d -r- "$RUNNER_TEMP/BUD.app" 2>&1 | tee "$RUNNER_TEMP/req.txt"
+          grep -q 'identifier "local.lahbib.bud.assistant.monterey"' "$RUNNER_TEMP/req.txt"
 
       - name: Fabriquer l'archive et le disque
         if: steps.v.outputs.publish == 'true'
