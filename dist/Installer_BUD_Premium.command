@@ -15523,7 +15523,7 @@ final class MailPanelView: NSView {
     private var actionButtons: [String: GlassButton] = [:]
     /// Retirés de l'affichage : mis à la corbeille (ou en cours), le temps
     /// que le serveur ne les rende plus.
-    private var hidden: Set<String> = []
+    private var masked: Set<String> = []
     /// Ceux dont la suppression est encore en route.
     private var deleting: Set<String> = []
     /// Le dernier compte de non-lus donné par le serveur.
@@ -16032,7 +16032,7 @@ final class MailPanelView: NSView {
         let set = Set(ids)
         // Ce qu'on retire, avec sa place, pour pouvoir le rendre.
         let removed = lastMessages.enumerated().filter { set.contains($0.element.uid) }
-        hidden.formUnion(set)
+        masked.formUnion(set)
         deleting.formUnion(set)
         checked.subtract(set)
         if let m = inline.message, set.contains(m.uid) { closeInline() }
@@ -16051,7 +16051,7 @@ final class MailPanelView: NSView {
                 s.deleting.subtract(set)
                 if let e = err {
                     // Le serveur n'a rien fait : tout revient, à sa place.
-                    s.hidden.subtract(set)
+                    s.masked.subtract(set)
                     var list = s.lastMessages
                     for (i, m) in removed.sorted(by: { $0.offset < $1.offset })
                         where !list.contains(where: { $0.uid == m.uid }) {
@@ -16085,7 +16085,7 @@ final class MailPanelView: NSView {
 
     /// Les non-lus du serveur, moins ceux qu'on vient de retirer.
     private func updateUnreadTile() {
-        let gone = lastMessagesAll.filter { hidden.contains($0.uid) && $0.unread }.count
+        let gone = lastMessagesAll.filter { masked.contains($0.uid) && $0.unread }.count
         let n = max(0, serverUnread - gone)
         unreadTile.set("\(n)", hint: n == 0 ? "boîte à jour" : "à lire")
     }
@@ -16231,7 +16231,7 @@ final class MailPanelView: NSView {
                     s.onStatus?("Message isolé")
                     s.onMood?(.happy, 2.5)
                     if s.inline.message?.uid == uid { s.closeInline() }
-                    s.hidden.insert(uid)
+                    s.masked.insert(uid)
                     s.clearSelection()
                     s.rebuildList(s.lastMessages.filter { $0.uid != uid })
                     s.refresh()
@@ -16506,12 +16506,12 @@ final class MailPanelView: NSView {
         // n'est plus en route.
         if !pending {
             let present = Set(c.messages.map { $0.uid })
-            hidden = hidden.filter { deleting.contains($0) || present.contains($0) }
+            hidden = masked.filter { deleting.contains($0) || present.contains($0) }
         }
-        let gone = c.messages.filter { hidden.contains($0.uid) && $0.unread }.count
+        let gone = c.messages.filter { masked.contains($0.uid) && $0.unread }.count
         let n = max(0, c.unread - gone)
         var c = c
-        c.messages = c.messages.filter { !hidden.contains($0.uid) }
+        c.messages = c.messages.filter { !masked.contains($0.uid) }
         if !pending && userSync {
             userSync = false
             onMood?(.happy, 2)
