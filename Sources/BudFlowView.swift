@@ -431,9 +431,16 @@ final class BudCardView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Cliquable : une carte de contrôle, ou une carte qui ouvre un détail.
+    private var clickable: Bool { card.style == .control || card.open != nil }
+
+    override func resetCursorRects() {
+        if clickable { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        guard card.style == .control else { return }
+        guard clickable else { return }
         trackingAreas.forEach { removeTrackingArea($0) }
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
@@ -442,6 +449,10 @@ final class BudCardView: NSView {
     override func mouseExited(with e: NSEvent) { hovering = false; needsDisplay = true }
 
     override func mouseUp(with e: NSEvent) {
+        if let open = card.open, bounds.contains(convert(e.locationInWindow, from: nil)) {
+            open(self)
+            return
+        }
         guard card.style == .control, !busy, let act = card.action,
               bounds.contains(convert(e.locationInWindow, from: nil)) else { return }
         busy = true
@@ -499,8 +510,20 @@ final class BudCardView: NSView {
         } else {
             drawSymbol(card.icon, center: dc, size: 10.5, weight: .semibold, color: .white)
         }
-        drawString(card.title, in: NSRect(x: 40, y: b.maxY - 29, width: b.width - 48, height: 13),
+        let openable = card.open != nil
+        drawString(card.title, in: NSRect(x: 40, y: b.maxY - 29, width: b.width - (openable ? 64 : 48), height: 13),
                    size: 9, weight: .bold, color: ink.withAlphaComponent(0.55))
+        if openable {
+            // Le chevron : cette carte a un détail.
+            drawSymbol("chevron.right.circle.fill", center: NSPoint(x: b.maxX - 16, y: b.maxY - 23), size: 11,
+                       weight: .semibold, color: ink.withAlphaComponent(hovering ? 0.85 : 0.35))
+            if hovering {
+                card.tint.withAlphaComponent(0.55).setStroke()
+                let ring = NSBezierPath(roundedRect: b.insetBy(dx: 0.75, dy: 0.75), xRadius: 15.5, yRadius: 15.5)
+                ring.lineWidth = 1.2
+                ring.stroke()
+            }
+        }
 
         let big: CGFloat = card.style == .control ? 14 : 20
         drawString(card.value, in: NSRect(x: 12, y: b.minY + 28, width: b.width - 22, height: big + 6),
@@ -774,8 +797,9 @@ final class FlowPanelView: NSView {
         // Le plan de travail, dans son cadre de verre.
         _ = mkCard(self, canvasScroll.frame, radius: Radius.l, alpha: 0.04)
         canvasScroll.drawsBackground = false
-        canvasScroll.hasVerticalScroller = true
-        canvasScroll.autohidesScrollers = true
+        // Le canevas tient dans son cadre (nœuds resserrés) : pas de barre.
+        canvasScroll.hasVerticalScroller = false
+        canvasScroll.hasHorizontalScroller = false
         canvasScroll.documentView = canvas
         addSubview(canvasScroll)
 
@@ -917,18 +941,30 @@ final class FlowPanelView: NSView {
                 b.onClick = { _ in act.perform() }
                 return b
             }
+            // Rien ne déborde à droite : si le champ (140 pt au moins), le
+            // bouton Analyser et les boutons ne tiennent pas, les boutons
+            // passent en icône seule — leur libellé reste en info-bulle.
+            let fieldMin: CGFloat = a.inputPrompt == nil ? 0 : 140 + 8 + 104 + 8
+            let need = buttons.reduce(CGFloat(0)) { $0 + $1.frame.width + 8 } + fieldMin
+            if need > W - 32 {
+                for (b, act) in zip(buttons, acts) {
+                    b.toolTip = act.title
+                    b.title = ""
+                    b.frame.size.width = 34
+                }
+            }
             if let prompt = a.inputPrompt {
                 let reserve = buttons.reduce(CGFloat(0)) { $0 + $1.frame.width + 8 } + 112
-                let f = NSTextField(frame: NSRect(x: 16, y: rowY + 2, width: max(140, W - 32 - reserve), height: 24))
-                f.placeholderString = prompt
-                f.bezelStyle = .roundedBezel
+                let box = PillField(frame: NSRect(x: 16, y: rowY, width: max(140, W - 32 - reserve), height: 28),
+                                    placeholder: prompt, symbol: "link")
+                let f = box.field
                 f.font = NSFont.systemFont(ofSize: 12)
                 f.target = self
                 f.action = #selector(submitInput)
-                inspector.addSubview(f)
+                inspector.addSubview(box)
                 linkField = f
                 inputAgent = a.id
-                let go = GlassButton(frame: NSRect(x: f.frame.maxX + 8, y: rowY, width: 104, height: 28),
+                let go = GlassButton(frame: NSRect(x: box.frame.maxX + 8, y: rowY, width: 104, height: 28),
                                      title: "Analyser", icon: "magnifyingglass", compact: true)
                 go.enabledFlag = !running
                 go.onClick = { [weak self] _ in self?.submitInput() }
@@ -999,28 +1035,28 @@ final class FlowPanelView: NSView {
             }
             return
         }
+        // Sans défilement : autant de rangées que la hauteur en tient (80 pt
+        // minimum par carte), et les colonnes qu'il faut pour tout montrer.
+        // Au-delà de ce qui tient à 130 pt de large, les dernières cartes ne
+        // s'affichent pas — leur contenu reste dans le détail des autres.
         let availW = W - 24
-        let availH = max(90, (top ?? (inspector.bounds.height - 130)) - 10)
-        let cols = max(1, min(cards.count, Int((availW + gapX) / (180 + gapX))))
-        let rows = (cards.count + cols - 1) / cols
-        let cw = (availW - CGFloat(cols - 1) * gapX - 8) / CGFloat(cols)
-        // Entre 80 et 96 points : au-dessous, le titre touche la valeur.
-        let fitH = (availH - CGFloat(rows - 1) * 8 - 4) / CGFloat(rows)
-        let ch = min(96, max(80, fitH))
-        let docH = CGFloat(rows) * ch + CGFloat(rows - 1) * 8 + 4
-        let scroll = NSScrollView(frame: NSRect(x: 12, y: 10, width: availW, height: min(availH, docH)))
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = docH > availH
-        scroll.scrollerStyle = .overlay
-        scroll.autohidesScrollers = true
-        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: availW, height: docH))
-        for (i, c) in cards.enumerated() {
+        let availH = max(84, (top ?? (inspector.bounds.height - 130)) - 10)
+        let fitRows = max(1, Int((availH + 8) / (80 + 8)))
+        let maxCols = max(1, Int((availW + gapX) / (130 + gapX)))
+        let cols = min(maxCols, max(1, min(cards.count, max(Int((availW + gapX) / (180 + gapX)),
+                                                            (cards.count + fitRows - 1) / fitRows))))
+        let shownCards = Array(cards.prefix(cols * fitRows))
+        let rows = (shownCards.count + cols - 1) / cols
+        let cw = (availW - CGFloat(cols - 1) * gapX) / CGFloat(cols)
+        let ch = min(96, max(80, (availH - CGFloat(rows - 1) * 8) / CGFloat(rows)))
+        let gridH = CGFloat(rows) * ch + CGFloat(rows - 1) * 8
+        let grid = FlippedView(frame: NSRect(x: 12, y: 10, width: availW, height: gridH))
+        for (i, c) in shownCards.enumerated() {
             let col = i % cols, row = i / cols
-            doc.addSubview(BudCardView(frame: NSRect(x: 4 + CGFloat(col) * (cw + gapX), y: 2 + CGFloat(row) * (ch + 8),
-                                                     width: cw, height: ch), card: c))
+            grid.addSubview(BudCardView(frame: NSRect(x: CGFloat(col) * (cw + gapX), y: CGFloat(row) * (ch + 8),
+                                                      width: cw, height: ch), card: c))
         }
-        scroll.documentView = doc
-        inspector.addSubview(scroll)
+        inspector.addSubview(grid)
     }
 
     /// Montre un agent dans l'inspecteur : après un dépôt « Vers le Flux ».

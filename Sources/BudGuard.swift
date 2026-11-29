@@ -44,6 +44,9 @@ enum ThreatLevel: Int {
 struct MailThreat: Codable {
     var score: Int = 0
     var reasons: [String] = []
+    /// Le poids de chaque raison, pour détailler le score. Absent des
+    /// analyses mises en cache avant la 26.13.
+    var weights: [String: Int]? = nil
 
     var level: ThreatLevel {
         if score >= 60 { return .dangerous }
@@ -54,6 +57,9 @@ struct MailThreat: Codable {
     mutating func add(_ points: Int, _ why: String) {
         score += points
         if !reasons.contains(why) { reasons.append(why) }
+        var w = weights ?? [:]
+        w[why, default: 0] += points
+        weights = w
     }
 
     var summary: String {

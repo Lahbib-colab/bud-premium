@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.12 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.13 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -1066,6 +1066,15 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             s.openPanel()
             s.selectTab(s.tabMail)
             s.mailPanel.openReview()
+        }
+        // Les décisions prises depuis le Flux tiennent le Courrier à jour.
+        MailDecisions.onRemoved = { [weak self] uids in self?.mailPanel.applyRemoved(uids) }
+        MailDecisions.onTrustChanged = { [weak self] in self?.mailPanel.trustChanged() }
+        MailDecisions.reveal = { [weak self] uid in
+            guard let s = self else { return }
+            s.openPanel()
+            s.selectTab(s.tabMail)
+            s.mailPanel.reveal(uid: uid)
         }
         CleanupAgent.openUninstaller = { [weak self] in
             guard let s = self else { return }
@@ -6859,7 +6868,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.12"
+let budVersion = "26.13"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -9369,6 +9378,9 @@ struct BudCard {
     /// Pour une carte météo : le code OMM et le jour ou la nuit.
     var weatherCode: Int = 0
     var isDay: Bool = true
+    /// Pour une carte de résultat : ouvrir son détail (un popover ancré sur
+    /// la carte). La carte devient cliquable, curseur main au survol.
+    var open: ((NSView) -> Void)? = nil
 }
 
 // ─────────────────────────────────────────────────────────
@@ -10346,7 +10358,10 @@ final class SecurityAgent: BudAgent {
     /// Ouvre la fiche de décision du Courrier (branché par l'application).
     static var openReview: (() -> Void)?
 
-    init(mail: @escaping () -> [MailMessage]) { self.mail = mail }
+    init(mail: @escaping () -> [MailMessage]) {
+        self.mail = mail
+        SecurityAgent.current = self
+    }
 
     var inputPrompt: String? { "Coller un lien ou un domaine à vérifier…" }
     func accept(input: String) {
@@ -10384,7 +10399,14 @@ final class SecurityAgent: BudAgent {
             if !bare.isEmpty, !bare.contains(" "), bare.contains("."), !bare.contains("://") {
                 links.append("https://" + bare)
             }
-            for m in messages.prefix(30) { links += MailGuard.urls(in: m.snippet) }
+            // D'où vient chaque lien : le message qui le contient.
+            var linkFrom: [String: String] = [:]
+            for m in messages.prefix(30) {
+                for u in MailGuard.urls(in: m.snippet) {
+                    links.append(u)
+                    if linkFrom[u] == nil, !m.uid.isEmpty { linkFrom[u] = m.uid }
+                }
+            }
             var seen = Set<String>()
             links = Array(links.filter { seen.insert($0).inserted }.prefix(60))
             let mails = Array(messages.prefix(30).map { ($0, MailGuard.analyze($0)) })
@@ -10474,33 +10496,110 @@ final class SecurityAgent: BudAgent {
                                       detail: failure ?? (unknown > 0 ? "\(unknown) adresse\(unknown > 1 ? "s" : "") inconnue\(unknown > 1 ? "s" : "") de la base" : "\(order.count) consultée\(order.count > 1 ? "s" : "")"),
                                       tint: failure != nil ? warnColor : (flagged > 0 ? dangerColor : tintSky)))
             }
-            var r = Self.result(links: analyzed, mails: mails, online: online)
-
             // ── Ce qu'on sait des expéditeurs signalés ──
             // Un message étrange d'un proche n'est pas une attaque : l'agent
             // le dit, et n'agit pas. La décision vous revient.
-            let flagged = mails.filter { $0.1.level != .clean }.map { $0.0 }
+            let flagged = mails.filter { $0.1.level != .clean }
+            var know: [String: SenderKnowledge] = [:]
             if !flagged.isEmpty {
                 ctx.progress("Ce que vous savez des expéditeurs…")
                 MailKnown.shared.refresh()
-                let ks = flagged.map { MailKnown.shared.knowledge(of: $0, inbox: messages) }
-                let known = ks.filter { $0.isKnown }.count
-                let gaps = Set(ks.flatMap { $0.gaps })
-                r.cards.insert(BudCard(icon: "person.crop.circle.badge.questionmark", title: "EXPÉDITEURS",
-                                       value: "\(known) connu\(known > 1 ? "s" : "")",
-                                       detail: gaps.first ?? "\(flagged.count - known) inconnu\(flagged.count - known > 1 ? "s" : "") sur \(flagged.count) signalé\(flagged.count > 1 ? "s" : "")",
-                                       tint: known > 0 ? ThreatLevel.clean.color : warnColor),
-                               at: min(1, r.cards.count))
-                r.status = .needsApproval
-                r.headline += " \(flagged.count) message\(flagged.count > 1 ? "s" : "") attend\(flagged.count > 1 ? "ent" : "") votre décision — rien n'est bloqué ni supprimé sans vous."
+                for (m, _) in flagged { know[m.uid] = MailKnown.shared.knowledge(of: m, inbox: messages) }
             }
-            let n = flagged.count
+            let f = SecurityFindings(
+                links: analyzed.map { SecurityFindings.Link(url: $0.0, threat: $0.1, resolved: resolved[$0.0], fromUID: linkFrom[$0.0]) },
+                mails: flagged.map { SecurityFindings.Flagged(message: $0.0, threat: $0.1) },
+                knowledge: know,
+                online: online.map { "\($0.title.capitalized) : \($0.value) — \($0.detail)" },
+                scannedLinks: analyzed.count, scannedMails: mails.count)
             DispatchQueue.main.async { [weak self] in
-                self?.pendingReview = n
-                done(r)
+                guard let s = self else { return }
+                s.findings = f
+                s.pendingReview = f.mails.count
+                done(Self.compose(f))
             }
         }
     }
+
+    // ═══════════ Constats et cartes ═══════════
+
+    /// Les constats du dernier passage : ce que les cartes résument et que
+    /// leurs popovers détaillent.
+    private(set) var findings: SecurityFindings?
+    /// L'agent enregistré, pour que les popovers et le Courrier le tiennent
+    /// à jour après une décision.
+    static weak var current: SecurityAgent?
+
+    /// Le résultat, en trois cartes cliquables : niveau de risque,
+    /// expéditeurs, domaines.
+    static func compose(_ f: SecurityFindings, note: String? = nil) -> AgentResult {
+        let badLinks = f.links.filter { $0.threat.level != .clean }
+        let dangerous = badLinks.filter { $0.threat.level == .dangerous }.count
+            + f.mails.filter { $0.threat.level == .dangerous }.count
+        let suspect = badLinks.filter { $0.threat.level == .suspect }.count
+            + f.mails.filter { $0.threat.level == .suspect }.count
+        let worst: ThreatLevel = dangerous > 0 ? .dangerous : (suspect > 0 ? .suspect : .clean)
+        let senders = f.senders
+        let known = senders.filter { $0.knowledge?.isKnown == true }.count
+        let domains = f.domainGroups
+
+        let cards = [
+            BudCard(icon: worst.icon, title: "NIVEAU DE RISQUE", value: worst.label,
+                    detail: worst == .clean ? "Rien sur \(f.scannedLinks + f.scannedMails) éléments"
+                                            : "\(dangerous) dangereux · \(suspect) suspect\(suspect > 1 ? "s" : "")",
+                    tint: worst.color,
+                    open: { v in SecurityDetail.show(.risk, from: v) }),
+            BudCard(icon: "person.crop.circle.badge.questionmark", title: "EXPÉDITEURS",
+                    value: senders.isEmpty ? "Aucun" : "\(known)/\(senders.count) connu\(known > 1 ? "s" : "")",
+                    detail: senders.isEmpty ? "Aucun message signalé"
+                        : "\(senders.count - known) inconnu\(senders.count - known > 1 ? "s" : "") parmi les signalés",
+                    tint: senders.isEmpty || known == senders.count ? ThreatLevel.clean.color : warnColor,
+                    open: { v in SecurityDetail.show(.senders, from: v) }),
+            BudCard(icon: "globe", title: "DOMAINES",
+                    value: domains.isEmpty ? "Aucun" : "\(domains.count)",
+                    detail: domains.first.map { $0.domain } ?? "Aucun domaine à risque",
+                    tint: domains.first.map { ThreatLevel(rawValue: $0.score >= 60 ? 2 : ($0.score >= 25 ? 1 : 0))!.color } ?? ThreatLevel.clean.color,
+                    open: { v in SecurityDetail.show(.domains, from: v) })
+        ]
+        let lead = note.map { $0 + " " } ?? ""
+        if !f.mails.isEmpty {
+            let n = f.mails.count
+            return AgentResult(status: .needsApproval, expression: worst == .dangerous ? .annoyed : .reflection,
+                               headline: lead + "\(n) message\(n > 1 ? "s" : "") signalé\(n > 1 ? "s" : "") attend\(n > 1 ? "ent" : "") votre décision — rien n'est bloqué ni supprimé sans vous.",
+                               cards: cards, hold: 5)
+        }
+        switch worst {
+        case .dangerous:
+            return AgentResult(status: .warning, expression: .annoyed,
+                               headline: lead + "\(dangerous) lien\(dangerous > 1 ? "s" : "") dangereux. Ne les ouvrez pas.", cards: cards, hold: 6)
+        case .suspect:
+            return AgentResult(status: .warning, expression: .reflection,
+                               headline: lead + "\(suspect) lien\(suspect > 1 ? "s" : "") suspect\(suspect > 1 ? "s" : "") : prudence.", cards: cards, hold: 5)
+        case .clean:
+            return AgentResult(status: .success, expression: .happy,
+                               headline: lead + "Rien de suspect dans \(f.scannedLinks + f.scannedMails) élément\(f.scannedLinks + f.scannedMails > 1 ? "s" : "").",
+                               cards: cards)
+        }
+    }
+
+    /// Après une décision : les messages traités quittent les constats, la
+    /// confiance est réappliquée, les cartes et le nœud se recalculent.
+    func update(removing uids: Set<String> = [], dismissing: Set<String> = [], note: String? = nil) {
+        guard var f = findings else { return }
+        f.mails = f.mails.compactMap { x in
+            guard !uids.contains(x.message.uid), !dismissing.contains(x.message.uid) else { return nil }
+            var y = x
+            y.threat = MailGuard.analyze(x.message)
+            return y.threat.level == .clean ? nil : y
+        }
+        for x in f.mails { f.knowledge[x.message.uid] = MailKnown.shared.knowledge(of: x.message, inbox: mail()) }
+        findings = f
+        pendingReview = f.mails.count
+        BudAgentManager.shared.publish(id, Self.compose(f, note: note))
+    }
+
+    /// Les messages de la boîte, pour bloquer tout un expéditeur.
+    var inbox: [MailMessage] { mail() }
 
     /// Vos listes de confiance et de blocage, et de quoi en retirer une entrée.
     static func manageLists() {
@@ -10534,48 +10633,6 @@ final class SecurityAgent: BudAgent {
         a[i].1.add(min(90, 40 + m * 10), "\(m) moteur\(m > 1 ? "s" : "") sur \(n) le signalent (VirusTotal)")
     }
 
-    static func result(links: [(String, MailThreat)], mails: [(MailMessage, MailThreat)],
-                       online: [BudCard]) -> AgentResult {
-        let worstLinks = links.sorted { $0.1.score > $1.1.score }
-        let dangerous = links.filter { $0.1.level == .dangerous }.count
-            + mails.filter { $0.1.level == .dangerous }.count
-        let suspect = links.filter { $0.1.level == .suspect }.count
-            + mails.filter { $0.1.level == .suspect }.count
-        let worst: ThreatLevel = dangerous > 0 ? .dangerous : (suspect > 0 ? .suspect : .clean)
-
-        var cards: [BudCard] = [
-            BudCard(icon: worst.icon, title: "NIVEAU DE RISQUE", value: worst.label,
-                    detail: "\(links.count) lien\(links.count > 1 ? "s" : ""), \(mails.count) message\(mails.count > 1 ? "s" : "")",
-                    tint: worst.color)
-        ]
-        for (u, t) in worstLinks.prefix(2) where t.level != .clean {
-            cards.append(BudCard(icon: t.level.icon, title: MailGuard.host(ofURL: u).uppercased(),
-                                 value: "\(min(100, t.score))/100",
-                                 detail: t.reasons.first ?? "", tint: t.level.color))
-        }
-        if let top = mails.sorted(by: { $0.1.score > $1.1.score }).first, top.1.level != .clean {
-            cards.append(BudCard(icon: "envelope.badge.fill", title: "COURRIER",
-                                 value: top.1.level.label,
-                                 detail: top.0.shortSender + " · " + (top.1.reasons.first ?? ""),
-                                 tint: top.1.level.color))
-        }
-        cards += online
-
-        switch worst {
-        case .dangerous:
-            return AgentResult(status: .warning, expression: .annoyed,
-                               headline: "\(dangerous) élément\(dangerous > 1 ? "s" : "") dangereux. N'ouvrez pas ces liens.",
-                               cards: cards, hold: 6)
-        case .suspect:
-            return AgentResult(status: .warning, expression: .reflection,
-                               headline: "\(suspect) élément\(suspect > 1 ? "s" : "") suspect\(suspect > 1 ? "s" : "") : prudence.",
-                               cards: cards, hold: 5)
-        case .clean:
-            return AgentResult(status: .success, expression: .happy,
-                               headline: "Rien de suspect dans \(links.count + mails.count) élément\(links.count + mails.count > 1 ? "s" : "").",
-                               cards: cards)
-        }
-    }
 }
 
 /// La saisie d'une clé d'API : jamais affichée en clair, jamais écrite sur
@@ -11174,9 +11231,16 @@ final class BudCardView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Cliquable : une carte de contrôle, ou une carte qui ouvre un détail.
+    private var clickable: Bool { card.style == .control || card.open != nil }
+
+    override func resetCursorRects() {
+        if clickable { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        guard card.style == .control else { return }
+        guard clickable else { return }
         trackingAreas.forEach { removeTrackingArea($0) }
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
@@ -11185,6 +11249,10 @@ final class BudCardView: NSView {
     override func mouseExited(with e: NSEvent) { hovering = false; needsDisplay = true }
 
     override func mouseUp(with e: NSEvent) {
+        if let open = card.open, bounds.contains(convert(e.locationInWindow, from: nil)) {
+            open(self)
+            return
+        }
         guard card.style == .control, !busy, let act = card.action,
               bounds.contains(convert(e.locationInWindow, from: nil)) else { return }
         busy = true
@@ -11242,8 +11310,20 @@ final class BudCardView: NSView {
         } else {
             drawSymbol(card.icon, center: dc, size: 10.5, weight: .semibold, color: .white)
         }
-        drawString(card.title, in: NSRect(x: 40, y: b.maxY - 29, width: b.width - 48, height: 13),
+        let openable = card.open != nil
+        drawString(card.title, in: NSRect(x: 40, y: b.maxY - 29, width: b.width - (openable ? 64 : 48), height: 13),
                    size: 9, weight: .bold, color: ink.withAlphaComponent(0.55))
+        if openable {
+            // Le chevron : cette carte a un détail.
+            drawSymbol("chevron.right.circle.fill", center: NSPoint(x: b.maxX - 16, y: b.maxY - 23), size: 11,
+                       weight: .semibold, color: ink.withAlphaComponent(hovering ? 0.85 : 0.35))
+            if hovering {
+                card.tint.withAlphaComponent(0.55).setStroke()
+                let ring = NSBezierPath(roundedRect: b.insetBy(dx: 0.75, dy: 0.75), xRadius: 15.5, yRadius: 15.5)
+                ring.lineWidth = 1.2
+                ring.stroke()
+            }
+        }
 
         let big: CGFloat = card.style == .control ? 14 : 20
         drawString(card.value, in: NSRect(x: 12, y: b.minY + 28, width: b.width - 22, height: big + 6),
@@ -11517,8 +11597,9 @@ final class FlowPanelView: NSView {
         // Le plan de travail, dans son cadre de verre.
         _ = mkCard(self, canvasScroll.frame, radius: Radius.l, alpha: 0.04)
         canvasScroll.drawsBackground = false
-        canvasScroll.hasVerticalScroller = true
-        canvasScroll.autohidesScrollers = true
+        // Le canevas tient dans son cadre (nœuds resserrés) : pas de barre.
+        canvasScroll.hasVerticalScroller = false
+        canvasScroll.hasHorizontalScroller = false
         canvasScroll.documentView = canvas
         addSubview(canvasScroll)
 
@@ -11660,18 +11741,30 @@ final class FlowPanelView: NSView {
                 b.onClick = { _ in act.perform() }
                 return b
             }
+            // Rien ne déborde à droite : si le champ (140 pt au moins), le
+            // bouton Analyser et les boutons ne tiennent pas, les boutons
+            // passent en icône seule — leur libellé reste en info-bulle.
+            let fieldMin: CGFloat = a.inputPrompt == nil ? 0 : 140 + 8 + 104 + 8
+            let need = buttons.reduce(CGFloat(0)) { $0 + $1.frame.width + 8 } + fieldMin
+            if need > W - 32 {
+                for (b, act) in zip(buttons, acts) {
+                    b.toolTip = act.title
+                    b.title = ""
+                    b.frame.size.width = 34
+                }
+            }
             if let prompt = a.inputPrompt {
                 let reserve = buttons.reduce(CGFloat(0)) { $0 + $1.frame.width + 8 } + 112
-                let f = NSTextField(frame: NSRect(x: 16, y: rowY + 2, width: max(140, W - 32 - reserve), height: 24))
-                f.placeholderString = prompt
-                f.bezelStyle = .roundedBezel
+                let box = PillField(frame: NSRect(x: 16, y: rowY, width: max(140, W - 32 - reserve), height: 28),
+                                    placeholder: prompt, symbol: "link")
+                let f = box.field
                 f.font = NSFont.systemFont(ofSize: 12)
                 f.target = self
                 f.action = #selector(submitInput)
-                inspector.addSubview(f)
+                inspector.addSubview(box)
                 linkField = f
                 inputAgent = a.id
-                let go = GlassButton(frame: NSRect(x: f.frame.maxX + 8, y: rowY, width: 104, height: 28),
+                let go = GlassButton(frame: NSRect(x: box.frame.maxX + 8, y: rowY, width: 104, height: 28),
                                      title: "Analyser", icon: "magnifyingglass", compact: true)
                 go.enabledFlag = !running
                 go.onClick = { [weak self] _ in self?.submitInput() }
@@ -11742,28 +11835,28 @@ final class FlowPanelView: NSView {
             }
             return
         }
+        // Sans défilement : autant de rangées que la hauteur en tient (80 pt
+        // minimum par carte), et les colonnes qu'il faut pour tout montrer.
+        // Au-delà de ce qui tient à 130 pt de large, les dernières cartes ne
+        // s'affichent pas — leur contenu reste dans le détail des autres.
         let availW = W - 24
-        let availH = max(90, (top ?? (inspector.bounds.height - 130)) - 10)
-        let cols = max(1, min(cards.count, Int((availW + gapX) / (180 + gapX))))
-        let rows = (cards.count + cols - 1) / cols
-        let cw = (availW - CGFloat(cols - 1) * gapX - 8) / CGFloat(cols)
-        // Entre 80 et 96 points : au-dessous, le titre touche la valeur.
-        let fitH = (availH - CGFloat(rows - 1) * 8 - 4) / CGFloat(rows)
-        let ch = min(96, max(80, fitH))
-        let docH = CGFloat(rows) * ch + CGFloat(rows - 1) * 8 + 4
-        let scroll = NSScrollView(frame: NSRect(x: 12, y: 10, width: availW, height: min(availH, docH)))
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = docH > availH
-        scroll.scrollerStyle = .overlay
-        scroll.autohidesScrollers = true
-        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: availW, height: docH))
-        for (i, c) in cards.enumerated() {
+        let availH = max(84, (top ?? (inspector.bounds.height - 130)) - 10)
+        let fitRows = max(1, Int((availH + 8) / (80 + 8)))
+        let maxCols = max(1, Int((availW + gapX) / (130 + gapX)))
+        let cols = min(maxCols, max(1, min(cards.count, max(Int((availW + gapX) / (180 + gapX)),
+                                                            (cards.count + fitRows - 1) / fitRows))))
+        let shownCards = Array(cards.prefix(cols * fitRows))
+        let rows = (shownCards.count + cols - 1) / cols
+        let cw = (availW - CGFloat(cols - 1) * gapX) / CGFloat(cols)
+        let ch = min(96, max(80, (availH - CGFloat(rows - 1) * 8) / CGFloat(rows)))
+        let gridH = CGFloat(rows) * ch + CGFloat(rows - 1) * 8
+        let grid = FlippedView(frame: NSRect(x: 12, y: 10, width: availW, height: gridH))
+        for (i, c) in shownCards.enumerated() {
             let col = i % cols, row = i / cols
-            doc.addSubview(BudCardView(frame: NSRect(x: 4 + CGFloat(col) * (cw + gapX), y: 2 + CGFloat(row) * (ch + 8),
-                                                     width: cw, height: ch), card: c))
+            grid.addSubview(BudCardView(frame: NSRect(x: CGFloat(col) * (cw + gapX), y: CGFloat(row) * (ch + 8),
+                                                      width: cw, height: ch), card: c))
         }
-        scroll.documentView = doc
-        inspector.addSubview(scroll)
+        inspector.addSubview(grid)
     }
 
     /// Montre un agent dans l'inspecteur : après un dépôt « Vers le Flux ».
@@ -12823,6 +12916,9 @@ enum ThreatLevel: Int {
 struct MailThreat: Codable {
     var score: Int = 0
     var reasons: [String] = []
+    /// Le poids de chaque raison, pour détailler le score. Absent des
+    /// analyses mises en cache avant la 26.13.
+    var weights: [String: Int]? = nil
 
     var level: ThreatLevel {
         if score >= 60 { return .dangerous }
@@ -12833,6 +12929,9 @@ struct MailThreat: Codable {
     mutating func add(_ points: Int, _ why: String) {
         score += points
         if !reasons.contains(why) { reasons.append(why) }
+        var w = weights ?? [:]
+        w[why, default: 0] += points
+        weights = w
     }
 
     var summary: String {
@@ -17179,20 +17278,43 @@ final class MailPanelView: NSView {
         }
         sheet.onStatus = { [weak self] t in self?.statusLabel.stringValue = t }
         sheet.onRemoved = { [weak self] uids in
-            guard let s = self else { return }
-            s.masked.formUnion(uids)
-            if let m = s.inline?.message, uids.contains(m.uid) { s.closeInline() }
-            s.rebuildList(s.lastMessages.filter { !uids.contains($0.uid) })
-            s.updateUnreadTile()
+            self?.applyRemoved(uids)
+            SecurityAgent.current?.update(removing: uids)
         }
         sheet.onTrustChanged = { [weak self] in
-            guard let s = self else { return }
-            s.reanalyze()
-            s.rebuildList(s.lastMessages)
-            BudAgentManager.shared.touch("security")
+            self?.trustChanged()
+            SecurityAgent.current?.update()
         }
         addSubview(sheet, positioned: .above, relativeTo: nil)
         review = sheet
+    }
+
+    /// Des messages ont quitté la boîte (bloqués, supprimés ailleurs : fiche
+    /// de décision, popover du Flux).
+    func applyRemoved(_ uids: Set<String>) {
+        masked.formUnion(uids)
+        checked.subtract(uids)
+        if let m = inline?.message, uids.contains(m.uid) { closeInline() }
+        rebuildList(lastMessages.filter { !uids.contains($0.uid) })
+        updateUnreadTile()
+    }
+
+    /// La confiance ou le blocage a changé : verdicts relus.
+    func trustChanged() {
+        reanalyze()
+        rebuildList(lastMessages)
+    }
+
+    /// Ouvre un message dans la lecture intégrée (« Voir dans Courrier »).
+    func reveal(uid: String) {
+        review?.removeFromSuperview()
+        review = nil
+        if mode != 0 { setMode(0) }
+        guard let m = (lastMessagesAll.isEmpty ? lastMessages : lastMessagesAll).first(where: { $0.uid == uid }) else {
+            statusLabel.stringValue = "Ce message n'est plus dans la boîte."
+            return
+        }
+        open(m)
     }
 
     /// Recalcule le verdict de chaque message (après un changement de
@@ -24041,6 +24163,601 @@ final class ScriptAgents {
     }
 }
 EOF_BUDSCRIPTS_SWIFT
+
+cat << 'EOF_BUDSECURITYDETAIL_SWIFT' > "$SRC_DIR/BudSecurityDetail.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  Le détail derrière les trois cartes de Cybersécurité
+//
+//  Un clic sur « Niveau de risque », « Expéditeurs » ou
+//  « Domaines » ouvre un popover vitré : les éléments réellement
+//  relevés au dernier passage, et les décisions qui vous
+//  reviennent. Aucune adresse n'y est cliquable — un lien
+//  dangereux ne s'ouvre pas par accident ; on peut le copier.
+//
+//  Bloquer et Supprimer agissent sur le compte, sous le nœud
+//  du Flux (BUDs au travail, puis le vrai résultat), puis les
+//  constats, les cartes, le Courrier et le popover se mettent à
+//  jour.
+// ═══════════════════════════════════════════════════════════
+
+struct SecurityFindings {
+    struct Link {
+        var url: String
+        var threat: MailThreat
+        var resolved: String?
+        var fromUID: String?
+    }
+    struct Flagged {
+        var message: MailMessage
+        var threat: MailThreat
+    }
+    struct Sender {
+        var address: String
+        var name: String
+        var messages: [Flagged]
+        var knowledge: SenderKnowledge?
+    }
+    struct DomainGroup {
+        var domain: String
+        var hosts: Set<String>
+        var score: Int
+        /// Raison → points (nil si l'analyse ne les a pas gardés).
+        var reasons: [(String, Int?)]
+        var senders: Set<String>
+        var links: Int
+    }
+
+    var links: [Link]
+    var mails: [Flagged]
+    var knowledge: [String: SenderKnowledge]
+    var online: [String]
+    var scannedLinks: Int
+    var scannedMails: Int
+
+    /// Les expéditeurs des messages signalés, regroupés par adresse.
+    var senders: [Sender] {
+        var by: [String: Sender] = [:]
+        for x in mails {
+            let a = x.message.address.lowercased()
+            var s = by[a] ?? Sender(address: a, name: MailGuard.displayName(in: x.message.sender), messages: [],
+                                    knowledge: knowledge[x.message.uid])
+            s.messages.append(x)
+            by[a] = s
+        }
+        return by.values.sorted { ($0.messages.map { $0.threat.score }.max() ?? 0) > ($1.messages.map { $0.threat.score }.max() ?? 0) }
+    }
+
+    /// Le domaine enregistrable d'un hôte : « secure.paypal.com.xyz.top »
+    /// → « xyz.top » ; « mail.example.co.uk » → « example.co.uk ».
+    static func registrable(_ host: String) -> String {
+        let h = host.lowercased()
+        if h.range(of: "^[0-9.]+$", options: .regularExpression) != nil { return h }
+        let p = h.split(separator: ".").map(String.init)
+        guard p.count > 2 else { return h }
+        let second = p[p.count - 2], top = p[p.count - 1]
+        if top.count == 2 && ["co", "com", "gouv", "org", "net", "ac", "gov", "edu"].contains(second) {
+            return p.suffix(3).joined(separator: ".")
+        }
+        return p.suffix(2).joined(separator: ".")
+    }
+
+    /// Les domaines en cause : ceux des liens à risque (et de leur vraie
+    /// destination) et ceux des expéditeurs signalés.
+    var domainGroups: [DomainGroup] {
+        var by: [String: DomainGroup] = [:]
+        func merge(_ host: String, _ t: MailThreat, sender: String?, link: Bool) {
+            guard !host.isEmpty else { return }
+            let d = Self.registrable(host)
+            var g = by[d] ?? DomainGroup(domain: d, hosts: [], score: 0, reasons: [], senders: [], links: 0)
+            g.hosts.insert(host)
+            g.score = max(g.score, t.score)
+            for r in t.reasons where !g.reasons.contains(where: { $0.0 == r }) {
+                g.reasons.append((r, t.weights?[r]))
+            }
+            if let s = sender { g.senders.insert(s) }
+            if link { g.links += 1 }
+            by[d] = g
+        }
+        for l in links where l.threat.level != .clean {
+            merge(MailGuard.host(ofURL: l.url), l.threat, sender: nil, link: true)
+            if let r = l.resolved { merge(MailGuard.host(ofURL: r), l.threat, sender: nil, link: true) }
+        }
+        for x in mails {
+            merge(MailGuard.domain(of: x.message.address.lowercased()), x.threat, sender: x.message.address.lowercased(), link: false)
+        }
+        return by.values.sorted { $0.score > $1.score }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Les décisions sur le compte
+// ═══════════════════════════════════════════════════════════
+
+enum MailDecisions {
+    /// Branché par l'application : le Courrier retire des messages, relit la
+    /// confiance, ouvre un message.
+    static var onRemoved: ((Set<String>) -> Void)?
+    static var onTrustChanged: (() -> Void)?
+    static var reveal: ((String) -> Void)?
+
+    static func trust(address: String?, domain: String?) {
+        MailTrust.shared.trust(address: address, domain: domain)
+        onTrustChanged?()
+    }
+
+    /// Bloque une adresse (ou un domaine) : ses messages présents partent
+    /// dans les indésirables du compte. Rien n'est retenu si le serveur
+    /// refuse. `done(erreur, uids déplacés)`.
+    static func block(address: String?, domain: String?, also extra: [String] = [],
+                      inbox: [MailMessage], done: @escaping (String?, Set<String>) -> Void) {
+        let uids = Array(Set(inbox.filter { m in
+            let a = m.address.lowercased()
+            if let x = address { return a == x }
+            if let d = domain { return MailGuard.domain(of: a) == d }
+            return false
+        }.map { $0.uid } + extra).filter { !$0.isEmpty })
+        let who = address ?? "@" + (domain ?? "")
+        guard !uids.isEmpty else {
+            MailTrust.shared.block(address: address, domain: domain)
+            onTrustChanged?()
+            return done(nil, [])
+        }
+        SecurityOps.run("Blocage de \(who)…",
+                        success: "\(who) bloqué · \(uids.count) message\(uids.count > 1 ? "s" : "") en indésirables",
+                        { MailRouter.quarantine(uids) }) { err in
+            if err == nil {
+                MailTrust.shared.block(address: address, domain: domain)
+                onRemoved?(Set(uids))
+                onTrustChanged?()
+            }
+            done(err, err == nil ? Set(uids) : [])
+        }
+    }
+
+    /// Supprime un message après confirmation. `done(nil)` : annulé ;
+    /// `done(.some(nil))` : fait ; `done(.some(erreur))` : refusé.
+    static func delete(_ m: MailMessage, done: @escaping (String??) -> Void) {
+        let a = NSAlert()
+        a.messageText = "Mettre ce message à la corbeille ?"
+        a.informativeText = "« \(m.subject) »\nde \(m.shortSender) <\(m.address)>\n\nIl part dans la corbeille de votre compte, d'où vous pouvez le récupérer."
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Annuler")
+        let ok = a.addButton(withTitle: "Mettre à la corbeille")
+        ok.hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertSecondButtonReturn else { return done(nil) }
+        SecurityOps.run("Suppression du message…", success: "Message mis à la corbeille",
+                        { MailRouter.trash([m.uid]) }) { err in
+            if err == nil { onRemoved?([m.uid]) }
+            done(.some(err))
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Le popover
+// ═══════════════════════════════════════════════════════════
+
+enum SecurityDetail {
+    enum Kind { case risk, senders, domains }
+
+    private static var popover: NSPopover?
+
+    static func show(_ kind: Kind, from anchor: NSView) {
+        popover?.close()
+        guard let agent = SecurityAgent.current, agent.findings != nil else {
+            BudAgentManager.shared.onStatus?("Lancez d'abord l'agent Cybersécurité.")
+            return
+        }
+        let vc = SecurityDetailController(kind: kind, agent: agent)
+        let p = NSPopover()
+        p.contentViewController = vc
+        // Fermé par son bouton ou Échap : une confirmation de suppression
+        // ne doit pas le refermer sous vos yeux.
+        p.behavior = .applicationDefined
+        p.appearance = NSAppearance(named: TH.dark ? .darkAqua : .aqua)
+        p.animates = true
+        vc.close = { [weak p] in p?.close() }
+        p.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        popover = p
+    }
+}
+
+final class SecurityDetailController: NSViewController {
+    let kind: SecurityDetail.Kind
+    weak var agent: SecurityAgent?
+    var close: (() -> Void)?
+    /// Le résultat d'une décision, par message ou par adresse.
+    private var outcome: [String: (String, Bool)] = [:] {
+        didSet {
+            for (k, v) in outcome where oldValue[k] == nil { log.append(v) }
+        }
+    }
+    private var log: [(String, Bool)] = []
+    private var busy: Set<String> = []
+    private let W: CGFloat = 500
+
+    init(kind: SecurityDetail.Kind, agent: SecurityAgent) {
+        self.kind = kind
+        self.agent = agent
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func loadView() {
+        let v = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: W, height: 300))
+        v.material = TH.dark ? .hudWindow : .popover
+        v.blendingMode = .behindWindow
+        v.state = .active
+        view = v
+        rebuild()
+    }
+
+    override func cancelOperation(_ sender: Any?) { close?() }
+
+    private var title: String {
+        switch kind {
+        case .risk: return "Niveau de risque — éléments relevés"
+        case .senders: return "Expéditeurs des messages signalés"
+        case .domains: return "Domaines et sous-domaines en cause"
+        }
+    }
+
+    // ── Construction ──
+
+    private func rebuild() {
+        view.subviews.forEach { $0.removeFromSuperview() }
+        guard let f = agent?.findings else { return }
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: W - 28, height: 10))
+        var y: CGFloat = 0
+
+        // Les décisions prises dans ce popover : un message bloqué ou
+        // supprimé quitte la liste, son résultat reste lisible ici.
+        if !log.isEmpty {
+            y = para("VOS DÉCISIONS", doc, y + 2, size: 10, weight: .bold, color: TH.dim(0.5))
+            for (t, ok) in log { y = para(t, doc, y, size: 11.5, weight: .semibold, color: ok ? ThreatLevel.clean.color : dangerColor) }
+            y += 8
+        }
+        switch kind {
+        case .risk:    y = buildRisk(f, doc, y)
+        case .senders: y = buildSenders(f, doc, y)
+        case .domains: y = buildDomains(f, doc, y)
+        }
+        doc.frame.size.height = max(y, 40)
+
+        // L'en-tête, puis la liste — défilante dans le popover seulement si
+        // elle dépasse 460 pt.
+        let listH = min(460, doc.frame.height)
+        let H = listH + 74
+        view.setFrameSize(NSSize(width: W, height: H))
+        preferredContentSize = NSSize(width: W, height: H)
+
+        let t = mkLabel(title, NSRect(x: 16, y: H - 34, width: W - 130, height: 20), 14, .bold)
+        view.addSubview(t)
+        let n = mkLabel("Rien n'est bloqué ni supprimé sans votre clic. Les adresses ne sont pas cliquables.",
+                        NSRect(x: 16, y: H - 52, width: W - 32, height: 15), 10.5, .medium, alpha: 0.55)
+        view.addSubview(n)
+        let cl = GlassButton(frame: NSRect(x: W - 100, y: H - 40, width: 86, height: 28), title: "Fermer", icon: "xmark", compact: true)
+        cl.onClick = { [weak self] _ in self?.close?() }
+        view.addSubview(cl)
+
+        if doc.frame.height > listH {
+            let sc = NSScrollView(frame: NSRect(x: 14, y: 12, width: W - 28, height: listH))
+            sc.drawsBackground = false
+            sc.hasVerticalScroller = true
+            sc.scrollerStyle = .overlay
+            sc.autohidesScrollers = true
+            sc.documentView = doc
+            view.addSubview(sc)
+        } else {
+            doc.frame.origin = NSPoint(x: 14, y: 12)
+            view.addSubview(doc)
+        }
+        ThemeRegistry.shared.prune()
+    }
+
+    /// Un texte qui passe à la ligne : jamais tronqué.
+    @discardableResult
+    private func para(_ s: String, _ doc: NSView, _ y: CGFloat, x: CGFloat = 12, size: CGFloat = 11.5,
+                      weight: NSFont.Weight = .regular, color: NSColor? = nil, selectable: Bool = false) -> CGFloat {
+        let l = NSTextField(wrappingLabelWithString: s)
+        l.font = NSFont.systemFont(ofSize: size, weight: weight)
+        l.textColor = color ?? TH.text
+        l.isSelectable = selectable
+        l.preferredMaxLayoutWidth = doc.bounds.width - x - 12
+        let h = l.fittingSize.height
+        l.frame = NSRect(x: x, y: y, width: doc.bounds.width - x - 12, height: h)
+        doc.addSubview(l)
+        return y + h + 3
+    }
+
+    private func box(_ doc: NSView, from y0: CGFloat, to y1: CGFloat, tint: NSColor) {
+        let b = NSView(frame: NSRect(x: 0, y: y0, width: doc.bounds.width, height: y1 - y0))
+        b.wantsLayer = true
+        b.layer?.cornerRadius = 14
+        b.layer?.backgroundColor = TH.fill(0.06).cgColor
+        b.layer?.borderWidth = 1
+        b.layer?.borderColor = tint.withAlphaComponent(0.4).cgColor
+        doc.addSubview(b, positioned: .below, relativeTo: nil)
+    }
+
+    private func pill(_ title: String, _ icon: String, _ doc: NSView, x: inout CGFloat, y: CGFloat,
+                      destructive: Bool = false, _ act: @escaping (NSView) -> Void) {
+        let b = GlassButton(frame: NSRect(x: x, y: y, width: 100, height: 28), title: title, icon: icon, compact: true)
+        b.frame.size.width = b.idealWidth()
+        b.destructive = destructive
+        b.onClick = { v in act(v) }
+        doc.addSubview(b)
+        x += b.frame.width + 6
+    }
+
+    private func reasonsText(_ t: MailThreat) -> String {
+        t.reasons.map { r in "• " + r + (t.weights?[r].map { "  (+\($0))" } ?? "") }.joined(separator: "\n")
+    }
+
+    // ── Niveau de risque ──
+
+    private func buildRisk(_ f: SecurityFindings, _ doc: NSView, _ y0: CGFloat) -> CGFloat {
+        var y = y0
+        let bad = f.links.filter { $0.threat.level != .clean }.sorted { $0.threat.score > $1.threat.score }
+        if f.mails.isEmpty && bad.isEmpty {
+            y = para("Rien de suspect dans les \(f.scannedLinks) liens et \(f.scannedMails) messages analysés.", doc, y + 8, color: ThreatLevel.clean.color)
+        }
+        for x in f.mails.sorted(by: { $0.threat.score > $1.threat.score }) {
+            let m = x.message, start = y
+            y += 10
+            y = para("\(x.threat.level.label) · \(min(100, x.threat.score))/100  —  \(m.shortSender) <\(m.address)>", doc, y,
+                     size: 12, weight: .bold, color: x.threat.level.color, selectable: true)
+            y = para(m.subject.isEmpty ? "(sans objet)" : "« \(m.subject) »", doc, y, weight: .medium)
+            y = para(reasonsText(x.threat), doc, y + 2, size: 11, color: TH.dim(0.8))
+            if !m.attachments.isEmpty {
+                y = para("Pièces jointes : " + m.attachments.joined(separator: ", "), doc, y, size: 11, color: TH.dim(0.7))
+            }
+            y = actions(for: m, doc, y + 4)
+            box(doc, from: start, to: y + 8, tint: x.threat.level.color)
+            y += 16
+        }
+        if !bad.isEmpty {
+            y = para("LIENS", doc, y + 4, size: 10, weight: .bold, color: TH.dim(0.5))
+        }
+        for l in bad.prefix(12) {
+            let start = y
+            y += 10
+            y = para("\(l.threat.level.label) · \(min(100, l.threat.score))/100", doc, y, size: 12, weight: .bold, color: l.threat.level.color)
+            // L'adresse en texte sélectionnable, jamais en lien.
+            y = para(l.url, doc, y, size: 11, weight: .medium, color: TH.dim(0.85), selectable: true)
+            if let r = l.resolved { y = para("→ mène en réalité à : \(r)", doc, y, size: 11, color: warnColor, selectable: true) }
+            y = para(reasonsText(l.threat), doc, y + 2, size: 11, color: TH.dim(0.8))
+            var x: CGFloat = 12
+            let url = l.url
+            pill("Copier l'adresse", "doc.on.doc", doc, x: &x, y: y + 4) { [weak self] _ in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(url, forType: .string)
+                self?.status("Adresse copiée — ne l'ouvrez que si vous êtes sûr.")
+            }
+            if let uid = l.fromUID {
+                pill("Voir le message", "envelope.open", doc, x: &x, y: y + 4) { [weak self] _ in
+                    MailDecisions.reveal?(uid)
+                    self?.close?()
+                }
+            }
+            y += 36
+            box(doc, from: start, to: y + 6, tint: l.threat.level.color)
+            y += 14
+        }
+        if !f.online.isEmpty {
+            y = para("VÉRIFICATIONS EN LIGNE", doc, y + 4, size: 10, weight: .bold, color: TH.dim(0.5))
+            for o in f.online { y = para(o, doc, y, size: 11, color: TH.dim(0.8)) }
+        }
+        return y + 4
+    }
+
+    /// Les décisions sur un message : voir, marquer sain, bloquer, supprimer.
+    private func actions(for m: MailMessage, _ doc: NSView, _ y: CGFloat) -> CGFloat {
+        if let o = outcome[m.uid] {
+            return para(o.0, doc, y + 4, size: 12, weight: .semibold, color: o.1 ? ThreatLevel.clean.color : dangerColor)
+        }
+        if busy.contains(m.uid) {
+            return para("Opération en cours sur le serveur…", doc, y + 4, size: 12, weight: .semibold, color: TH.dim(0.6))
+        }
+        let canAct = MailRouter.gmailReady && !m.uid.isEmpty
+        var x: CGFloat = 12
+        pill("Voir dans Courrier", "envelope.open", doc, x: &x, y: y) { [weak self] _ in
+            MailDecisions.reveal?(m.uid)
+            self?.close?()
+        }
+        pill("Marquer sain", "checkmark.shield", doc, x: &x, y: y) { [weak self] v in self?.safeMenu(m, v) }
+        if canAct {
+            pill("Bloquer", "hand.raised.slash", doc, x: &x, y: y) { [weak self] v in self?.blockMenu(address: m.address.lowercased(), key: m.uid, extra: [m.uid], v) }
+            pill("Supprimer", "trash", doc, x: &x, y: y, destructive: true) { [weak self] _ in self?.delete(m) }
+        }
+        return y + 32
+    }
+
+    // ── Expéditeurs ──
+
+    private func buildSenders(_ f: SecurityFindings, _ doc: NSView, _ y0: CGFloat) -> CGFloat {
+        var y = y0
+        let list = f.senders
+        if list.isEmpty { return para("Aucun message signalé : aucun expéditeur à examiner.", doc, y + 8, color: ThreatLevel.clean.color) }
+        for s in list {
+            let start = y
+            y += 10
+            let k = s.knowledge
+            let known = k?.isKnown == true
+            y = para(s.address, doc, y, size: 12.5, weight: .bold, selectable: true)
+            if !s.name.isEmpty, s.name.lowercased() != s.address { y = para("Nom affiché : \(s.name)", doc, y, size: 11, color: TH.dim(0.7)) }
+            y = para((known ? "Connu — " : "Inconnu — ") + (k?.labels.joined(separator: " · ") ?? "pas d'information"),
+                     doc, y, size: 11.5, weight: .semibold, color: known ? ThreatLevel.clean.color : warnColor)
+            let worst = s.messages.map { $0.threat }.max { $0.score < $1.score }
+            y = para("\(s.messages.count) message\(s.messages.count > 1 ? "s" : "") signalé\(s.messages.count > 1 ? "s" : "")"
+                     + (worst.map { " · pire : \($0.level.label) \(min(100, $0.score))/100" } ?? ""), doc, y, size: 11, color: TH.dim(0.75))
+            if let g = k?.gaps, !g.isEmpty { y = para("⚠︎ " + g.joined(separator: " · "), doc, y, size: 10.5, color: warnColor) }
+            if let o = outcome[s.address] {
+                y = para(o.0, doc, y + 4, size: 12, weight: .semibold, color: o.1 ? ThreatLevel.clean.color : dangerColor)
+            } else if busy.contains(s.address) {
+                y = para("Opération en cours sur le serveur…", doc, y + 4, size: 12, weight: .semibold, color: TH.dim(0.6))
+            } else {
+                var x: CGFloat = 12
+                let a = s.address, d = MailGuard.domain(of: a)
+                pill("Ajouter à la confiance", "person.crop.circle.badge.checkmark", doc, x: &x, y: y + 4) { [weak self] v in
+                    self?.trustMenu(address: a, domain: d, key: a, uids: s.messages.map { $0.message.uid }, v)
+                }
+                if MailRouter.gmailReady {
+                    pill("Bloquer", "hand.raised.slash", doc, x: &x, y: y + 4) { [weak self] v in
+                        self?.blockMenu(address: a, key: a, extra: s.messages.map { $0.message.uid }, v)
+                    }
+                }
+                y += 36
+            }
+            box(doc, from: start, to: y + 6, tint: known ? ThreatLevel.clean.color : warnColor)
+            y += 14
+        }
+        return y
+    }
+
+    // ── Domaines ──
+
+    private func buildDomains(_ f: SecurityFindings, _ doc: NSView, _ y0: CGFloat) -> CGFloat {
+        var y = y0
+        let groups = f.domainGroups
+        if groups.isEmpty { return para("Aucun domaine à risque au dernier passage.", doc, y + 8, color: ThreatLevel.clean.color) }
+        for g in groups {
+            let start = y
+            let lvl: ThreatLevel = g.score >= 60 ? .dangerous : (g.score >= 25 ? .suspect : .clean)
+            y += 10
+            // Le domaine en entier, sans troncature.
+            y = para(g.domain, doc, y, size: 13, weight: .bold, selectable: true)
+            y = para("Score : \(min(100, g.score))/100 · \(lvl.label)", doc, y, size: 11.5, weight: .semibold, color: lvl.color)
+            let subs = g.hosts.sorted().filter { $0 != g.domain }
+            y = para(subs.isEmpty ? "Sous-domaines : aucun (domaine nu)"
+                                  : "Sous-domaines (\(subs.count)) : " + subs.joined(separator: ", "),
+                     doc, y, size: 11, color: TH.dim(0.8), selectable: true)
+            var origin: [String] = []
+            if g.links > 0 { origin.append("\(g.links) lien\(g.links > 1 ? "s" : "")") }
+            if !g.senders.isEmpty { origin.append("\(g.senders.count) expéditeur\(g.senders.count > 1 ? "s" : "") : " + g.senders.sorted().joined(separator: ", ")) }
+            if !origin.isEmpty { y = para("Vu dans : " + origin.joined(separator: " · "), doc, y, size: 11, color: TH.dim(0.75), selectable: true) }
+            y = para("Détail du score :", doc, y + 2, size: 10.5, weight: .bold, color: TH.dim(0.55))
+            y = para(g.reasons.map { "• \($0.0)" + ($0.1.map { "  (+\($0))" } ?? "") }.joined(separator: "\n"),
+                     doc, y, size: 11, color: TH.dim(0.85))
+            box(doc, from: start, to: y + 8, tint: lvl.color)
+            y += 16
+        }
+        return y
+    }
+
+    // ── Décisions ──
+
+    private func status(_ s: String) { BudAgentManager.shared.onStatus?(s) }
+
+    private func menu(_ items: [(String, () -> Void)], from v: NSView) {
+        let m = NSMenu()
+        for (t, f) in items {
+            let i = NSMenuItem(title: t, action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+            let tg = MenuTarget(f)
+            i.target = tg
+            i.representedObject = tg
+            m.addItem(i)
+        }
+        m.popUp(positioning: nil, at: NSPoint(x: 0, y: v.bounds.height + 4), in: v)
+    }
+
+    private func safeMenu(_ m: MailMessage, _ v: NSView) {
+        let a = m.address.lowercased(), d = MailGuard.domain(of: a)
+        var items: [(String, () -> Void)] = [
+            ("Sain cette fois (sans mémoriser)", { [weak self] in
+                self?.outcome[m.uid] = ("✓ Marqué sain pour cette fois.", true)
+                self?.agent?.update(dismissing: [m.uid], note: "Marqué sain.")
+                self?.rebuild()
+            }),
+            ("Toujours faire confiance à \(a)", { [weak self] in
+                MailDecisions.trust(address: a, domain: nil)
+                self?.outcome[m.uid] = ("✓ \(a) est de confiance (si l'envoi est authentifié).", true)
+                self?.agent?.update(note: "\(a) ajouté à la confiance.")
+                self?.rebuild()
+            })
+        ]
+        if !d.isEmpty && !MailTrust.publicDomains.contains(d) {
+            items.append(("Toujours faire confiance à tout @\(d)", { [weak self] in
+                MailDecisions.trust(address: nil, domain: d)
+                self?.outcome[m.uid] = ("✓ Le domaine \(d) est de confiance (si l'envoi est authentifié).", true)
+                self?.agent?.update(note: "@\(d) ajouté à la confiance.")
+                self?.rebuild()
+            }))
+        }
+        menu(items, from: v)
+    }
+
+    private func trustMenu(address a: String, domain d: String, key: String, uids: [String], _ v: NSView) {
+        var items: [(String, () -> Void)] = [
+            ("Faire confiance à \(a)", { [weak self] in
+                MailDecisions.trust(address: a, domain: nil)
+                self?.outcome[key] = ("✓ \(a) est de confiance (si l'envoi est authentifié).", true)
+                self?.agent?.update(note: "\(a) ajouté à la confiance.")
+                self?.rebuild()
+            })
+        ]
+        if !d.isEmpty && !MailTrust.publicDomains.contains(d) {
+            items.append(("Faire confiance à tout @\(d)", { [weak self] in
+                MailDecisions.trust(address: nil, domain: d)
+                self?.outcome[key] = ("✓ Le domaine \(d) est de confiance (si l'envoi est authentifié).", true)
+                self?.agent?.update(note: "@\(d) ajouté à la confiance.")
+                self?.rebuild()
+            }))
+        }
+        menu(items, from: v)
+    }
+
+    private func blockMenu(address a: String, key: String, extra: [String], _ v: NSView) {
+        let d = MailGuard.domain(of: a)
+        var items: [(String, () -> Void)] = [("Bloquer l'adresse \(a)", { [weak self] in self?.block(address: a, domain: nil, key: key, extra: extra) })]
+        if !d.isEmpty && !MailTrust.publicDomains.contains(d) {
+            items.append(("Bloquer tout le domaine @\(d)", { [weak self] in self?.block(address: nil, domain: d, key: key, extra: extra) }))
+        }
+        menu(items, from: v)
+    }
+
+    private func block(address: String?, domain: String?, key: String, extra: [String]) {
+        guard let agent = agent else { return }
+        busy.insert(key)
+        rebuild()
+        MailDecisions.block(address: address, domain: domain, also: extra, inbox: agent.inbox) { [weak self] err, moved in
+            guard let s = self else { return }
+            s.busy.remove(key)
+            let who = address ?? "@" + (domain ?? "")
+            if let e = err {
+                s.outcome[key] = ("✕ Échec : \(e)", false)
+                s.agent?.update(note: "✕ Échec du blocage de \(who) : \(e).")
+            } else {
+                s.outcome[key] = ("✓ \(who) bloqué : \(moved.count) message\(moved.count > 1 ? "s" : "") en indésirables.", true)
+                s.agent?.update(removing: moved, note: "✓ \(who) bloqué.")
+            }
+            s.rebuild()
+        }
+    }
+
+    private func delete(_ m: MailMessage) {
+        busy.insert(m.uid)
+        rebuild()
+        MailDecisions.delete(m) { [weak self] res in
+            guard let s = self else { return }
+            s.busy.remove(m.uid)
+            switch res {
+            case .none: break
+            case .some(.none):
+                s.outcome[m.uid] = ("✓ Mis à la corbeille du compte.", true)
+                s.agent?.update(removing: [m.uid], note: "✓ Message mis à la corbeille.")
+            case .some(.some(let e)):
+                s.outcome[m.uid] = ("✕ Échec : \(e)", false)
+                s.agent?.update(note: "✕ Échec de la suppression : \(e).")
+            }
+            s.rebuild()
+        }
+    }
+}
+EOF_BUDSECURITYDETAIL_SWIFT
 
 cat << 'EOF_BUDSMARTHOME_SWIFT' > "$SRC_DIR/BudSmartHome.swift"
 import Cocoa

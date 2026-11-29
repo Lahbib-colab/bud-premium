@@ -663,7 +663,10 @@ final class SecurityAgent: BudAgent {
     /// Ouvre la fiche de décision du Courrier (branché par l'application).
     static var openReview: (() -> Void)?
 
-    init(mail: @escaping () -> [MailMessage]) { self.mail = mail }
+    init(mail: @escaping () -> [MailMessage]) {
+        self.mail = mail
+        SecurityAgent.current = self
+    }
 
     var inputPrompt: String? { "Coller un lien ou un domaine à vérifier…" }
     func accept(input: String) {
@@ -701,7 +704,14 @@ final class SecurityAgent: BudAgent {
             if !bare.isEmpty, !bare.contains(" "), bare.contains("."), !bare.contains("://") {
                 links.append("https://" + bare)
             }
-            for m in messages.prefix(30) { links += MailGuard.urls(in: m.snippet) }
+            // D'où vient chaque lien : le message qui le contient.
+            var linkFrom: [String: String] = [:]
+            for m in messages.prefix(30) {
+                for u in MailGuard.urls(in: m.snippet) {
+                    links.append(u)
+                    if linkFrom[u] == nil, !m.uid.isEmpty { linkFrom[u] = m.uid }
+                }
+            }
             var seen = Set<String>()
             links = Array(links.filter { seen.insert($0).inserted }.prefix(60))
             let mails = Array(messages.prefix(30).map { ($0, MailGuard.analyze($0)) })
@@ -791,33 +801,110 @@ final class SecurityAgent: BudAgent {
                                       detail: failure ?? (unknown > 0 ? "\(unknown) adresse\(unknown > 1 ? "s" : "") inconnue\(unknown > 1 ? "s" : "") de la base" : "\(order.count) consultée\(order.count > 1 ? "s" : "")"),
                                       tint: failure != nil ? warnColor : (flagged > 0 ? dangerColor : tintSky)))
             }
-            var r = Self.result(links: analyzed, mails: mails, online: online)
-
             // ── Ce qu'on sait des expéditeurs signalés ──
             // Un message étrange d'un proche n'est pas une attaque : l'agent
             // le dit, et n'agit pas. La décision vous revient.
-            let flagged = mails.filter { $0.1.level != .clean }.map { $0.0 }
+            let flagged = mails.filter { $0.1.level != .clean }
+            var know: [String: SenderKnowledge] = [:]
             if !flagged.isEmpty {
                 ctx.progress("Ce que vous savez des expéditeurs…")
                 MailKnown.shared.refresh()
-                let ks = flagged.map { MailKnown.shared.knowledge(of: $0, inbox: messages) }
-                let known = ks.filter { $0.isKnown }.count
-                let gaps = Set(ks.flatMap { $0.gaps })
-                r.cards.insert(BudCard(icon: "person.crop.circle.badge.questionmark", title: "EXPÉDITEURS",
-                                       value: "\(known) connu\(known > 1 ? "s" : "")",
-                                       detail: gaps.first ?? "\(flagged.count - known) inconnu\(flagged.count - known > 1 ? "s" : "") sur \(flagged.count) signalé\(flagged.count > 1 ? "s" : "")",
-                                       tint: known > 0 ? ThreatLevel.clean.color : warnColor),
-                               at: min(1, r.cards.count))
-                r.status = .needsApproval
-                r.headline += " \(flagged.count) message\(flagged.count > 1 ? "s" : "") attend\(flagged.count > 1 ? "ent" : "") votre décision — rien n'est bloqué ni supprimé sans vous."
+                for (m, _) in flagged { know[m.uid] = MailKnown.shared.knowledge(of: m, inbox: messages) }
             }
-            let n = flagged.count
+            let f = SecurityFindings(
+                links: analyzed.map { SecurityFindings.Link(url: $0.0, threat: $0.1, resolved: resolved[$0.0], fromUID: linkFrom[$0.0]) },
+                mails: flagged.map { SecurityFindings.Flagged(message: $0.0, threat: $0.1) },
+                knowledge: know,
+                online: online.map { "\($0.title.capitalized) : \($0.value) — \($0.detail)" },
+                scannedLinks: analyzed.count, scannedMails: mails.count)
             DispatchQueue.main.async { [weak self] in
-                self?.pendingReview = n
-                done(r)
+                guard let s = self else { return }
+                s.findings = f
+                s.pendingReview = f.mails.count
+                done(Self.compose(f))
             }
         }
     }
+
+    // ═══════════ Constats et cartes ═══════════
+
+    /// Les constats du dernier passage : ce que les cartes résument et que
+    /// leurs popovers détaillent.
+    private(set) var findings: SecurityFindings?
+    /// L'agent enregistré, pour que les popovers et le Courrier le tiennent
+    /// à jour après une décision.
+    static weak var current: SecurityAgent?
+
+    /// Le résultat, en trois cartes cliquables : niveau de risque,
+    /// expéditeurs, domaines.
+    static func compose(_ f: SecurityFindings, note: String? = nil) -> AgentResult {
+        let badLinks = f.links.filter { $0.threat.level != .clean }
+        let dangerous = badLinks.filter { $0.threat.level == .dangerous }.count
+            + f.mails.filter { $0.threat.level == .dangerous }.count
+        let suspect = badLinks.filter { $0.threat.level == .suspect }.count
+            + f.mails.filter { $0.threat.level == .suspect }.count
+        let worst: ThreatLevel = dangerous > 0 ? .dangerous : (suspect > 0 ? .suspect : .clean)
+        let senders = f.senders
+        let known = senders.filter { $0.knowledge?.isKnown == true }.count
+        let domains = f.domainGroups
+
+        let cards = [
+            BudCard(icon: worst.icon, title: "NIVEAU DE RISQUE", value: worst.label,
+                    detail: worst == .clean ? "Rien sur \(f.scannedLinks + f.scannedMails) éléments"
+                                            : "\(dangerous) dangereux · \(suspect) suspect\(suspect > 1 ? "s" : "")",
+                    tint: worst.color,
+                    open: { v in SecurityDetail.show(.risk, from: v) }),
+            BudCard(icon: "person.crop.circle.badge.questionmark", title: "EXPÉDITEURS",
+                    value: senders.isEmpty ? "Aucun" : "\(known)/\(senders.count) connu\(known > 1 ? "s" : "")",
+                    detail: senders.isEmpty ? "Aucun message signalé"
+                        : "\(senders.count - known) inconnu\(senders.count - known > 1 ? "s" : "") parmi les signalés",
+                    tint: senders.isEmpty || known == senders.count ? ThreatLevel.clean.color : warnColor,
+                    open: { v in SecurityDetail.show(.senders, from: v) }),
+            BudCard(icon: "globe", title: "DOMAINES",
+                    value: domains.isEmpty ? "Aucun" : "\(domains.count)",
+                    detail: domains.first.map { $0.domain } ?? "Aucun domaine à risque",
+                    tint: domains.first.map { ThreatLevel(rawValue: $0.score >= 60 ? 2 : ($0.score >= 25 ? 1 : 0))!.color } ?? ThreatLevel.clean.color,
+                    open: { v in SecurityDetail.show(.domains, from: v) })
+        ]
+        let lead = note.map { $0 + " " } ?? ""
+        if !f.mails.isEmpty {
+            let n = f.mails.count
+            return AgentResult(status: .needsApproval, expression: worst == .dangerous ? .annoyed : .reflection,
+                               headline: lead + "\(n) message\(n > 1 ? "s" : "") signalé\(n > 1 ? "s" : "") attend\(n > 1 ? "ent" : "") votre décision — rien n'est bloqué ni supprimé sans vous.",
+                               cards: cards, hold: 5)
+        }
+        switch worst {
+        case .dangerous:
+            return AgentResult(status: .warning, expression: .annoyed,
+                               headline: lead + "\(dangerous) lien\(dangerous > 1 ? "s" : "") dangereux. Ne les ouvrez pas.", cards: cards, hold: 6)
+        case .suspect:
+            return AgentResult(status: .warning, expression: .reflection,
+                               headline: lead + "\(suspect) lien\(suspect > 1 ? "s" : "") suspect\(suspect > 1 ? "s" : "") : prudence.", cards: cards, hold: 5)
+        case .clean:
+            return AgentResult(status: .success, expression: .happy,
+                               headline: lead + "Rien de suspect dans \(f.scannedLinks + f.scannedMails) élément\(f.scannedLinks + f.scannedMails > 1 ? "s" : "").",
+                               cards: cards)
+        }
+    }
+
+    /// Après une décision : les messages traités quittent les constats, la
+    /// confiance est réappliquée, les cartes et le nœud se recalculent.
+    func update(removing uids: Set<String> = [], dismissing: Set<String> = [], note: String? = nil) {
+        guard var f = findings else { return }
+        f.mails = f.mails.compactMap { x in
+            guard !uids.contains(x.message.uid), !dismissing.contains(x.message.uid) else { return nil }
+            var y = x
+            y.threat = MailGuard.analyze(x.message)
+            return y.threat.level == .clean ? nil : y
+        }
+        for x in f.mails { f.knowledge[x.message.uid] = MailKnown.shared.knowledge(of: x.message, inbox: mail()) }
+        findings = f
+        pendingReview = f.mails.count
+        BudAgentManager.shared.publish(id, Self.compose(f, note: note))
+    }
+
+    /// Les messages de la boîte, pour bloquer tout un expéditeur.
+    var inbox: [MailMessage] { mail() }
 
     /// Vos listes de confiance et de blocage, et de quoi en retirer une entrée.
     static func manageLists() {
@@ -851,48 +938,6 @@ final class SecurityAgent: BudAgent {
         a[i].1.add(min(90, 40 + m * 10), "\(m) moteur\(m > 1 ? "s" : "") sur \(n) le signalent (VirusTotal)")
     }
 
-    static func result(links: [(String, MailThreat)], mails: [(MailMessage, MailThreat)],
-                       online: [BudCard]) -> AgentResult {
-        let worstLinks = links.sorted { $0.1.score > $1.1.score }
-        let dangerous = links.filter { $0.1.level == .dangerous }.count
-            + mails.filter { $0.1.level == .dangerous }.count
-        let suspect = links.filter { $0.1.level == .suspect }.count
-            + mails.filter { $0.1.level == .suspect }.count
-        let worst: ThreatLevel = dangerous > 0 ? .dangerous : (suspect > 0 ? .suspect : .clean)
-
-        var cards: [BudCard] = [
-            BudCard(icon: worst.icon, title: "NIVEAU DE RISQUE", value: worst.label,
-                    detail: "\(links.count) lien\(links.count > 1 ? "s" : ""), \(mails.count) message\(mails.count > 1 ? "s" : "")",
-                    tint: worst.color)
-        ]
-        for (u, t) in worstLinks.prefix(2) where t.level != .clean {
-            cards.append(BudCard(icon: t.level.icon, title: MailGuard.host(ofURL: u).uppercased(),
-                                 value: "\(min(100, t.score))/100",
-                                 detail: t.reasons.first ?? "", tint: t.level.color))
-        }
-        if let top = mails.sorted(by: { $0.1.score > $1.1.score }).first, top.1.level != .clean {
-            cards.append(BudCard(icon: "envelope.badge.fill", title: "COURRIER",
-                                 value: top.1.level.label,
-                                 detail: top.0.shortSender + " · " + (top.1.reasons.first ?? ""),
-                                 tint: top.1.level.color))
-        }
-        cards += online
-
-        switch worst {
-        case .dangerous:
-            return AgentResult(status: .warning, expression: .annoyed,
-                               headline: "\(dangerous) élément\(dangerous > 1 ? "s" : "") dangereux. N'ouvrez pas ces liens.",
-                               cards: cards, hold: 6)
-        case .suspect:
-            return AgentResult(status: .warning, expression: .reflection,
-                               headline: "\(suspect) élément\(suspect > 1 ? "s" : "") suspect\(suspect > 1 ? "s" : "") : prudence.",
-                               cards: cards, hold: 5)
-        case .clean:
-            return AgentResult(status: .success, expression: .happy,
-                               headline: "Rien de suspect dans \(links.count + mails.count) élément\(links.count + mails.count > 1 ? "s" : "").",
-                               cards: cards)
-        }
-    }
 }
 
 /// La saisie d'une clé d'API : jamais affichée en clair, jamais écrite sur

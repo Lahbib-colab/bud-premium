@@ -1794,20 +1794,43 @@ final class MailPanelView: NSView {
         }
         sheet.onStatus = { [weak self] t in self?.statusLabel.stringValue = t }
         sheet.onRemoved = { [weak self] uids in
-            guard let s = self else { return }
-            s.masked.formUnion(uids)
-            if let m = s.inline?.message, uids.contains(m.uid) { s.closeInline() }
-            s.rebuildList(s.lastMessages.filter { !uids.contains($0.uid) })
-            s.updateUnreadTile()
+            self?.applyRemoved(uids)
+            SecurityAgent.current?.update(removing: uids)
         }
         sheet.onTrustChanged = { [weak self] in
-            guard let s = self else { return }
-            s.reanalyze()
-            s.rebuildList(s.lastMessages)
-            BudAgentManager.shared.touch("security")
+            self?.trustChanged()
+            SecurityAgent.current?.update()
         }
         addSubview(sheet, positioned: .above, relativeTo: nil)
         review = sheet
+    }
+
+    /// Des messages ont quitté la boîte (bloqués, supprimés ailleurs : fiche
+    /// de décision, popover du Flux).
+    func applyRemoved(_ uids: Set<String>) {
+        masked.formUnion(uids)
+        checked.subtract(uids)
+        if let m = inline?.message, uids.contains(m.uid) { closeInline() }
+        rebuildList(lastMessages.filter { !uids.contains($0.uid) })
+        updateUnreadTile()
+    }
+
+    /// La confiance ou le blocage a changé : verdicts relus.
+    func trustChanged() {
+        reanalyze()
+        rebuildList(lastMessages)
+    }
+
+    /// Ouvre un message dans la lecture intégrée (« Voir dans Courrier »).
+    func reveal(uid: String) {
+        review?.removeFromSuperview()
+        review = nil
+        if mode != 0 { setMode(0) }
+        guard let m = (lastMessagesAll.isEmpty ? lastMessages : lastMessagesAll).first(where: { $0.uid == uid }) else {
+            statusLabel.stringValue = "Ce message n'est plus dans la boîte."
+            return
+        }
+        open(m)
     }
 
     /// Recalcule le verdict de chaque message (après un changement de

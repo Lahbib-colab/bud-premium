@@ -140,6 +140,9 @@ struct BudCard {
     /// Pour une carte météo : le code OMM et le jour ou la nuit.
     var weatherCode: Int = 0
     var isDay: Bool = true
+    /// Pour une carte de résultat : ouvrir son détail (un popover ancré sur
+    /// la carte). La carte devient cliquable, curseur main au survol.
+    var open: ((NSView) -> Void)? = nil
 }
 
 // ─────────────────────────────────────────────────────────

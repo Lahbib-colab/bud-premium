@@ -2,6 +2,25 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.13 — Le détail derrière les cartes
+
+### Cybersécurité : trois cartes, cliquables
+L'agent rend désormais exactement trois cartes — **Niveau de risque**, **Expéditeurs**, **Domaines** — et chacune s'ouvre d'un clic (survol souligné, curseur main, chevron) sur un **popover vitré** qui montre ce qui a réellement été relevé au dernier passage :
+- **Niveau de risque** — chaque message signalé (niveau et score, expéditeur complet, objet, chaque raison avec son poids, pièces jointes) avec **Voir dans Courrier**, **Marquer sain**, **Bloquer**, **Supprimer** (avec confirmation) ; chaque lien à risque, son adresse en **texte sélectionnable jamais cliquable**, sa vraie destination s'il est raccourci, ses raisons, **Copier l'adresse** et **Voir le message** ; les vérifications en ligne (Safe Browsing, VirusTotal) si des clés sont enregistrées.
+- **Expéditeurs** — l'adresse complète, le nom affiché, **connu ou inconnu** et pourquoi (Contacts, envois, historique, vos choix), le pire score de ses messages, **Ajouter à la confiance** (adresse ou domaine) et **Bloquer**.
+- **Domaines** — le domaine **en entier**, ses **sous-domaines** relevés, le score et son **détail raison par raison** (+points), et où il a été vu (liens, expéditeurs).
+
+Le popover ne se ferme que par son bouton ou Échap : une confirmation de suppression ne l'escamote pas. Ses décisions restent listées en tête (« Vos décisions »).
+
+### Réel, et répercuté partout
+Bloquer et Supprimer agissent sur le compte, sous le nœud **Cybersécurité** du Flux : BUDs au travail, puis content ou déçu selon la réponse du serveur. Ensuite les constats sont mis à jour, les trois cartes et le nœud se recalculent (compteurs, « À approuver » ou non), le **Courrier** retire les messages déplacés et relit les verdicts. Un refus du serveur s'affiche en « ✕ Échec : » avec sa raison, sans rien retenir. Les poids de chaque raison sont désormais gardés par l'analyse, pour détailler les scores.
+
+### Flux sans barre ni coupure
+- Les cartes de résultat ne défilent plus : elles se rangent sur la hauteur disponible, en autant de colonnes qu'il faut.
+- Le canevas Sources → Agents → BUDs n'a plus de barre de défilement.
+- Le champ de saisie de l'inspecteur devient une **pilule** ; si les boutons d'un agent ne tiennent pas à côté, ils passent en icône seule (libellé en info-bulle) plutôt que de déborder à droite.
+- Aucun bouton de démonstration ni de simulation n'existe dans BUD.
+
 ## 26.12 — Tout sélectionner
 
 Dans le **Courrier**, le mode *Sélection* gagne **Tout sélectionner** : un clic coche tous les messages de l'onglet affiché (Tous, Principal, Transactions, Mises à jour ou Promotions), un second clic — devenu *Tout désélectionner* — les décoche. **⌘A** fait la même chose depuis la boîte (hors champ de texte), en entrant dans le mode sélection si besoin. La barre d'état compte la sélection et précise quand elle couvre tout l'onglet ; *Supprimer* agit ensuite sur l'ensemble coché, avec la suppression immédiate de la 26.7 : en cas de refus du serveur, tout revient à sa place avec l'erreur réelle.

@@ -802,6 +802,15 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             s.selectTab(s.tabMail)
             s.mailPanel.openReview()
         }
+        // Les décisions prises depuis le Flux tiennent le Courrier à jour.
+        MailDecisions.onRemoved = { [weak self] uids in self?.mailPanel.applyRemoved(uids) }
+        MailDecisions.onTrustChanged = { [weak self] in self?.mailPanel.trustChanged() }
+        MailDecisions.reveal = { [weak self] uid in
+            guard let s = self else { return }
+            s.openPanel()
+            s.selectTab(s.tabMail)
+            s.mailPanel.reveal(uid: uid)
+        }
         CleanupAgent.openUninstaller = { [weak self] in
             guard let s = self else { return }
             s.openPanel()
