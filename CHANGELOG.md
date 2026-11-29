@@ -2,6 +2,17 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.17 — Le terminal s'ouvre
+
+Le terminal de la 26.16 ne s'utilisait qu'en commençant un message par `$` : rien, dans le chat, ne permettait de l'**ouvrir**, et « terminal » tombait sur l'aide générale.
+
+- Un bouton **Terminal** suit désormais la pilule Outils, sous le fil du chat.
+- « terminal », « ouvre le terminal », « mode terminal », « console », ou `$` / `/terminal` seuls l'ouvrent aussi.
+- En **mode Terminal**, chaque ligne envoyée est une commande, sans `$` à taper ; le champ passe en police à chasse fixe et l'invite montre le dossier courant (elle suit les `cd`). Les suggestions s'effacent le temps du mode.
+- **`exit`** (ou `quit`), **Échap** dans le champ, ou le bouton *Quitter le terminal* referment le mode.
+
+Les règles de sécurité ne changent pas : lecture seule exécutée tout de suite, tout le reste sur carte *Approuver / Rejeter*, `sudo` par la fenêtre d'authentification de macOS, destructions massives refusées.
+
 ## 26.16 — Un terminal dans le chat, sous votre contrôle
 
 Tapez **`$ commande`** (ou `/sh commande`) dans le chat. Avant toute exécution, BUD lit la commande comme un shell la lirait — guillemets, tubes `|`, enchaînements `;` `&&` `||`, redirections `>`, substitutions `$(…)` — et la classe :

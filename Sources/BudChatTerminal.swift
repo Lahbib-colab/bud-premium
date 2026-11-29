@@ -46,6 +46,7 @@ extension ChatPanelView {
             m.tool = ToolBubble(icon: "folder", tint: TH.accent, phase: r.ok ? .ok : .failed)
             append(m)
             tm.log(r.ok ? "cd" : "cd-échec", cmd)
+            refreshTerminalPrompt()
             return
         }
 

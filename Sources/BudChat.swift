@@ -729,6 +729,9 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     private var toolMenu: ToolMenuView?
     private var menuMonitor: Any?
     private var confirmBar: ToolConfirmBar?
+    /// Le mode Terminal : chaque ligne envoyée est une commande.
+    private(set) var terminalMode = false
+    private var terminalChip: GlassButton!
 
     var actions = ChatActions()
     var onStatus: ((String) -> Void)?
@@ -768,8 +771,19 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         addSubview(pill)
         // Le dépôt de fichiers passe par la zone unique de BUD (DropHost).
 
+        // Le terminal, toujours à portée : il ouvre le mode Terminal.
+        terminalChip = GlassButton(frame: NSRect(x: pw + 8, y: 62, width: 110, height: 32),
+                                   title: "Terminal", icon: "terminal", compact: true)
+        terminalChip.frame.size.width = terminalChip.idealWidth()
+        terminalChip.toolTip = "Ouvrir le terminal de BUD : lecture seule exécutée, le reste sur votre validation"
+        terminalChip.onClick = { [weak self] _ in
+            guard let s = self else { return }
+            if s.terminalMode { s.closeTerminalMode() } else { s.openTerminalMode() }
+        }
+        addSubview(terminalChip)
+
         // Suggestions rapides
-        var x: CGFloat = pw + 8
+        var x: CGFloat = terminalChip.frame.maxX + 8
         for s in BudBrain.suggestions {
             let w = min(W - x, textWidth(s, size: 11.5, weight: .semibold) + 28)
             if x + w > W { break }
@@ -841,10 +855,79 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         let t = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         input.stringValue = ""
+        if terminalMode {
+            if ["exit", "quit", "logout", "fermer"].contains(t.lowercased()) { closeTerminalMode(); return }
+            // En mode Terminal, la ligne est une commande, « $ » ou non.
+            send(Self.terminalCommand(t) != nil ? t : "$ " + t)
+            return
+        }
         send(t)
     }
 
+    // ═══════════ Mode Terminal ═══════════
+
+    func openTerminalMode() {
+        guard !terminalMode else { focusInput(); return }
+        terminalMode = true
+        terminalChip.selected = true
+        terminalChip.title = "Quitter le terminal"
+        terminalChip.iconName = "xmark"
+        terminalChip.frame.size.width = terminalChip.idealWidth()
+        // Les suggestions laissent la place : elles ne sont pas des commandes.
+        chips.forEach { $0.isHidden = true }
+        input.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        input.placeholderString = "\(TerminalManager.shared.cwdShort) $ commande   ·   « exit » ou Échap pour quitter"
+        var m = ChatMsg(fromBud: true,
+                        text: "Terminal ouvert — dossier \(TerminalManager.shared.cwdShort).\n"
+                            + "Tapez une commande (sans « $ ») : la lecture seule s'exécute tout de suite ; ce qui modifie votre Mac "
+                            + "passe par une carte Approuver / Rejeter ; « sudo » demande votre mot de passe à macOS ; "
+                            + "les destructions massives sont refusées.\n« exit » ou Échap pour revenir au chat.",
+                        date: Date())
+        m.tool = ToolBubble(icon: "terminal.fill", tint: TH.accent, phase: .ok)
+        append(m)
+        onStatus?("Terminal ouvert")
+        focusInput()
+    }
+
+    /// L'invite suit le dossier courant (après un « cd »).
+    func refreshTerminalPrompt() {
+        guard terminalMode else { return }
+        input.placeholderString = "\(TerminalManager.shared.cwdShort) $ commande   ·   « exit » ou Échap pour quitter"
+    }
+
+    func closeTerminalMode() {
+        guard terminalMode else { return }
+        terminalMode = false
+        terminalChip.selected = false
+        terminalChip.title = "Terminal"
+        terminalChip.iconName = "terminal"
+        terminalChip.frame.size.width = terminalChip.idealWidth()
+        chips.forEach { $0.isHidden = false }
+        input.font = NSFont.systemFont(ofSize: 13)
+        input.placeholderString = "Écrivez à BUD, ou dictez…"
+        append(ChatMsg(fromBud: true, text: "Terminal fermé. On reprend la conversation.", date: Date()))
+        onStatus?("Terminal fermé")
+    }
+
+    /// Échap dans le champ : quitte le mode Terminal.
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        if sel == #selector(NSResponder.cancelOperation(_:)), terminalMode {
+            closeTerminalMode()
+            return true
+        }
+        return false
+    }
+
     func send(_ text: String) {
+        // « terminal », « ouvre le terminal », « $ » seul : le mode Terminal.
+        let norm = BudToolManager.normalize(text)
+        if ["terminal", "ouvre le terminal", "ouvrir le terminal", "lance le terminal", "mode terminal",
+            "affiche le terminal", "/terminal", "/sh", "$", "shell", "console", "ouvre la console"].contains(norm)
+            || text.trimmingCharacters(in: .whitespaces) == "$" || text.trimmingCharacters(in: .whitespaces) == "/terminal" {
+            append(ChatMsg(fromBud: false, text: text, date: Date()))
+            openTerminalMode()
+            return
+        }
         // « $ commande » : le terminal, sous validation.
         if let cmd = Self.terminalCommand(text) {
             var m = ChatMsg(fromBud: false, text: "$ " + cmd, date: Date())
@@ -1045,7 +1128,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         confirmBar?.removeFromSuperview()
         confirmBar = nil
         pill.isHidden = false
-        chips.forEach { $0.isHidden = false }
+        chips.forEach { $0.isHidden = terminalMode }
     }
 
     private func mgr() -> BudToolManager { BudToolManager.shared }
