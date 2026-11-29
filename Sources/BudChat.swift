@@ -85,6 +85,23 @@ struct ChatActions {
     /// Lance la commande de la maison qui correspond à la phrase, ou rend
     /// `nil` si aucune ne correspond — la phrase suit alors son chemin.
     var home: (String, @escaping (String) -> Void) -> String? = { _, _ in nil }
+    // ── Voix et intentions (26.19) ──
+    /// Les prévisions des jours qui viennent.
+    var weatherForecast: (@escaping (String) -> Void) -> String = { _ in "" }
+    /// Les tâches par statut, et les prochaines.
+    var tasksReport: () -> String = { "" }
+    /// Une tâche sans alarme, à faire.
+    var addTask: (String) -> String = { _ in "" }
+    /// La phrase qui nomme la tâche, et le statut visé (Reminder.Status).
+    var setTaskStatus: (String, Int) -> String = { _, _ in "" }
+    /// L'état réel de la maison : équipements, scènes, ponts en échec.
+    var homeReport: () -> String = { "" }
+    /// Le mode de réponse vocale (VoiceReplyMode) ; nil : le dire.
+    var voiceMode: (Int?) -> String = { _ in "" }
+    /// Un cran de débit : +1 plus vif, −1 plus posé.
+    var voiceRate: (Int) -> String = { _ in "" }
+    var openSettings: () -> String = { "" }
+    var uninstallApp: () -> String = { "" }
 }
 
 enum BudBrain {
@@ -143,11 +160,11 @@ enum BudBrain {
         // nettement à la phrase la déclenche. « Bonjour » peut être une
         // scène, et doit alors l'emporter sur la salutation.
         if let r = actions.home(raw, late) { return r }
-        if has(t, ["meteo", "quel temps", "temps fait", "temps fera", "temps qu il fait",
-                   "pleut", "pleuvoir", "pluie", "parapluie", "va neiger", "il neige",
-                   "fait chaud", "fait froid", "fait il chaud", "fait il froid", "temperature dehors"]) {
-            return actions.weather(late)
-        }
+        // Puis les huit domaines du routeur (météo, focus, tâches, courrier,
+        // réglages, musique, maison, stockage) : chacun dit à quel point la
+        // phrase le concerne, le plus concerné répond. Ce qu'aucun ne
+        // réclame continue ci-dessous.
+        if let r = IntentRouter.shared.route(raw, actions: actions, late: late) { return r }
 
         if has(t, ["bonjour", "salut", "coucou", "hello", "bonsoir", "hey"]) {
             let g = timeGreeting()
@@ -178,8 +195,11 @@ enum BudBrain {
             • « lumière salon », « bonne nuit » — vos commandes Maison
             • « cherche la recette du pain perdu » — ouvre une recherche web
             • « 23 × 7 », « (120 + 80) / 4 », « 20 % de 480 » — je calcule
+            • « prévisions pour demain », « ajoute une tâche : acheter du pain »
+            • « qu'est-ce qui joue ? », « état de la maison »
+            • « coupe la voix », « active la voix », « parle plus lentement »
             Et le micro, à côté du champ : je transcris sur votre Mac, \
-            sans envoyer votre voix nulle part.
+            sans envoyer votre voix nulle part, et je peux vous répondre à voix haute.
             """
         }
         if has(t, ["heure", "quelle heure"]) {
@@ -192,31 +212,8 @@ enum BudBrain {
             return actions.giveTip()
         }
 
-        // ── Stockage et nettoyage ──
-        if has(t, ["ejecte", "ejecter", "demonte", "debranche"]) {
-            return actions.ejectAll()
-        }
-        if has(t, ["corbeille"]) && has(t, ["vide", "vider", "purge", "efface"]) {
-            actions.emptyTrash { msg in late("Corbeille vidée : \(msg)") }
-            return "Je vide la corbeille, un instant…"
-        }
-        if has(t, ["nettoie", "nettoyage", "residus", "fais du menage", "menage", "cache"]) {
-            return actions.runCleanup()
-        }
-        if has(t, ["espace", "place", "disque", "stockage", "plein", "libre", "go ", "ssd"]) {
-            return actions.storageReport()
-        }
         if has(t, ["cpu", "memoire", "ram", "processeur", "charge", "uptime", "veille"]) {
             return actions.vitalsReport()
-        }
-
-        // ── Focus ──
-        if has(t, ["focus", "concentration", "pomodoro", "minuteur"]) {
-            if has(t, ["arrete", "stop", "annule", "fini"]) { return actions.stopFocus() }
-            if has(t, ["lance", "demarre", "commence", "start", "mets"]) {
-                return actions.startFocus(firstNumber(in: t) ?? 0)
-            }
-            return actions.focusReport()
         }
 
         // ── Notes et snippets ──
@@ -239,42 +236,6 @@ enum BudBrain {
         }
         if has(t, ["dictee", "dicte", "capture", "ecrire vite"]) {
             return actions.openCapture()
-        }
-
-        // ── Courrier ──
-        if has(t, ["mail", "mail", "courrier", "message", "boite", "gmail", "inbox"]) {
-            if has(t, ["envoie", "envoyer", "ecris", "ecrire", "redige", "rediger"]) {
-                // « envoie un mail à paul@x.fr pour dire que je serai en retard »
-                var to = ""
-                for w in raw.split(whereSeparator: { " \n\t,;:".contains($0) }) where w.contains("@") {
-                    to = String(w).trimmingCharacters(in: CharacterSet(charactersIn: "<>«»\""))
-                    break
-                }
-                var body = ""
-                for marker in [" pour dire ", " pour lui dire ", " disant ", " avec ", " : "] {
-                    if let r = raw.range(of: marker) { body = String(raw[r.upperBound...]); break }
-                }
-                return actions.composeMail(to, body.isEmpty ? "" : String(body.prefix(60)), body)
-            }
-            return actions.mailReport()
-        }
-
-        // ── Rappels ──
-        if has(t, ["rappelle", "rappel", "alarme", "n'oublie pas", "pense a", "reveille"]) {
-            if has(t, ["mes rappels", "liste", "quels rappels", "prevu"]) { return actions.remindersReport() }
-            return actions.addReminder(raw)
-        }
-
-        // ── Musique ──
-        if has(t, ["musique", "chanson", "morceau", "joue", "pause", "volume",
-                   "suivant", "precedent", "lecture", "aleatoire"]) {
-            if has(t, ["aleatoire", "shuffle"]) { return actions.music("shuffle") }
-            if has(t, ["suivant", "next", "passe"]) { return actions.music("next") }
-            if has(t, ["precedent", "retour", "avant"]) { return actions.music("prev") }
-            if has(t, ["monte", "plus fort", "augmente"]) { return actions.music("up") }
-            if has(t, ["baisse", "moins fort", "diminue"]) { return actions.music("down") }
-            if has(t, ["joue", "pause", "lance", "arrete", "stop", "reprend"]) { return actions.music("play") }
-            return actions.music("status")
         }
 
         // ── Agents ──
@@ -306,17 +267,6 @@ enum BudBrain {
         }
         if has(t, ["eteins l ecran", "veille ecran", "coupe l ecran", "endors l ecran"]) {
             return actions.sleepDisplay()
-        }
-
-        // ── Apparence ──
-        if has(t, ["mode sombre", "passe en sombre", "theme sombre", "nuit"]) {
-            return actions.setAppearance("dark")
-        }
-        if has(t, ["mode clair", "passe en clair", "theme clair", "jour"]) {
-            return actions.setAppearance("light")
-        }
-        if has(t, ["apparence", "clair sombre", "bascule le theme"]) {
-            return actions.setAppearance("toggle")
         }
 
         // ── Capture ──
@@ -364,11 +314,6 @@ enum BudBrain {
             actions.runAgent("mail-actions", [:]) { late($0) }
             return "Je regarde ce qui attend une réponse…"
         }
-        if has(t, ["range", "trie"]) && has(t, ["telechargement", "download"]) {
-            let apply = has(t, ["applique", "vraiment", "fais le", "confirme"])
-            actions.runAgent("tidy-downloads", apply ? ["apply": "yes"] : [:]) { late($0) }
-            return apply ? "Je range…" : "Je regarde ce qu'il y aurait à ranger…"
-        }
         if has(t, ["veille", "verifie mon mac", "etat du mac"]) {
             actions.runAgent("watch-local", [:]) { late($0) }
             return "Je fais le tour…"
@@ -385,10 +330,7 @@ enum BudBrain {
         //  calcul.
         if let r = Calc.answer(raw) { return r }
 
-        return lostReply + """
-         Essaie par exemple « combien d'espace me reste-t-il ? », \
-        « vide la corbeille », « lance un focus de 25 minutes » ou « que sais-tu faire ? ».
-        """
+        return IntentRouter.fallback()
     }
 }
 
@@ -748,6 +690,12 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     /// Le mode Terminal : chaque ligne envoyée est une commande.
     private(set) var terminalMode = false
     private var terminalChip: GlassButton!
+    /// La pilule de la voix : texte seul, voix quand je parle, voix toujours.
+    private var voiceChip: GlassButton!
+    /// Jusqu'à quand les réponses de BUD sont lues à voix haute : la durée
+    /// d'un tour de parole, réponses tardives comprises (relevé météo,
+    /// sous-agent). Nil : le tour en cours est en texte seul.
+    private var speakUntil: Date?
 
     var actions = ChatActions()
     var onStatus: ((String) -> Void)?
@@ -809,6 +757,22 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         addSubview(quick)
         chips.append(quick)
 
+        // La voix, à droite de la rangée : une pastille-icône qui dit l'état
+        // (muet, auto, toujours) et ouvre ses réglages. Une icône seule
+        // plutôt qu'un libellé : la rangée ne doit plus jamais déborder.
+        voiceChip = GlassButton(frame: NSRect(x: W - 34, y: 62, width: 34, height: 32),
+                                title: "", icon: BudSpeaker.shared.mode.icon, compact: true)
+        voiceChip.onClick = { [weak self] b in self?.showVoiceMenu(from: b) }
+        addSubview(voiceChip)
+        chips.append(voiceChip)
+        if quick.frame.maxX > voiceChip.frame.minX - 8 {
+            quick.frame.size.width = max(32, voiceChip.frame.minX - 8 - quick.frame.minX)
+        }
+        refreshVoiceChip()
+        NotificationCenter.default.addObserver(forName: .budVoiceSettingsChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshVoiceChip()
+        }
+
         input = NSTextField(frame: NSRect(x: 0, y: 6, width: W - 158, height: 44))
         input.placeholderString = "Écrivez à BUD, ou dictez…"
         input.font = NSFont.systemFont(ofSize: 13)
@@ -842,22 +806,107 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         v.onFinal = { [weak self] t in
             guard let s = self else { return }
             s.input.stringValue = ""
-            s.send(t)
+            s.send(t, byVoice: true)
         }
         v.onTrouble = { [weak self] why in
-            self?.append(ChatMsg(fromBud: true, text: why, date: Date()))
+            guard let s = self else { return }
+            // Une bulle, jamais une alerte : l'écoute se ferme, le chat reste
+            // utilisable au clavier, et le micro barré dit pourquoi.
+            var m = ChatMsg(fromBud: true, text: why, date: Date())
+            m.tool = ToolBubble(icon: "mic.slash.fill", tint: warnColor, phase: .failed)
+            s.append(m)
+            s.mic.unavailable = v.unavailableReason()
+            VoiceLoop.shared.settle()
         }
         v.onState = { [weak self] in
             guard let s = self else { return }
             s.mic.listening = v.listening
+            s.mic.unavailable = v.listening ? nil : v.unavailableReason()
+            if v.listening { VoiceLoop.shared.set(.listening) }
+            else if VoiceLoop.shared.phase == .listening { VoiceLoop.shared.set(.idle) }
             s.onStatus?(v.listening ? "BUD écoute…" : "")
         }
+        mic.unavailable = v.unavailableReason()
     }
 
     private func toggleDictation() {
+        // Reprendre la parole coupe BUD : on n'attend pas qu'il ait fini sa
+        // phrase pour lui répondre, et le micro n'entend pas le haut-parleur.
+        if BudSpeaker.shared.speaking { BudSpeaker.shared.stop() }
         if !BudVoice.shared.listening { window?.makeFirstResponder(input) }
         BudVoice.shared.toggle()
     }
+
+    // ═══════════ La voix de BUD ═══════════
+
+    /// L'icône et l'infobulle suivent le mode ; « toujours » s'allume.
+    func refreshVoiceChip() {
+        guard let c = voiceChip else { return }
+        let m = BudSpeaker.shared.mode
+        c.iconName = m.icon
+        c.selected = m == .always
+        c.toolTip = "Réponses vocales : \(m.title.lowercased()) · voix \(BudSpeaker.shared.voiceLabel)"
+    }
+
+    private func showVoiceMenu(from b: NSView) {
+        let sp = BudSpeaker.shared
+        let menu = NSMenu()
+        func item(_ title: String, _ icon: String?, on: Bool = false, _ act: @escaping () -> Void) {
+            let t = MenuTarget(act)
+            let i = NSMenuItem(title: title, action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+            i.target = t
+            i.representedObject = t
+            if let ic = icon { i.image = NSImage(systemSymbolName: ic, accessibilityDescription: nil) }
+            i.state = on ? .on : .off
+            menu.addItem(i)
+        }
+        for m in VoiceReplyMode.allCases {
+            item(m.title, m.icon, on: sp.mode == m) { sp.mode = m }
+        }
+        menu.addItem(.separator())
+        item("Parler plus lentement", "tortoise.fill") { sp.rateStep -= 1 }
+        item("Parler plus vite", "hare.fill") { sp.rateStep += 1 }
+        item("Écouter un exemple", "play.circle.fill") {
+            let old = sp.mode
+            if old == .off { sp.mode = .auto }
+            sp.speak("Bonjour, je suis BUD. Voici ma voix, à ce débit.")
+            if old == .off { sp.mode = old }
+        }
+        menu.addItem(.separator())
+        let info = NSMenuItem(title: "Voix : \(sp.voiceLabel)", action: nil, keyEquivalent: "")
+        info.isEnabled = false
+        menu.addItem(info)
+        if sp.voiceIsBasic {
+            let tip = NSMenuItem(title: "Voix plus naturelle : Réglages Système → Accessibilité → Contenu énoncé",
+                                 action: nil, keyEquivalent: "")
+            tip.isEnabled = false
+            menu.addItem(tip)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
+    }
+
+    /// Une réponse de BUD : écrite dans le fil, et lue si le tour est vocal.
+    /// `queued` : la suite d'une réponse déjà en cours de lecture.
+    private func budSays(_ text: String, lost: Bool = false, queued: Bool = false) {
+        var m = ChatMsg(fromBud: true, text: text, date: Date())
+        if lost {
+            // Le repli propose des actions utiles, en boutons.
+            m.actions = IntentRouter.fallbackActions.map { pair in
+                ChatAction(title: pair.0, icon: pair.1) { [weak self] in self?.send(pair.0) }
+            }
+        }
+        append(m)
+        if let until = speakUntil, until > Date(), BudSpeaker.shared.mode != .off {
+            VoiceLoop.shared.confusedTone = lost
+            BudSpeaker.shared.speak(text, interrupt: !queued)
+        } else {
+            VoiceLoop.shared.settle()
+        }
+    }
+
+    /// Les mots qui font taire BUD pendant qu'il parle, sans autre effet.
+    private static let hush: Set<String> = ["stop", "chut", "silence", "tais toi", "arrete", "ca suffit",
+                                            "stop bud", "merci c est bon", "c est bon"]
 
     /// Ouvre la dictée de l'extérieur — raccourci clavier, menu.
     func startDictation() {
@@ -951,13 +1000,24 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         return false
     }
 
-    func send(_ text: String) {
+    func send(_ text: String, byVoice: Bool = false) {
         // « terminal », « ouvre le terminal », « $ » seul : le mode Terminal.
         let norm = BudToolManager.normalize(text)
+        // « Stop », « chut » pendant que BUD parle : il se tait, c'est tout.
+        if BudSpeaker.shared.speaking, Self.hush.contains(norm) {
+            BudSpeaker.shared.stop()
+            VoiceLoop.shared.settle()
+            onStatus?("BUD se tait")
+            return
+        }
+        // Une nouvelle demande coupe la lecture de la précédente.
+        BudSpeaker.shared.stop()
+        speakUntil = BudSpeaker.shared.shouldSpeak(voiceTurn: byVoice) ? Date().addingTimeInterval(45) : nil
         if ["terminal", "ouvre le terminal", "ouvrir le terminal", "lance le terminal", "mode terminal",
             "affiche le terminal", "/terminal", "/sh", "$", "shell", "console", "ouvre la console"].contains(norm)
             || text.trimmingCharacters(in: .whitespaces) == "$" || text.trimmingCharacters(in: .whitespaces) == "/terminal" {
             append(ChatMsg(fromBud: false, text: text, date: Date()))
+            VoiceLoop.shared.settle()
             openTerminalMode()
             return
         }
@@ -966,6 +1026,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             var m = ChatMsg(fromBud: false, text: "$ " + cmd, date: Date())
             m.mono = true
             append(m)
+            VoiceLoop.shared.settle()
             terminal(cmd)
             return
         }
@@ -973,21 +1034,23 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // Un outil demandé en toutes lettres passe par le même chemin que
         // la pilule : même confirmation, même bulle, mêmes expressions.
         if let tool = BudToolManager.shared.intent(for: text) {
+            VoiceLoop.shared.settle()
             runTool(tool.id)
             return
         }
+        if byVoice { VoiceLoop.shared.set(.thinking) }
         let answer = BudBrain.reply(to: text, actions: actions) { [weak self] late in
-            self?.append(ChatMsg(fromBud: true, text: late, date: Date()))
+            self?.budSays(late, queued: true)
         }
         // Une réponse vide : l'action a déjà parlé dans le fil.
-        if answer.isEmpty { return }
+        if answer.isEmpty { VoiceLoop.shared.settle(); return }
         // L'aveu d'incompréhension se reconnaît à sa première phrase, et
         // non au texte entier : elle est écrite une fois, au seul endroit
         // qui la produit, et comparer le début évite qu'un ajout d'exemple
         // à la fin fasse mentir le test.
         let lost = answer.hasPrefix(BudBrain.lostReply)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.append(ChatMsg(fromBud: true, text: answer, date: Date()))
+            self?.budSays(answer, lost: lost)
             self?.onSpoke?(!lost)
         }
         onStatus?("BUD réfléchit…")

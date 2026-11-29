@@ -33,7 +33,10 @@ final class BudVoice {
     static let shared = BudVoice()
 
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "fr_FR"))
-    private let engine = AVAudioEngine()
+    /// Le moteur audio n'existe que pendant une écoute : créé au début,
+    /// libéré à l'arrêt. Un AVAudioEngine gardé « au cas où » tient le
+    /// graphe audio et la prise du micro en mémoire toute la journée.
+    private var engine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var hardStop: Timer?
@@ -66,7 +69,28 @@ final class BudVoice {
     /// La phrase prononcée après le mot d'activation, une fois terminée.
     var onWakeCommand: ((String) -> Void)?
 
-    private init() {}
+    /// Vrai pendant que BUD parle : la veille « Hey Bud » est suspendue,
+    /// sinon le micro entendrait le haut-parleur.
+    private var wakeSuspended = false
+
+    private init() {
+        // Un micro branché ou débranché (casque USB, AirPods, écran) :
+        // l'état du bouton suit, et une écoute qui perd son entrée s'arrête
+        // proprement au lieu de tourner à vide.
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: .AVCaptureDeviceWasConnected, object: nil, queue: .main) { [weak self] _ in
+            self?.onState?()
+        }
+        nc.addObserver(forName: .AVCaptureDeviceWasDisconnected, object: nil, queue: .main) { [weak self] _ in
+            guard let s = self else { return }
+            if s.mode != .idle, AVCaptureDevice.default(for: .audio) == nil {
+                let wasDictation = s.mode == .dictation
+                s.stop(final: wasDictation)
+                s.onTrouble?("Le micro vient d'être débranché : écoute arrêtée.")
+            }
+            s.onState?()
+        }
+    }
 
     // ─────────────────────────────────────────────────────────
     //  Disponibilité
@@ -74,6 +98,25 @@ final class BudVoice {
 
     /// `nil` si la dictée est possible, sinon la raison, en clair.
     func unavailableReason() -> String? {
+        // Un Mac mini ou un Mac Pro n'a pas de micro intégré : sans entrée,
+        // le bouton se barre au lieu de promettre une écoute impossible.
+        guard AVCaptureDevice.default(for: .audio) != nil else {
+            return "Aucun micro détecté. Branchez un micro ou un casque, puis réessayez."
+        }
+        // Les refus déjà donnés se lisent sans rien demander : le bouton
+        // peut ainsi dire d'avance pourquoi il est barré.
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .denied, .restricted:
+            return "La reconnaissance vocale est refusée pour BUD. "
+                + "Réglages Système → Confidentialité et sécurité → Reconnaissance vocale."
+        default: break
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .denied, .restricted:
+            return "Le microphone est refusé pour BUD. "
+                + "Réglages Système → Confidentialité et sécurité → Microphone."
+        default: break
+        }
         guard let r = recognizer else {
             return "La reconnaissance du français n'est pas installée sur ce Mac."
         }
@@ -152,6 +195,8 @@ final class BudVoice {
         req.requiresOnDeviceRecognition = true
         request = req
 
+        let engine = self.engine ?? AVAudioEngine()
+        self.engine = engine
         let input = engine.inputNode
         let fmt = input.outputFormat(forBus: 0)
         // Sans entrée audio valable, `installTap` lève une exception
@@ -160,6 +205,7 @@ final class BudVoice {
         guard fmt.channelCount > 0, fmt.sampleRate > 0 else {
             onTrouble?("Aucune entrée audio utilisable. Vérifiez le microphone dans Réglages Système → Son.")
             request = nil
+            self.engine = nil
             return
         }
 
@@ -173,6 +219,7 @@ final class BudVoice {
         } catch {
             input.removeTap(onBus: 0)
             request = nil
+            self.engine = nil
             onTrouble?("Le moteur audio n'a pas démarré : \(error.localizedDescription)")
             return
         }
@@ -249,9 +296,9 @@ final class BudVoice {
         hardStop?.invalidate(); hardStop = nil
         silence?.invalidate();  silence = nil
         wakeRecycle?.invalidate(); wakeRecycle = nil
-        if engine.isRunning {
-            engine.stop()
-            engine.inputNode.removeTap(onBus: 0)
+        if let e = engine, e.isRunning {
+            e.stop()
+            e.inputNode.removeTap(onBus: 0)
         }
         request?.endAudio()
         task?.cancel()
@@ -263,6 +310,9 @@ final class BudVoice {
         let wasDictation = mode == .dictation
         guard mode != .idle else { return }
         teardown()
+        // Plus d'écoute : le moteur est rendu. Le prochain départ en recrée
+        // un, ce qui coûte quelques millisecondes et rien entre-temps.
+        engine = nil
         mode = .idle
         onState?()
 
@@ -273,7 +323,7 @@ final class BudVoice {
         // La dictée rend la main : si la veille était armée, elle reprend.
         if wasDictation && wakeArmed {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let s = self, s.wakeArmed, s.mode == .idle else { return }
+                guard let s = self, s.wakeArmed, !s.wakeSuspended, s.mode == .idle else { return }
                 s.begin(.wake)
             }
         }
@@ -318,7 +368,27 @@ final class BudVoice {
         if let why = unavailableReason() { onTrouble?(why); return }
         wakeArmed = true
         onState?()
-        if mode == .idle { begin(.wake) }
+        if mode == .idle && !wakeSuspended { begin(.wake) }
+    }
+
+    /// BUD va parler : la veille se tait. Une dictée en cours n'est pas
+    /// touchée — c'est vous qui avez la parole.
+    func suspendWake() {
+        guard !wakeSuspended else { return }
+        wakeSuspended = true
+        if mode == .wake { stop(final: false) }
+    }
+
+    /// BUD a fini : la veille reprend, si elle était armée.
+    func resumeWake() {
+        guard wakeSuspended else { return }
+        wakeSuspended = false
+        guard wakeArmed else { return }
+        // Un court délai : la fin de la phrase résonne encore dans la pièce.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let s = self, s.wakeArmed, !s.wakeSuspended, s.mode == .idle else { return }
+            s.begin(.wake)
+        }
     }
 
     func disarmWake() {
@@ -347,7 +417,7 @@ final class BudVoice {
         teardown()
         mode = .idle
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let s = self, s.wakeArmed, s.mode == .idle else { return }
+            guard let s = self, s.wakeArmed, !s.wakeSuspended, s.mode == .idle else { return }
             s.begin(.wake)
         }
     }
@@ -456,6 +526,16 @@ final class BudVoice {
 
 final class MicButton: NSView {
     var listening = false { didSet { listening ? startPulse() : stopPulse(); needsDisplay = true } }
+    /// La raison pour laquelle l'écoute est impossible (pas de micro,
+    /// autorisation refusée…), ou nil. Le bouton se barre et l'infobulle
+    /// la dit ; un clic l'écrit dans le fil, sans alerte bloquante.
+    var unavailable: String? {
+        didSet {
+            guard unavailable != oldValue else { return }
+            toolTip = unavailable ?? "Dicter (la reconnaissance se fait sur ce Mac)"
+            needsDisplay = true
+        }
+    }
     var onClick: (() -> Void)?
 
     private var t: CGFloat = 0
@@ -492,7 +572,8 @@ final class MicButton: NSView {
     override func draw(_ dirty: NSRect) {
         let b = bounds
         let c = NSPoint(x: b.midX, y: b.midY)
-        let col = listening ? dangerColor : (hover ? TH.text : TH.dim(0.55))
+        let off = unavailable != nil && !listening
+        let col = listening ? dangerColor : (off ? TH.dim(0.32) : (hover ? TH.text : TH.dim(0.55)))
 
         if listening {
             // Trois anneaux décalés d'un tiers de cycle, qui grandissent
@@ -512,7 +593,7 @@ final class MicButton: NSView {
         let disc = NSRect(x: c.x - 13, y: c.y - 13, width: 26, height: 26)
         TH.fill(listening ? 0.16 : (hover ? 0.12 : 0.07)).setFill()
         NSBezierPath(ovalIn: disc).fill()
-        drawSymbol(listening ? "waveform" : "mic.fill", center: c, size: 13,
+        drawSymbol(listening ? "waveform" : (off ? "mic.slash.fill" : "mic.fill"), center: c, size: 13,
                    weight: .semibold, color: col)
     }
 }

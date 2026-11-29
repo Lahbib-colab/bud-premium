@@ -345,7 +345,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSRemovableVolumesUsageDescription</key>
   <string>BUD affiche et éjecte vos disques externes.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>BUD écoute le microphone uniquement pendant que vous tenez la dictée ouverte, et la reconnaissance se fait sur votre Mac.</string>
+  <string>BUD n'ouvre le microphone que pendant une dictée, ou tant que vous laissez l'écoute « Hey Bud » activée. La reconnaissance se fait sur votre Mac : votre voix n'en sort pas.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>BUD transforme votre parole en texte sur l'appareil. Si ce Mac ne sait pas le faire hors ligne, BUD refuse la dictée plutôt que d'envoyer votre voix sur le réseau.</string>
   <key>NSLocalNetworkUsageDescription</key>

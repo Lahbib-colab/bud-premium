@@ -116,6 +116,11 @@ final class BudSprite {
     /// Habillage commun à toutes les instances, piloté par les réglages.
     static var style: BudStyle = .flat
 
+    /// L'ouverture de la bouche pendant que BUD parle, de 0 à 1. Contrairement
+    /// à la musique, ici le signal est réel : la synthèse vocale annonce
+    /// chaque mot prononcé (BudSpeaker), et le niveau retombe entre deux.
+    static var speechLevel: CGFloat = 0
+
     /// Pendant la lecture, BUD danse. Honnêteté : macOS n'expose aucun
     /// niveau audio en sortie sans capturer le flux, ce que BUD ne fait
     /// pas. Le rythme est donc régulier et synthétique — un signe de vie,
@@ -408,7 +413,7 @@ final class BudSprite {
         case .speaking:
             // Un léger balancement, de l'amplitude d'une conversation.
             // Le corps accompagne la bouche sans la concurrencer.
-            bounce = 0.10 + (sin(t * 7.4) + 1) / 2 * 0.14
+            bounce = 0.10 + (sin(t * 7.4) + 1) / 2 * 0.14 + BudSprite.speechLevel * 0.16
             tilt = sin(t * 2.6) * 2.2
             squash = 0.01 + breath * 0.012
         case .proud:
@@ -990,7 +995,9 @@ final class BudSprite {
         case .calm, .thinking, .speaking, .confused, .sad, .working:
             drawRoundEye(at: NSPoint(x: -eyeX, y: eyeY), r: eyeR, premium: premium, detail: detail)
             drawRoundEye(at: NSPoint(x: eyeX, y: eyeY), r: eyeR, premium: premium, detail: detail)
-            drawOMouth(size: s, y: -s * 0.125, w: s * 0.042, h: s * 0.056,
+            // En parlant, la bouche s'ouvre au rythme des mots prononcés.
+            let talk: CGFloat = m == .speaking ? 0.72 + BudSprite.speechLevel * 0.70 : 1
+            drawOMouth(size: s, y: -s * 0.125, w: s * 0.042, h: s * 0.056 * talk,
                        ink: ink, premium: premium)
 
         case .happy, .proud:

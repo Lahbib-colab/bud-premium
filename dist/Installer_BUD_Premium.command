@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.18 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.19 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -325,6 +325,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         MusicFeed.start()
 
         wireWakeWord()
+        wireSpeech()
 
         animTimer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.animate() }
         RunLoop.main.add(animTimer!, forMode: .common)
@@ -681,6 +682,74 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         if state.wakeWord { v.armWake() }
     }
 
+    // ═══════════════════════════════════════════════════════════
+    //  La voix de BUD (26.19)
+    //
+    //  Les réglages de la voix vivent dans BudSpeaker ; l'état les
+    //  garde d'un lancement à l'autre. La boucle de dialogue pilote
+    //  le visage : attentif pendant l'écoute, songeur pendant la
+    //  réflexion, la bouche qui suit les mots pendant la parole.
+    // ═══════════════════════════════════════════════════════════
+
+    private func wireSpeech() {
+        let sp = BudSpeaker.shared
+        sp.mode = VoiceReplyMode(rawValue: state.voiceMode) ?? .auto
+        sp.rateStep = state.voiceRate
+        NotificationCenter.default.addObserver(forName: .budVoiceSettingsChanged, object: nil, queue: nil) { [weak self] _ in
+            guard let s = self else { return }
+            s.state.voiceMode = sp.mode.rawValue
+            s.state.voiceRate = sp.rateStep
+            BudStore.shared.save(s.state)
+            s.toggleRows["voiceReplies"]?.setOn(sp.mode != .off)
+        }
+        var last = VoiceLoop.Phase.idle
+        VoiceLoop.shared.onPhase = { [weak self] p in
+            guard let s = self else { return }
+            switch p {
+            case .listening:
+                s.mood(.listening, 25)
+            case .thinking:
+                s.mood(.thinking, 12)
+                s.setStatus("BUD réfléchit…")
+            case .speaking(let confused):
+                // Une humeur longue, close par la fin réelle de la parole.
+                s.mood(confused ? .confused : .speaking, 90)
+            case .idle:
+                if case .speaking(let confused) = last {
+                    s.mood(confused ? .confused : .happy, confused ? 1.6 : 1.0)
+                } else {
+                    s.mood(.calm, 0.01)
+                }
+            }
+            last = p
+        }
+    }
+
+    /// Une phrase courte dite hors du chat (« Hey Bud » sur le courrier),
+    /// si la voix n'est pas coupée.
+    private func sayAloud(_ text: String) {
+        guard BudSpeaker.shared.shouldSpeak(voiceTurn: true) else { return }
+        BudSpeaker.shared.speak(text)
+    }
+
+    /// Les prévisions des trois jours qui suivent aujourd'hui.
+    static func forecastLine(_ r: WeatherReport) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.dateFormat = "EEEE"
+        let days = Array(r.days.dropFirst().prefix(3))
+        guard !days.isEmpty else { return WeatherService.shared.summary() }
+        var parts: [String] = []
+        for (i, d) in days.enumerated() {
+            let name = i == 0 ? "Demain" : f.string(from: d.date).capitalized
+            var line = name + " : " + WeatherCondition(code: d.code, isDay: true).label.lowercased()
+            line += ", \(Int(d.tmax.rounded()))° / \(Int(d.tmin.rounded()))°"
+            if d.rain >= 30 { line += ", pluie \(d.rain) %" }
+            parts.append(line)
+        }
+        return "Prévisions à \(r.place.name)\n" + parts.map { "• " + $0 }.joined(separator: "\n")
+    }
+
     private func handleWakeCommand(_ said: String) {
         let t = MailReader.fold(said)
         guard !t.isEmpty else { return }
@@ -697,6 +766,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             selectTab(tabMail)
             guard let m = mailPanel.findBySpokenName(who) else {
                 mood(.dizzy, 3)
+                sayAloud("Je ne trouve aucun message de \(who).")
                 coucou("Aucun message trouvé", "Rien de « \(who) » dans la boîte.", hold: 6)
                 setStatus("Aucun message de « \(who) » dans les messages relevés.")
                 return
@@ -704,6 +774,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             mood(.thinking, 4)
             mailPanel.composeReply(to: m) { [weak self] msg in self?.setStatus(msg) }
             coucou("Réponse préparée", m.shortSender, hold: 5)
+            sayAloud("Je prépare la réponse à \(m.shortSender).")
             return
         }
 
@@ -711,7 +782,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // répondra ou dira qu'il n'a pas compris.
         openPanel()
         selectTab(tabChat)
-        chatPanel.send(said)
+        chatPanel.send(said, byVoice: true)
     }
 
     /// Le nom visé : ce qui suit « de » ou « du », jusqu'à la fin.
@@ -1406,7 +1477,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             ("login", "Démarrage", "power"),
             ("mailWatch", "Veille courrier", "envelope.badge.fill"),
             ("alarmSound", "Son des alarmes", "alarm.fill"),
-            ("wake", "Écoute « Hey Bud »", "waveform")
+            ("wake", "Écoute « Hey Bud »", "waveform"),
+            ("voiceReplies", "Réponses vocales", "speaker.wave.2.fill")
         ]
         // Quatre colonnes et non trois : les treize interrupteurs tiennent
         // alors en quatre rangées au lieu de cinq, et la rangée gagnée
@@ -1791,6 +1863,135 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             }
             return "Sous-agents installés :\n"
                 + all.map { "• \($0.title) — \($0.detail)" }.joined(separator: "\n")
+        }
+        // ── Voix et intentions (26.19) ──
+        a.weatherForecast = { [weak self] late in
+            guard let s = self else { return "" }
+            let w = WeatherService.shared
+            if let r = w.report, Date().timeIntervalSince(r.fetchedAt) < 60 * 60 {
+                return Self.forecastLine(r)
+            }
+            let before = w.report?.fetchedAt
+            w.refresh(city: s.state.weatherCity, force: true)
+            var tries = 0
+            Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { tm in
+                tries += 1
+                if w.report?.fetchedAt != before || !w.trouble.isEmpty || tries > 40 {
+                    tm.invalidate()
+                    if let r = w.report, w.trouble.isEmpty { late(Self.forecastLine(r)) } else { late(w.summary()) }
+                }
+            }
+            return "Je regarde les prévisions pour \(s.state.weatherCity)…"
+        }
+        a.tasksReport = {
+            let items = ReminderStore.shared.items
+            guard !items.isEmpty else {
+                return "Aucune tâche ni rappel. Dites par exemple « ajoute une tâche : acheter du pain »."
+            }
+            let todo = items.filter { $0.status == .todo }
+            let doing = items.filter { $0.status == .doing }
+            let done = items.filter { $0.status == .done }
+            var txt = "\(todo.count) à faire, \(doing.count) en cours, \(done.count) terminée\(done.count > 1 ? "s" : "")."
+            let next = (doing + todo).prefix(4).map { r in
+                "• " + r.title + (r.status == .doing ? " (en cours)" : "") + (r.isAlarm ? " — \(r.whenLabel)" : "")
+            }
+            if !next.isEmpty { txt += "\n" + next.joined(separator: "\n") }
+            return txt
+        }
+        a.addTask = { [weak self] title in
+            guard let s = self else { return "" }
+            guard !title.isEmpty else {
+                return "Quel intitulé ? Dites par exemple « ajoute une tâche : appeler le garage »."
+            }
+            let r = ReminderStore.shared.addTask(title: title)
+            s.remindersPanel.refresh()
+            s.refreshReminderBadge()
+            return "Tâche ajoutée : « \(r.title) », à faire."
+        }
+        a.setTaskStatus = { [weak self] phrase, raw in
+            guard let s = self, let st = Reminder.Status(rawValue: raw) else { return "" }
+            // La tâche dont l'intitulé apparaît le plus longuement dans la
+            // phrase : « marque la tâche courses comme terminée » → « Courses ».
+            let said = " " + BudToolManager.normalize(phrase) + " "
+            let hit = ReminderStore.shared.items
+                .filter { !$0.title.isEmpty && said.contains(" " + BudToolManager.normalize($0.title) + " ") }
+                .max { $0.title.count < $1.title.count }
+            guard let r = hit else {
+                return "Je ne trouve pas cette tâche. Dites son intitulé, par exemple « marque la tâche courses comme terminée »."
+            }
+            ReminderStore.shared.setStatus(id: r.id, st)
+            s.remindersPanel.refresh()
+            s.refreshReminderBadge()
+            return "« \(r.title) » : \(st.title.lowercased())."
+        }
+        a.homeReport = {
+            let hub = SmartHomeHub.shared
+            guard !hub.bridges.isEmpty else {
+                return "Aucun pont domotique connecté. Onglet Maison → « Ajouter un pont » (TaHoma, Netatmo, Aqara)."
+            }
+            let devs = hub.devices
+            guard !devs.isEmpty else {
+                if let e = hub.errors.values.first { return "La maison ne répond pas : \(e)." }
+                hub.refresh()
+                return "Je n'ai encore lu aucun équipement : j'interroge la maison, redemandez dans un instant."
+            }
+            var parts: [String] = []
+            let shutters = devs.filter { $0.kind == .shutter }
+            if !shutters.isEmpty {
+                let open = shutters.filter { ($0.position ?? 0) > 0 }.count
+                parts.append("\(shutters.count) volet\(shutters.count > 1 ? "s" : "") (\(open) ouvert\(open > 1 ? "s" : ""))")
+            }
+            for t in devs.filter({ $0.kind == .thermostat }).prefix(3) {
+                var l = "\(t.room.isEmpty ? t.name : t.room) \(String(format: "%.1f", t.measured ?? 0))°"
+                if let sp = t.setpoint { l += " (consigne \(String(format: "%.1f", sp))°)" }
+                parts.append(l)
+            }
+            let plugs = devs.filter { $0.kind == .plug }
+            if !plugs.isEmpty {
+                let on = plugs.filter { $0.isOn == true }.count
+                parts.append("\(on) prise\(on > 1 ? "s" : "") allumée\(on > 1 ? "s" : "") sur \(plugs.count)")
+            }
+            let openings = devs.filter { $0.kind == .contact && $0.isOpen == true }
+            if !openings.isEmpty { parts.append("ouvert : " + openings.map { $0.name }.joined(separator: ", ")) }
+            var txt = "Maison : " + (parts.isEmpty ? "\(devs.count) équipements" : parts.joined(separator: ", ")) + "."
+            let scenes = hub.scenes.map { $0.title }
+            if !scenes.isEmpty { txt += "\nScènes : " + scenes.joined(separator: ", ") + "." }
+            if devs.contains(where: { $0.stale }) { txt += "\nCertaines valeurs datent du dernier relevé réussi." }
+            for (id, e) in hub.errors {
+                let name = hub.bridges.first { $0.id == id }?.name ?? id
+                txt += "\n⚠︎ \(name) : \(e)"
+            }
+            return txt
+        }
+        a.voiceMode = { which in
+            let sp = BudSpeaker.shared
+            if let w = which, let m = VoiceReplyMode(rawValue: w) {
+                sp.mode = m
+                switch m {
+                case .off:    return "Voix coupée : je réponds en texte seul."
+                case .auto:   return "Voix automatique : je vous réponds à voix haute quand vous me parlez."
+                case .always: return "Voix activée : je lis toutes mes réponses à voix haute."
+                }
+            }
+            return "Réponses vocales : \(sp.mode.title.lowercased()). Voix : \(sp.voiceLabel)."
+        }
+        a.voiceRate = { delta in
+            let sp = BudSpeaker.shared
+            let before = sp.rateStep
+            sp.rateStep += delta
+            if sp.rateStep == before { return delta > 0 ? "Je parle déjà au plus vite." : "Je parle déjà au plus lent." }
+            return delta > 0 ? "Je parle un peu plus vite." : "Je parle un peu plus lentement."
+        }
+        a.openSettings = { [weak self] in
+            guard let s = self else { return "" }
+            s.selectTab(s.tabSettings)
+            return "Voici les réglages."
+        }
+        a.uninstallApp = { [weak self] in
+            guard let s = self else { return "" }
+            s.selectTab(s.tabClean)
+            s.cleanPanel.chooseApp()
+            return "Choisissez l'application à désinstaller : je vous montrerai tout ce qui partira à la Corbeille avant d'agir."
         }
         chatPanel.actions = a
     }
@@ -2595,6 +2796,12 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             setStatus(state.wakeWord
                       ? "BUD écoute « Hey Bud ». Le micro reste ouvert, et cela consomme."
                       : "Écoute permanente arrêtée.")
+        case "voiceReplies":
+            // Allumé : la voix répond quand on lui parle (le mode « toujours »
+            // se choisit depuis la pastille du chat). Éteint : texte seul.
+            let sp = BudSpeaker.shared
+            sp.mode = sp.mode == .off ? .auto : .off
+            state.voiceMode = sp.mode.rawValue
         case "login": toggleLogin(); return
         default: break
         }
@@ -2644,7 +2851,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             "notify": state.notifyEnabled, "sound": state.soundEnabled,
             "login": FileManager.default.fileExists(atPath: agentURL.path),
             "mailWatch": state.mailWatch, "alarmSound": state.alarmSound,
-            "wake": state.wakeWord
+            "wake": state.wakeWord,
+            "voiceReplies": state.voiceMode != 0
         ]
         for (k, v) in map { toggleRows[k]?.setOn(v) }
         settingsHero?.set(trailing: accentPalette[state.accentIndex].0)
@@ -4464,6 +4672,23 @@ struct ChatActions {
     /// Lance la commande de la maison qui correspond à la phrase, ou rend
     /// `nil` si aucune ne correspond — la phrase suit alors son chemin.
     var home: (String, @escaping (String) -> Void) -> String? = { _, _ in nil }
+    // ── Voix et intentions (26.19) ──
+    /// Les prévisions des jours qui viennent.
+    var weatherForecast: (@escaping (String) -> Void) -> String = { _ in "" }
+    /// Les tâches par statut, et les prochaines.
+    var tasksReport: () -> String = { "" }
+    /// Une tâche sans alarme, à faire.
+    var addTask: (String) -> String = { _ in "" }
+    /// La phrase qui nomme la tâche, et le statut visé (Reminder.Status).
+    var setTaskStatus: (String, Int) -> String = { _, _ in "" }
+    /// L'état réel de la maison : équipements, scènes, ponts en échec.
+    var homeReport: () -> String = { "" }
+    /// Le mode de réponse vocale (VoiceReplyMode) ; nil : le dire.
+    var voiceMode: (Int?) -> String = { _ in "" }
+    /// Un cran de débit : +1 plus vif, −1 plus posé.
+    var voiceRate: (Int) -> String = { _ in "" }
+    var openSettings: () -> String = { "" }
+    var uninstallApp: () -> String = { "" }
 }
 
 enum BudBrain {
@@ -4522,11 +4747,11 @@ enum BudBrain {
         // nettement à la phrase la déclenche. « Bonjour » peut être une
         // scène, et doit alors l'emporter sur la salutation.
         if let r = actions.home(raw, late) { return r }
-        if has(t, ["meteo", "quel temps", "temps fait", "temps fera", "temps qu il fait",
-                   "pleut", "pleuvoir", "pluie", "parapluie", "va neiger", "il neige",
-                   "fait chaud", "fait froid", "fait il chaud", "fait il froid", "temperature dehors"]) {
-            return actions.weather(late)
-        }
+        // Puis les huit domaines du routeur (météo, focus, tâches, courrier,
+        // réglages, musique, maison, stockage) : chacun dit à quel point la
+        // phrase le concerne, le plus concerné répond. Ce qu'aucun ne
+        // réclame continue ci-dessous.
+        if let r = IntentRouter.shared.route(raw, actions: actions, late: late) { return r }
 
         if has(t, ["bonjour", "salut", "coucou", "hello", "bonsoir", "hey"]) {
             let g = timeGreeting()
@@ -4557,8 +4782,11 @@ enum BudBrain {
             • « lumière salon », « bonne nuit » — vos commandes Maison
             • « cherche la recette du pain perdu » — ouvre une recherche web
             • « 23 × 7 », « (120 + 80) / 4 », « 20 % de 480 » — je calcule
+            • « prévisions pour demain », « ajoute une tâche : acheter du pain »
+            • « qu'est-ce qui joue ? », « état de la maison »
+            • « coupe la voix », « active la voix », « parle plus lentement »
             Et le micro, à côté du champ : je transcris sur votre Mac, \
-            sans envoyer votre voix nulle part.
+            sans envoyer votre voix nulle part, et je peux vous répondre à voix haute.
             """
         }
         if has(t, ["heure", "quelle heure"]) {
@@ -4571,31 +4799,8 @@ enum BudBrain {
             return actions.giveTip()
         }
 
-        // ── Stockage et nettoyage ──
-        if has(t, ["ejecte", "ejecter", "demonte", "debranche"]) {
-            return actions.ejectAll()
-        }
-        if has(t, ["corbeille"]) && has(t, ["vide", "vider", "purge", "efface"]) {
-            actions.emptyTrash { msg in late("Corbeille vidée : \(msg)") }
-            return "Je vide la corbeille, un instant…"
-        }
-        if has(t, ["nettoie", "nettoyage", "residus", "fais du menage", "menage", "cache"]) {
-            return actions.runCleanup()
-        }
-        if has(t, ["espace", "place", "disque", "stockage", "plein", "libre", "go ", "ssd"]) {
-            return actions.storageReport()
-        }
         if has(t, ["cpu", "memoire", "ram", "processeur", "charge", "uptime", "veille"]) {
             return actions.vitalsReport()
-        }
-
-        // ── Focus ──
-        if has(t, ["focus", "concentration", "pomodoro", "minuteur"]) {
-            if has(t, ["arrete", "stop", "annule", "fini"]) { return actions.stopFocus() }
-            if has(t, ["lance", "demarre", "commence", "start", "mets"]) {
-                return actions.startFocus(firstNumber(in: t) ?? 0)
-            }
-            return actions.focusReport()
         }
 
         // ── Notes et snippets ──
@@ -4618,42 +4823,6 @@ enum BudBrain {
         }
         if has(t, ["dictee", "dicte", "capture", "ecrire vite"]) {
             return actions.openCapture()
-        }
-
-        // ── Courrier ──
-        if has(t, ["mail", "mail", "courrier", "message", "boite", "gmail", "inbox"]) {
-            if has(t, ["envoie", "envoyer", "ecris", "ecrire", "redige", "rediger"]) {
-                // « envoie un mail à paul@x.fr pour dire que je serai en retard »
-                var to = ""
-                for w in raw.split(whereSeparator: { " \n\t,;:".contains($0) }) where w.contains("@") {
-                    to = String(w).trimmingCharacters(in: CharacterSet(charactersIn: "<>«»\""))
-                    break
-                }
-                var body = ""
-                for marker in [" pour dire ", " pour lui dire ", " disant ", " avec ", " : "] {
-                    if let r = raw.range(of: marker) { body = String(raw[r.upperBound...]); break }
-                }
-                return actions.composeMail(to, body.isEmpty ? "" : String(body.prefix(60)), body)
-            }
-            return actions.mailReport()
-        }
-
-        // ── Rappels ──
-        if has(t, ["rappelle", "rappel", "alarme", "n'oublie pas", "pense a", "reveille"]) {
-            if has(t, ["mes rappels", "liste", "quels rappels", "prevu"]) { return actions.remindersReport() }
-            return actions.addReminder(raw)
-        }
-
-        // ── Musique ──
-        if has(t, ["musique", "chanson", "morceau", "joue", "pause", "volume",
-                   "suivant", "precedent", "lecture", "aleatoire"]) {
-            if has(t, ["aleatoire", "shuffle"]) { return actions.music("shuffle") }
-            if has(t, ["suivant", "next", "passe"]) { return actions.music("next") }
-            if has(t, ["precedent", "retour", "avant"]) { return actions.music("prev") }
-            if has(t, ["monte", "plus fort", "augmente"]) { return actions.music("up") }
-            if has(t, ["baisse", "moins fort", "diminue"]) { return actions.music("down") }
-            if has(t, ["joue", "pause", "lance", "arrete", "stop", "reprend"]) { return actions.music("play") }
-            return actions.music("status")
         }
 
         // ── Agents ──
@@ -4685,17 +4854,6 @@ enum BudBrain {
         }
         if has(t, ["eteins l ecran", "veille ecran", "coupe l ecran", "endors l ecran"]) {
             return actions.sleepDisplay()
-        }
-
-        // ── Apparence ──
-        if has(t, ["mode sombre", "passe en sombre", "theme sombre", "nuit"]) {
-            return actions.setAppearance("dark")
-        }
-        if has(t, ["mode clair", "passe en clair", "theme clair", "jour"]) {
-            return actions.setAppearance("light")
-        }
-        if has(t, ["apparence", "clair sombre", "bascule le theme"]) {
-            return actions.setAppearance("toggle")
         }
 
         // ── Capture ──
@@ -4743,11 +4901,6 @@ enum BudBrain {
             actions.runAgent("mail-actions", [:]) { late($0) }
             return "Je regarde ce qui attend une réponse…"
         }
-        if has(t, ["range", "trie"]) && has(t, ["telechargement", "download"]) {
-            let apply = has(t, ["applique", "vraiment", "fais le", "confirme"])
-            actions.runAgent("tidy-downloads", apply ? ["apply": "yes"] : [:]) { late($0) }
-            return apply ? "Je range…" : "Je regarde ce qu'il y aurait à ranger…"
-        }
         if has(t, ["veille", "verifie mon mac", "etat du mac"]) {
             actions.runAgent("watch-local", [:]) { late($0) }
             return "Je fais le tour…"
@@ -4764,10 +4917,7 @@ enum BudBrain {
         //  calcul.
         if let r = Calc.answer(raw) { return r }
 
-        return lostReply + """
-         Essaie par exemple « combien d'espace me reste-t-il ? », \
-        « vide la corbeille », « lance un focus de 25 minutes » ou « que sais-tu faire ? ».
-        """
+        return IntentRouter.fallback()
     }
 }
 
@@ -5127,6 +5277,12 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     /// Le mode Terminal : chaque ligne envoyée est une commande.
     private(set) var terminalMode = false
     private var terminalChip: GlassButton!
+    /// La pilule de la voix : texte seul, voix quand je parle, voix toujours.
+    private var voiceChip: GlassButton!
+    /// Jusqu'à quand les réponses de BUD sont lues à voix haute : la durée
+    /// d'un tour de parole, réponses tardives comprises (relevé météo,
+    /// sous-agent). Nil : le tour en cours est en texte seul.
+    private var speakUntil: Date?
 
     var actions = ChatActions()
     var onStatus: ((String) -> Void)?
@@ -5188,6 +5344,22 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         addSubview(quick)
         chips.append(quick)
 
+        // La voix, à droite de la rangée : une pastille-icône qui dit l'état
+        // (muet, auto, toujours) et ouvre ses réglages. Une icône seule
+        // plutôt qu'un libellé : la rangée ne doit plus jamais déborder.
+        voiceChip = GlassButton(frame: NSRect(x: W - 34, y: 62, width: 34, height: 32),
+                                title: "", icon: BudSpeaker.shared.mode.icon, compact: true)
+        voiceChip.onClick = { [weak self] b in self?.showVoiceMenu(from: b) }
+        addSubview(voiceChip)
+        chips.append(voiceChip)
+        if quick.frame.maxX > voiceChip.frame.minX - 8 {
+            quick.frame.size.width = max(32, voiceChip.frame.minX - 8 - quick.frame.minX)
+        }
+        refreshVoiceChip()
+        NotificationCenter.default.addObserver(forName: .budVoiceSettingsChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshVoiceChip()
+        }
+
         input = NSTextField(frame: NSRect(x: 0, y: 6, width: W - 158, height: 44))
         input.placeholderString = "Écrivez à BUD, ou dictez…"
         input.font = NSFont.systemFont(ofSize: 13)
@@ -5221,22 +5393,107 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         v.onFinal = { [weak self] t in
             guard let s = self else { return }
             s.input.stringValue = ""
-            s.send(t)
+            s.send(t, byVoice: true)
         }
         v.onTrouble = { [weak self] why in
-            self?.append(ChatMsg(fromBud: true, text: why, date: Date()))
+            guard let s = self else { return }
+            // Une bulle, jamais une alerte : l'écoute se ferme, le chat reste
+            // utilisable au clavier, et le micro barré dit pourquoi.
+            var m = ChatMsg(fromBud: true, text: why, date: Date())
+            m.tool = ToolBubble(icon: "mic.slash.fill", tint: warnColor, phase: .failed)
+            s.append(m)
+            s.mic.unavailable = v.unavailableReason()
+            VoiceLoop.shared.settle()
         }
         v.onState = { [weak self] in
             guard let s = self else { return }
             s.mic.listening = v.listening
+            s.mic.unavailable = v.listening ? nil : v.unavailableReason()
+            if v.listening { VoiceLoop.shared.set(.listening) }
+            else if VoiceLoop.shared.phase == .listening { VoiceLoop.shared.set(.idle) }
             s.onStatus?(v.listening ? "BUD écoute…" : "")
         }
+        mic.unavailable = v.unavailableReason()
     }
 
     private func toggleDictation() {
+        // Reprendre la parole coupe BUD : on n'attend pas qu'il ait fini sa
+        // phrase pour lui répondre, et le micro n'entend pas le haut-parleur.
+        if BudSpeaker.shared.speaking { BudSpeaker.shared.stop() }
         if !BudVoice.shared.listening { window?.makeFirstResponder(input) }
         BudVoice.shared.toggle()
     }
+
+    // ═══════════ La voix de BUD ═══════════
+
+    /// L'icône et l'infobulle suivent le mode ; « toujours » s'allume.
+    func refreshVoiceChip() {
+        guard let c = voiceChip else { return }
+        let m = BudSpeaker.shared.mode
+        c.iconName = m.icon
+        c.selected = m == .always
+        c.toolTip = "Réponses vocales : \(m.title.lowercased()) · voix \(BudSpeaker.shared.voiceLabel)"
+    }
+
+    private func showVoiceMenu(from b: NSView) {
+        let sp = BudSpeaker.shared
+        let menu = NSMenu()
+        func item(_ title: String, _ icon: String?, on: Bool = false, _ act: @escaping () -> Void) {
+            let t = MenuTarget(act)
+            let i = NSMenuItem(title: title, action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+            i.target = t
+            i.representedObject = t
+            if let ic = icon { i.image = NSImage(systemSymbolName: ic, accessibilityDescription: nil) }
+            i.state = on ? .on : .off
+            menu.addItem(i)
+        }
+        for m in VoiceReplyMode.allCases {
+            item(m.title, m.icon, on: sp.mode == m) { sp.mode = m }
+        }
+        menu.addItem(.separator())
+        item("Parler plus lentement", "tortoise.fill") { sp.rateStep -= 1 }
+        item("Parler plus vite", "hare.fill") { sp.rateStep += 1 }
+        item("Écouter un exemple", "play.circle.fill") {
+            let old = sp.mode
+            if old == .off { sp.mode = .auto }
+            sp.speak("Bonjour, je suis BUD. Voici ma voix, à ce débit.")
+            if old == .off { sp.mode = old }
+        }
+        menu.addItem(.separator())
+        let info = NSMenuItem(title: "Voix : \(sp.voiceLabel)", action: nil, keyEquivalent: "")
+        info.isEnabled = false
+        menu.addItem(info)
+        if sp.voiceIsBasic {
+            let tip = NSMenuItem(title: "Voix plus naturelle : Réglages Système → Accessibilité → Contenu énoncé",
+                                 action: nil, keyEquivalent: "")
+            tip.isEnabled = false
+            menu.addItem(tip)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
+    }
+
+    /// Une réponse de BUD : écrite dans le fil, et lue si le tour est vocal.
+    /// `queued` : la suite d'une réponse déjà en cours de lecture.
+    private func budSays(_ text: String, lost: Bool = false, queued: Bool = false) {
+        var m = ChatMsg(fromBud: true, text: text, date: Date())
+        if lost {
+            // Le repli propose des actions utiles, en boutons.
+            m.actions = IntentRouter.fallbackActions.map { pair in
+                ChatAction(title: pair.0, icon: pair.1) { [weak self] in self?.send(pair.0) }
+            }
+        }
+        append(m)
+        if let until = speakUntil, until > Date(), BudSpeaker.shared.mode != .off {
+            VoiceLoop.shared.confusedTone = lost
+            BudSpeaker.shared.speak(text, interrupt: !queued)
+        } else {
+            VoiceLoop.shared.settle()
+        }
+    }
+
+    /// Les mots qui font taire BUD pendant qu'il parle, sans autre effet.
+    private static let hush: Set<String> = ["stop", "chut", "silence", "tais toi", "arrete", "ca suffit",
+                                            "stop bud", "merci c est bon", "c est bon"]
 
     /// Ouvre la dictée de l'extérieur — raccourci clavier, menu.
     func startDictation() {
@@ -5330,13 +5587,24 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         return false
     }
 
-    func send(_ text: String) {
+    func send(_ text: String, byVoice: Bool = false) {
         // « terminal », « ouvre le terminal », « $ » seul : le mode Terminal.
         let norm = BudToolManager.normalize(text)
+        // « Stop », « chut » pendant que BUD parle : il se tait, c'est tout.
+        if BudSpeaker.shared.speaking, Self.hush.contains(norm) {
+            BudSpeaker.shared.stop()
+            VoiceLoop.shared.settle()
+            onStatus?("BUD se tait")
+            return
+        }
+        // Une nouvelle demande coupe la lecture de la précédente.
+        BudSpeaker.shared.stop()
+        speakUntil = BudSpeaker.shared.shouldSpeak(voiceTurn: byVoice) ? Date().addingTimeInterval(45) : nil
         if ["terminal", "ouvre le terminal", "ouvrir le terminal", "lance le terminal", "mode terminal",
             "affiche le terminal", "/terminal", "/sh", "$", "shell", "console", "ouvre la console"].contains(norm)
             || text.trimmingCharacters(in: .whitespaces) == "$" || text.trimmingCharacters(in: .whitespaces) == "/terminal" {
             append(ChatMsg(fromBud: false, text: text, date: Date()))
+            VoiceLoop.shared.settle()
             openTerminalMode()
             return
         }
@@ -5345,6 +5613,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             var m = ChatMsg(fromBud: false, text: "$ " + cmd, date: Date())
             m.mono = true
             append(m)
+            VoiceLoop.shared.settle()
             terminal(cmd)
             return
         }
@@ -5352,21 +5621,23 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // Un outil demandé en toutes lettres passe par le même chemin que
         // la pilule : même confirmation, même bulle, mêmes expressions.
         if let tool = BudToolManager.shared.intent(for: text) {
+            VoiceLoop.shared.settle()
             runTool(tool.id)
             return
         }
+        if byVoice { VoiceLoop.shared.set(.thinking) }
         let answer = BudBrain.reply(to: text, actions: actions) { [weak self] late in
-            self?.append(ChatMsg(fromBud: true, text: late, date: Date()))
+            self?.budSays(late, queued: true)
         }
         // Une réponse vide : l'action a déjà parlé dans le fil.
-        if answer.isEmpty { return }
+        if answer.isEmpty { VoiceLoop.shared.settle(); return }
         // L'aveu d'incompréhension se reconnaît à sa première phrase, et
         // non au texte entier : elle est écrite une fois, au seul endroit
         // qui la produit, et comparer le début évite qu'un ajout d'exemple
         // à la fin fasse mentir le test.
         let lost = answer.hasPrefix(BudBrain.lostReply)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.append(ChatMsg(fromBud: true, text: answer, date: Date()))
+            self?.budSays(answer, lost: lost)
             self?.onSpoke?(!lost)
         }
         onStatus?("BUD réfléchit…")
@@ -6940,6 +7211,11 @@ struct BudState: Codable {
     //  ce qui manque retombe sur le raccourci d'usine.
     var shortcuts: [String: String] = [:]
     var voiceEnabled: Bool = true     // dictée accessible depuis le chat
+    /// Réponses vocales (26.19) : 0 texte seul · 1 voix quand on parle à
+    /// BUD · 2 voix pour toutes les réponses.
+    var voiceMode: Int = 1
+    /// Débit de la voix, en crans de −2 à +2.
+    var voiceRate: Int = 0
     /// Les quatre pastilles de l'aperçu, par clé. Vide = celles d'usine.
     var previewChips: [String] = []
 
@@ -6991,6 +7267,8 @@ struct BudState: Codable {
         budSkin = try c.decodeIfPresent(Int.self, forKey: .budSkin) ?? z.budSkin
         shortcuts = try c.decodeIfPresent([String: String].self, forKey: .shortcuts) ?? z.shortcuts
         voiceEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceEnabled) ?? z.voiceEnabled
+        voiceMode = try c.decodeIfPresent(Int.self, forKey: .voiceMode) ?? z.voiceMode
+        voiceRate = try c.decodeIfPresent(Int.self, forKey: .voiceRate) ?? z.voiceRate
         previewChips = try c.decodeIfPresent([String].self, forKey: .previewChips) ?? z.previewChips
         sawLogoSkin = try c.decodeIfPresent(Bool.self, forKey: .sawLogoSkin) ?? false
         // L'écoute « Hey Bud » n'était jamais relue depuis la 24.5 :
@@ -7513,7 +7791,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.18"
+let budVersion = "26.19"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -8206,6 +8484,11 @@ final class BudSprite {
     /// Habillage commun à toutes les instances, piloté par les réglages.
     static var style: BudStyle = .flat
 
+    /// L'ouverture de la bouche pendant que BUD parle, de 0 à 1. Contrairement
+    /// à la musique, ici le signal est réel : la synthèse vocale annonce
+    /// chaque mot prononcé (BudSpeaker), et le niveau retombe entre deux.
+    static var speechLevel: CGFloat = 0
+
     /// Pendant la lecture, BUD danse. Honnêteté : macOS n'expose aucun
     /// niveau audio en sortie sans capturer le flux, ce que BUD ne fait
     /// pas. Le rythme est donc régulier et synthétique — un signe de vie,
@@ -8498,7 +8781,7 @@ final class BudSprite {
         case .speaking:
             // Un léger balancement, de l'amplitude d'une conversation.
             // Le corps accompagne la bouche sans la concurrencer.
-            bounce = 0.10 + (sin(t * 7.4) + 1) / 2 * 0.14
+            bounce = 0.10 + (sin(t * 7.4) + 1) / 2 * 0.14 + BudSprite.speechLevel * 0.16
             tilt = sin(t * 2.6) * 2.2
             squash = 0.01 + breath * 0.012
         case .proud:
@@ -9080,7 +9363,9 @@ final class BudSprite {
         case .calm, .thinking, .speaking, .confused, .sad, .working:
             drawRoundEye(at: NSPoint(x: -eyeX, y: eyeY), r: eyeR, premium: premium, detail: detail)
             drawRoundEye(at: NSPoint(x: eyeX, y: eyeY), r: eyeR, premium: premium, detail: detail)
-            drawOMouth(size: s, y: -s * 0.125, w: s * 0.042, h: s * 0.056,
+            // En parlant, la bouche s'ouvre au rythme des mots prononcés.
+            let talk: CGFloat = m == .speaking ? 0.72 + BudSprite.speechLevel * 0.70 : 1
+            drawOMouth(size: s, y: -s * 0.125, w: s * 0.042, h: s * 0.056 * talk,
                        ink: ink, premium: premium)
 
         case .happy, .proud:
@@ -16186,6 +16471,419 @@ final class HouseVolumeView: NSView {
 }
 EOF_BUDHOUSED_SWIFT
 
+cat << 'EOF_BUDINTENTS_SWIFT' > "$SRC_DIR/BudIntents.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  Le routeur d'intentions
+//
+//  Une phrase — tapée ou dite — est d'abord classée dans un
+//  domaine (météo, tâches, courrier, musique, maison, stockage,
+//  réglages, focus), puis confiée au gestionnaire de ce domaine,
+//  qui choisit l'action précise et rend la réponse en français.
+//
+//  Pourquoi un score et non une chaîne de « si » : dans une
+//  chaîne, c'est l'ordre qui décide, et « rappelle-moi de
+//  répondre au message de Paul » partait au courrier parce que
+//  le bloc courrier venait avant celui des rappels. Ici chaque
+//  domaine dit à quel point la phrase le concerne :
+//
+//      1,0   une tournure propre au domaine (« quel temps »)
+//      0,8   un mot du domaine (« pluie », « volet »)
+//      0,5   un indice faible (« place », « libre »)
+//
+//  Le meilleur score l'emporte, à égalité le premier inscrit.
+//  En dessous de 0,5, personne ne réclame la phrase : elle suit
+//  son chemin dans BudBrain (salutations, calcul, outils,
+//  sous-agents) et finit, au besoin, sur une réponse de repli
+//  qui propose des actions utiles.
+//
+//  Ajouter un domaine : écrire un type conforme à IntentHandler
+//  et l'inscrire avec `IntentRouter.shared.register(_:)`. Rien
+//  d'autre à toucher.
+//
+//  Tout est local : aucune phrase ne quitte la machine.
+// ═══════════════════════════════════════════════════════════
+
+enum IntentDomain: String, CaseIterable {
+    case weather, focus, tasks, mail, settings, music, home, storage
+}
+
+/// Une phrase, prête à être reconnue.
+struct Utterance {
+    let raw: String
+    /// Minuscules, sans accents, ponctuation et apostrophes remplacées par
+    /// des espaces : « Rappelle-moi d'appeler » → « rappelle moi d appeler ».
+    let norm: String
+    private let padded: String
+
+    init(_ raw: String) {
+        self.raw = raw
+        norm = BudToolManager.normalize(raw)
+        padded = " " + norm + " "
+    }
+
+    /// Un radical apparaît n'importe où : « telechargement » attrape aussi
+    /// le pluriel. Réservé aux radicaux assez longs pour ne rien attraper
+    /// d'autre.
+    func has(_ stems: [String]) -> Bool { stems.contains { norm.contains($0) } }
+
+    /// Un mot ou une expression apparaît entier : « prise » sans attraper
+    /// « surprise », « jour » sans attraper « bonjour ».
+    func hasWord(_ words: [String]) -> Bool { words.contains { padded.contains(" " + $0 + " ") } }
+
+    /// Le premier nombre entier de la phrase.
+    var number: Int? { norm.split(separator: " ").compactMap { Int($0) }.first }
+}
+
+struct IntentContext {
+    let actions: ChatActions
+    /// Pour une réponse qui arrive plus tard (relevé météo, sous-agent…).
+    let late: (String) -> Void
+}
+
+protocol IntentHandler {
+    var domain: IntentDomain { get }
+    /// 0 : pas concerné ; 1 : c'est clairement pour moi.
+    func score(_ u: Utterance) -> Double
+    /// La réponse, ou nil pour laisser la phrase poursuivre son chemin.
+    func handle(_ u: Utterance, _ ctx: IntentContext) -> String?
+}
+
+/// Le barème commun : tournures propres, mots du domaine, indices faibles.
+private func grade(_ u: Utterance, strong: [String] = [], normal: [String] = [], weak: [String] = [],
+                   strongWords: [String] = [], normalWords: [String] = [], weakWords: [String] = []) -> Double {
+    if u.has(strong) || u.hasWord(strongWords) { return 1.0 }
+    if u.has(normal) || u.hasWord(normalWords) { return 0.8 }
+    if u.has(weak) || u.hasWord(weakWords) { return 0.5 }
+    return 0
+}
+
+final class IntentRouter {
+
+    static let shared = IntentRouter()
+
+    /// L'ordre d'inscription départage les égalités.
+    private(set) var handlers: [IntentHandler] = [
+        WeatherIntent(), FocusIntent(), TasksIntent(), MailIntent(),
+        SettingsIntent(), MusicIntent(), HomeIntent(), StorageIntent()
+    ]
+
+    static let threshold = 0.5
+
+    func register(_ h: IntentHandler) { handlers.append(h) }
+
+    /// Le gestionnaire qui réclame la phrase, avec son score.
+    func classify(_ u: Utterance) -> (handler: IntentHandler, score: Double)? {
+        var best: (handler: IntentHandler, score: Double)?
+        for h in handlers {
+            let s = h.score(u)
+            if s >= Self.threshold && s > (best?.score ?? 0) { best = (h, s) }
+        }
+        return best
+    }
+
+    /// Le domaine reconnu, sans rien exécuter.
+    func domain(of raw: String) -> IntentDomain? { classify(Utterance(raw))?.handler.domain }
+
+    /// Classe et traite. nil : aucun domaine ne réclame la phrase.
+    func route(_ raw: String, actions: ChatActions, late: @escaping (String) -> Void) -> String? {
+        let u = Utterance(raw)
+        guard !u.norm.isEmpty, let best = classify(u) else { return nil }
+        return best.handler.handle(u, IntentContext(actions: actions, late: late))
+    }
+
+    /// Le repli : bref, et tourné vers ce que BUD sait vraiment faire.
+    static func fallback() -> String {
+        BudBrain.lostReply + " Je peux vous donner la météo, vos mails non lus ou vos tâches, "
+            + "piloter la musique ou la maison, regarder l'espace disque ou lancer un focus. "
+            + "Choisissez ci-dessous, ou demandez « que sais-tu faire ? »."
+    }
+
+    /// Les boutons qui accompagnent le repli : la phrase à envoyer, son icône.
+    static let fallbackActions: [(String, String)] = [
+        ("Météo", "cloud.sun.fill"),
+        ("Mes mails", "envelope.fill"),
+        ("Mes tâches", "checklist"),
+        ("Que sais-tu faire ?", "questionmark.circle")
+    ]
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Météo — temps actuel et prévisions
+// ═══════════════════════════════════════════════════════════
+
+struct WeatherIntent: IntentHandler {
+    let domain = IntentDomain.weather
+
+    func score(_ u: Utterance) -> Double {
+        grade(u, strong: ["meteo", "quel temps", "temps fait", "temps fera", "temps qu il fait",
+                          "temps va t il faire", "previsions", "prevision meteo", "temperature dehors",
+                          "temperature exterieure"],
+              normal: ["pleut", "pleuvoir", "parapluie", "va neiger", "il neige", "fait chaud", "fait froid",
+                       "fait il chaud", "fait il froid", "orage"],
+              weak: ["temperature"],
+              normalWords: ["pluie", "neige", "soleil", "vent"])
+    }
+
+    func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
+        let ahead = u.has(["demain", "prevision", "semaine", "week end", "weekend", "jours", "ce soir"])
+        return ahead ? ctx.actions.weatherForecast(ctx.late) : ctx.actions.weather(ctx.late)
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Focus — lancer, arrêter, où en est-on
+// ═══════════════════════════════════════════════════════════
+
+struct FocusIntent: IntentHandler {
+    let domain = IntentDomain.focus
+
+    func score(_ u: Utterance) -> Double {
+        grade(u, strong: ["focus", "pomodoro", "concentration"], normal: ["minuteur"])
+    }
+
+    func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
+        let a = ctx.actions
+        if u.has(["arrete", "stop", "annule", "fini", "termine", "desactive", "coupe"]) { return a.stopFocus() }
+        if u.has(["lance", "demarre", "commence", "start", "mets", "active"]) || u.hasWord(["go"]) {
+            return a.startFocus(u.number ?? 0)
+        }
+        return a.focusReport()
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Tâches et rappels — liste, ajout, statut
+// ═══════════════════════════════════════════════════════════
+
+struct TasksIntent: IntentHandler {
+    let domain = IntentDomain.tasks
+
+    private static let taskWords = ["tache", "taches", "todo"]
+
+    func score(_ u: Utterance) -> Double {
+        // « note : rappeler le dentiste » est une note, pas un rappel daté.
+        if u.norm.hasPrefix("note") || u.has(["ajoute une note", "retiens", "souviens toi"]) { return 0 }
+        return grade(u, strong: ["mes rappels", "mes taches", "liste des taches", "ajoute une tache", "nouvelle tache",
+                                 "rappelle moi", "n oublie pas", "ou en sont mes taches", "quels rappels"],
+                     normal: ["alarme", "pense a ", "reveille moi", "to do"],
+                     strongWords: Self.taskWords,
+                     normalWords: ["rappel", "rappels", "rappelle"])
+    }
+
+    func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
+        let a = ctx.actions
+        if u.hasWord(Self.taskWords) || u.has(["to do"]) {
+            // « marque la tâche courses comme terminée », « je commence la tâche rapport »
+            if (u.hasWord(["marque", "passe", "mets"]) && u.has(["termine", "fini", "faite", "fait", "accompli"]))
+                || u.has(["j ai fini", "j ai termine"]) {
+                return a.setTaskStatus(u.raw, Reminder.Status.done.rawValue)
+            }
+            if (u.hasWord(["passe", "mets", "marque"]) && u.has(["en cours"])) || u.hasWord(["commence", "demarre"]) {
+                return a.setTaskStatus(u.raw, Reminder.Status.doing.rawValue)
+            }
+            if u.has(["ajoute", "nouvelle", "cree", "note", "mets"]) {
+                return a.addTask(Self.title(after: ["tâche", "tache", "todo", "to do"], in: u.raw))
+            }
+            return a.tasksReport()
+        }
+        if u.has(["mes rappels", "liste", "quels rappels", "prevu", "combien"]) { return a.remindersReport() }
+        if u.has(["rappelle", "rappel", "alarme", "n oublie pas", "pense a ", "reveille"]) {
+            return a.addReminder(u.raw)
+        }
+        return a.tasksReport()
+    }
+
+    /// L'intitulé : ce qui suit le mot « tâche », sans la ponctuation.
+    static func title(after markers: [String], in raw: String) -> String {
+        for m in markers {
+            if let r = raw.range(of: m, options: [.caseInsensitive, .diacriticInsensitive]) {
+                return String(raw[r.upperBound...])
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " :,;-–—«»\"'.!?").union(.whitespacesAndNewlines))
+            }
+        }
+        return ""
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Courrier — non lus, résumé, écrire
+// ═══════════════════════════════════════════════════════════
+
+struct MailIntent: IntentHandler {
+    let domain = IntentDomain.mail
+
+    static let mailWords = ["mail", "mails", "email", "emails", "e mail", "courrier", "courriers",
+                            "courriel", "courriels", "gmail", "inbox", "boite"]
+
+    func score(_ u: Utterance) -> Double {
+        grade(u, strong: ["mes mails", "mes messages", "mes courriels", "boite de reception", "non lus", "non lu",
+                          "nouveaux mails", "envoie un mail", "ecris un mail", "resume mes mails"],
+              normalWords: Self.mailWords,
+              weakWords: ["message", "messages"])
+    }
+
+    func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
+        let raw = u.raw
+        if u.has(["envoie", "envoyer", "ecris", "ecrire", "redige", "rediger"]) {
+            // « envoie un mail à paul@x.fr pour dire que je serai en retard »
+            var to = ""
+            for w in raw.split(whereSeparator: { " \n\t,;:".contains($0) }) where w.contains("@") {
+                to = String(w).trimmingCharacters(in: CharacterSet(charactersIn: "<>«»\""))
+                break
+            }
+            var body = ""
+            for marker in [" pour dire ", " pour lui dire ", " disant ", " avec ", " : "] {
+                if let r = raw.range(of: marker) { body = String(raw[r.upperBound...]); break }
+            }
+            return ctx.actions.composeMail(to, body.isEmpty ? "" : String(body.prefix(60)), body)
+        }
+        return ctx.actions.mailReport()
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Réglages — voix, débit, apparence
+// ═══════════════════════════════════════════════════════════
+
+struct SettingsIntent: IntentHandler {
+    let domain = IntentDomain.settings
+
+    private static let voiceOff = ["coupe la voix", "desactive la voix", "mode texte", "texte seul", "sans la voix",
+                                   "arrete de parler", "tais toi", "ne parle plus", "mets la voix en sourdine"]
+    private static let voiceAuto = ["voix automatique", "voix auto", "seulement quand je parle",
+                                    "uniquement quand je parle"]
+    private static let voiceOn = ["active la voix", "reponds a voix haute", "reponds moi a voix haute", "parle moi",
+                                  "mode vocal", "lis tes reponses", "voix pour tout", "remets la voix"]
+    private static let faster = ["parle plus vite", "plus vite", "accelere", "moins lentement"]
+    private static let slower = ["parle plus lentement", "plus lentement", "moins vite", "ralentis", "parle moins vite"]
+    private static let dark = ["mode sombre", "passe en sombre", "theme sombre", "mode nuit"]
+    private static let light = ["mode clair", "passe en clair", "theme clair", "mode jour"]
+    private static let toggle = ["apparence", "bascule le theme", "change le theme", "clair sombre"]
+
+    func score(_ u: Utterance) -> Double {
+        let speed = (u.has(Self.faster) || u.has(Self.slower)) && u.hasWord(["parle", "voix", "lis", "debit"])
+        if speed { return 1.0 }
+        return grade(u, strong: Self.voiceOff + Self.voiceAuto + Self.voiceOn + Self.dark + Self.light + Self.toggle
+                        + ["quelle voix", "reglages", "preferences", "parle plus", "parle moins"],
+                     normalWords: ["voix"])
+    }
+
+    func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
+        let a = ctx.actions
+        if u.has(Self.voiceOff) { return a.voiceMode(VoiceReplyMode.off.rawValue) }
+        if u.has(Self.voiceAuto) { return a.voiceMode(VoiceReplyMode.auto.rawValue) }
+        if u.has(Self.voiceOn) { return a.voiceMode(VoiceReplyMode.always.rawValue) }
+        if u.has(Self.slower) { return a.voiceRate(-1) }
+        if u.has(Self.faster) { return a.voiceRate(1) }
+        if u.has(Self.dark) { return a.setAppearance("dark") }
+        if u.has(Self.light) { return a.setAppearance("light") }
+        if u.has(Self.toggle) { return a.setAppearance("toggle") }
+        if u.has(["reglages", "preferences"]) { return a.openSettings() }
+        return a.voiceMode(nil)
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Musique — lecture, pause, suivante, ce qui joue
+// ═══════════════════════════════════════════════════════════
+
+struct MusicIntent: IntentHandler {
+    let domain = IntentDomain.music
+
+    private static let nowPlaying = ["qu est ce qui joue", "quel morceau", "quelle chanson", "titre en cours",
+                                     "ce morceau", "cette chanson", "on ecoute quoi", "c est quoi ce titre"]
+
+    func score(_ u: Utterance) -> Double {
+        grade(u, strong: Self.nowPlaying + ["musique", "morceau suivant", "chanson suivante", "morceau precedent",
+                                            "lecture aleatoire", "playlist"],
+              normal: ["chanson", "morceau", "volume", "aleatoire", "shuffle"],
+              normalWords: ["suivant", "precedent"],
+              weakWords: ["joue", "pause", "reprends", "reprend", "lecture"])
+    }
+
+    func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
+        let m = ctx.actions.music
+        if u.has(Self.nowPlaying) { return m("status") }
+        if u.has(["aleatoire", "shuffle"]) { return m("shuffle") }
+        if u.hasWord(["suivant", "suivante", "next", "passe"]) { return m("next") }
+        if u.hasWord(["precedent", "precedente", "retour", "avant"]) { return m("prev") }
+        if u.has(["monte", "plus fort", "augmente"]) { return m("up") }
+        if u.has(["baisse", "moins fort", "diminue"]) { return m("down") }
+        if u.has(["pause", "arrete", "stop", "coupe"]) { return m("pauseonly") }
+        if u.has(["joue", "lance", "reprend", "mets", "play", "lecture"]) { return m("playonly") }
+        return m("status")
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Maison — état, équipements, scènes
+//
+//  Les commandes elles-mêmes (« ferme les volets du salon »,
+//  « chauffage à 20 », « départ ») passent avant le routeur,
+//  par SmartHomeHub.handle : seul ce qui correspond nettement à
+//  un équipement réel est exécuté. Ce qui arrive ici est une
+//  question sur la maison, ou une commande qui ne vise rien
+//  d'installé — dans les deux cas, l'état réel répond.
+// ═══════════════════════════════════════════════════════════
+
+struct HomeIntent: IntentHandler {
+    let domain = IntentDomain.home
+
+    func score(_ u: Utterance) -> Double {
+        grade(u, strong: ["maison", "domotique", "mes equipements", "mes appareils", "temperature interieure",
+                          "temperature du salon", "temperature de la chambre", "etat des volets", "quelles scenes"],
+              normal: ["volet", "chauffage", "thermostat", "lumiere", "camera", "capteur"],
+              normalWords: ["prise", "prises", "store", "stores", "scene", "scenes"])
+    }
+
+    func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
+        ctx.actions.homeReport()
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Stockage et nettoyage — espace, corbeille, résidus, rangement
+// ═══════════════════════════════════════════════════════════
+
+struct StorageIntent: IntentHandler {
+    let domain = IntentDomain.storage
+
+    func score(_ u: Utterance) -> Double {
+        // « nettoie ma boîte mail » est une affaire de courrier.
+        if u.hasWord(MailIntent.mailWords) { return 0 }
+        return grade(u, strong: ["espace disque", "espace libre", "stockage", "combien d espace", "vide la corbeille",
+                                 "videz la corbeille", "nettoie", "nettoyage", "residus", "fais du menage",
+                                 "desinstalle", "range les telechargements", "range mes telechargements",
+                                 "trie les telechargements", "trie mes telechargements"],
+                     normal: ["disque", "corbeille", "menage", "ejecte", "demonte", "debranche", "ssd"],
+                     weak: ["espace"],
+                     weakWords: ["place", "plein", "libre", "go", "cache"])
+    }
+
+    func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
+        let a = ctx.actions
+        if u.has(["ejecte", "demonte", "debranche"]) { return a.ejectAll() }
+        if u.has(["corbeille"]) && u.has(["vide", "purge", "efface"]) {
+            let late = ctx.late
+            a.emptyTrash { msg in late("Corbeille vidée : \(msg)") }
+            return "Je vide la corbeille, un instant…"
+        }
+        if u.has(["desinstall"]) { return a.uninstallApp() }
+        if u.has(["range", "trie"]) && u.has(["telechargement", "download"]) {
+            let apply = u.has(["applique", "vraiment", "fais le", "confirme"])
+            a.runAgent("tidy-downloads", apply ? ["apply": "yes"] : [:]) { ctx.late($0) }
+            return apply ? "Je range…" : "Je regarde ce qu'il y aurait à ranger…"
+        }
+        if u.has(["nettoie", "nettoyage", "residus", "menage"]) || u.hasWord(["cache", "caches"]) {
+            return a.runCleanup()
+        }
+        return a.storageReport()
+    }
+}
+EOF_BUDINTENTS_SWIFT
+
 cat << 'EOF_BUDMAIL_SWIFT' > "$SRC_DIR/BudMail.swift"
 import Cocoa
 
@@ -21959,6 +22657,15 @@ final class MusicPanelView: NSView {
         case "play", "pause", "playpause", "toggle":
             act({ $0.playing.toggle() }) { MusicBridge.playPause() }
             return "C'est fait."
+        // La voix dit « pause » ou « reprends » : un ordre, pas une bascule —
+        // « pause » sur un lecteur déjà arrêté ne doit pas le relancer.
+        case "pauseonly":
+            act({ $0.playing = false }) { MusicBridge.pause() }
+            return "Musique en pause."
+        case "playonly":
+            if !MusicBridge.running() { MusicBridge.launch() }
+            act({ $0.playing = true }) { MusicBridge.play() }
+            return "Lecture."
         case "next":
             act({ _ in }) { MusicBridge.next() }
             return "Morceau suivant."
@@ -27183,6 +27890,413 @@ final class SnippetsPanelView: NSView {
     }
 }
 EOF_BUDSNIPPETS_SWIFT
+
+cat << 'EOF_BUDSPEECH_SWIFT' > "$SRC_DIR/BudSpeech.swift"
+import Cocoa
+import AVFoundation
+
+// ═══════════════════════════════════════════════════════════
+//  La voix de BUD — synthèse vocale, et la boucle de dialogue
+//
+//  La reconnaissance (BudVoice) transforme la parole en texte ;
+//  ce fichier fait le chemin retour, et tient les trois temps
+//  d'un échange à voix haute pour que le visage les suive :
+//
+//      j'écoute  →  je réfléchis  →  je parle  →  repos
+//
+//  Trois principes :
+//
+//  • Le texte d'abord. La réponse s'écrit toujours dans le fil ;
+//    la voix la double, elle ne la remplace jamais. Ce qui est lu
+//    est une version « dicible » du même texte :
+//    sans puces, sans symboles, sans adresses web, et coupée
+//    après quelques phrases quand le détail est une liste.
+//
+//  • Rien en continu. Le synthétiseur n'existe que pendant qu'il
+//    parle (et vingt secondes après, pour enchaîner sans
+//    latence), puis il est libéré.
+//
+//  • Pas d'écho. Pendant que BUD parle, l'écoute « Hey Bud » est
+//    suspendue : sinon le micro entendrait le haut-parleur et
+//    BUD se répondrait à lui-même. Reprendre le micro (bouton ou
+//    raccourci) coupe la parole immédiatement.
+// ═══════════════════════════════════════════════════════════
+
+extension Notification.Name {
+    /// Le mode ou le débit de la voix a changé : le chat met sa pilule à
+    /// jour, l'application enregistre le réglage.
+    static let budVoiceSettingsChanged = Notification.Name("fr.lahbib.bud.voiceSettingsChanged")
+}
+
+/// Quand BUD lit ses réponses.
+enum VoiceReplyMode: Int, CaseIterable {
+    /// Texte seul : la voix est coupée.
+    case off = 0
+    /// Voix quand on lui a parlé (dictée ou « Hey Bud »), texte sinon.
+    case auto = 1
+    /// Toutes les réponses du chat sont lues.
+    case always = 2
+
+    var title: String {
+        switch self {
+        case .off:    return "Texte seul"
+        case .auto:   return "Voix quand je vous parle"
+        case .always: return "Voix pour toutes les réponses"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .off:    return "speaker.slash.fill"
+        case .auto:   return "speaker.wave.1.fill"
+        case .always: return "speaker.wave.2.fill"
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Synthèse
+// ═══════════════════════════════════════════════════════════
+
+final class BudSpeaker: NSObject, AVSpeechSynthesizerDelegate {
+
+    static let shared = BudSpeaker()
+
+    var mode: VoiceReplyMode = .auto {
+        didSet {
+            guard mode != oldValue else { return }
+            if mode == .off { stop() }
+            NotificationCenter.default.post(name: .budVoiceSettingsChanged, object: nil)
+        }
+    }
+
+    /// Débit, en crans autour du débit naturel : de −2 (posé) à +2 (vif).
+    var rateStep: Int = 0 {
+        didSet {
+            rateStep = max(-2, min(2, rateStep))
+            if rateStep != oldValue {
+                NotificationCenter.default.post(name: .budVoiceSettingsChanged, object: nil)
+            }
+        }
+    }
+
+    /// BUD commence ou finit de parler.
+    var onSpeaking: ((Bool) -> Void)?
+
+    private(set) var speaking = false
+
+    private var synth: AVSpeechSynthesizer?
+    private var releaseTimer: Timer?
+    private var levelTimer: Timer?
+    /// Les phrases confiées au synthétiseur et pas encore finies. Un
+    /// compteur ne suffirait pas : `stopSpeaking` n'annonce pas toujours
+    /// l'annulation de celles qui attendaient leur tour.
+    private var pending = Set<ObjectIdentifier>()
+
+    private override init() { super.init() }
+
+    /// Faut-il lire cette réponse ? `voiceTurn` : la demande a été dite.
+    func shouldSpeak(voiceTurn: Bool) -> Bool {
+        switch mode {
+        case .off:    return false
+        case .auto:   return voiceTurn
+        case .always: return true
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  La voix française la plus naturelle installée
+    //
+    //  macOS range ses voix en trois qualités : par défaut,
+    //  améliorée, premium (la dernière depuis macOS 13). On prend
+    //  la meilleure en français de France, à défaut n'importe quel
+    //  français, et jamais une voix « fantaisie » (Bubbles,
+    //  Bad News…) que macOS 14 sait signaler.
+    // ─────────────────────────────────────────────────────────
+
+    private static var chosenVoice: AVSpeechSynthesisVoice?
+    private static var looked = false
+
+    static var voice: AVSpeechSynthesisVoice? {
+        if looked { return chosenVoice }
+        looked = true
+        let french = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("fr") && !isNovelty($0) }
+        func rank(_ v: AVSpeechSynthesisVoice) -> Int {
+            // La qualité pèse plus que la région : une voix premium du
+            // Canada se comprend mieux qu'une voix de base de France.
+            v.quality.rawValue * 10 + (v.language == "fr-FR" ? 3 : 0)
+        }
+        chosenVoice = french.max { rank($0) < rank($1) } ?? AVSpeechSynthesisVoice(language: "fr-FR")
+        return chosenVoice
+    }
+
+    private static func isNovelty(_ v: AVSpeechSynthesisVoice) -> Bool {
+        if #available(macOS 14.0, *) { return v.voiceTraits.contains(.isNoveltyVoice) }
+        return false
+    }
+
+    /// « Amélie (améliorée) », pour les réglages.
+    var voiceLabel: String {
+        guard let v = Self.voice else { return "aucune voix française installée" }
+        let q: String
+        switch v.quality.rawValue {
+        case 3:  q = "premium"
+        case 2:  q = "améliorée"
+        default: q = "standard"
+        }
+        return "\(v.name) (\(q))"
+    }
+
+    /// Vrai quand seule une voix de base est installée : on suggère alors
+    /// d'en télécharger une meilleure, sans l'imposer.
+    var voiceIsBasic: Bool { (Self.voice?.quality.rawValue ?? 1) < 2 }
+
+    /// Le débit d'AVSpeechUtterance va de 0 à 1, et 0,5 est le débit
+    /// « normal » d'Apple — un peu rapide en français pour des phrases
+    /// d'information. On part juste en dessous et on avance par crans.
+    private func rate() -> Float {
+        let base = AVSpeechUtteranceDefaultSpeechRate * 0.96
+        let step: Float = 0.045
+        return max(AVSpeechUtteranceMinimumSpeechRate,
+                   min(AVSpeechUtteranceMaximumSpeechRate, base + Float(rateStep) * step))
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  Parler, se taire
+    // ─────────────────────────────────────────────────────────
+
+    /// Lit `text` à voix haute. `interrupt` : coupe ce qui était en cours
+    /// (une nouvelle réponse) ; sinon la phrase attend son tour (la suite
+    /// d'une réponse : « je regarde le ciel… » puis le relevé).
+    func speak(_ text: String, interrupt: Bool = true) {
+        guard mode != .off else { return }
+        let line = SpeechText.speakable(text)
+        guard !line.isEmpty else { return }
+
+        releaseTimer?.invalidate(); releaseTimer = nil
+        let s: AVSpeechSynthesizer
+        if let existing = synth {
+            s = existing
+        } else {
+            s = AVSpeechSynthesizer()
+            s.delegate = self
+            synth = s
+        }
+        if interrupt && (s.isSpeaking || !pending.isEmpty) {
+            pending.removeAll()
+            s.stopSpeaking(at: .immediate)
+        }
+
+        let u = AVSpeechUtterance(string: line)
+        u.voice = Self.voice
+        u.rate = rate()
+        u.pitchMultiplier = 1.04
+        u.volume = 0.92
+        u.preUtteranceDelay = 0.04
+        u.postUtteranceDelay = 0.08
+        pending.insert(ObjectIdentifier(u))
+        s.speak(u)
+    }
+
+    /// Se tait tout de suite, et oublie ce qui attendait.
+    func stop() {
+        guard let s = synth else { return }
+        pending.removeAll()
+        if s.isSpeaking { s.stopSpeaking(at: .immediate) }
+        finished()
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  Délégué — appelé hors du fil principal sur certaines
+    //  versions de macOS : on y revient systématiquement.
+    // ─────────────────────────────────────────────────────────
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let s = self, !s.speaking, s.pending.contains(ObjectIdentifier(utterance)) else { return }
+            s.speaking = true
+            s.startLevel()
+            s.onSpeaking?(true)
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in self?.done(utterance) }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in self?.done(utterance) }
+    }
+
+    /// Chaque mot prononcé ouvre la bouche : c'est le signal qui anime le
+    /// visage au rythme réel de la phrase, et non sur une boucle.
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                           willSpeakRangeOfSpeechString characterRange: NSRange,
+                           utterance: AVSpeechUtterance) {
+        let k = CGFloat(min(characterRange.length, 9)) / 9
+        DispatchQueue.main.async { BudSprite.speechLevel = max(BudSprite.speechLevel, 0.55 + k * 0.45) }
+    }
+
+    private func done(_ u: AVSpeechUtterance) {
+        pending.remove(ObjectIdentifier(u))
+        if pending.isEmpty { finished() }
+    }
+
+    private func finished() {
+        levelTimer?.invalidate(); levelTimer = nil
+        BudSprite.speechLevel = 0
+        if speaking {
+            speaking = false
+            onSpeaking?(false)
+        }
+        // Le synthétiseur est libéré après un court délai : assez pour
+        // enchaîner une réponse sans latence, pas assez pour rester en
+        // mémoire toute la journée.
+        releaseTimer?.invalidate()
+        releaseTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
+            guard let s = self, !s.speaking, s.pending.isEmpty else { return }
+            s.synth?.delegate = nil
+            s.synth = nil
+        }
+    }
+
+    /// L'ouverture de la bouche retombe entre deux mots.
+    private func startLevel() {
+        levelTimer?.invalidate()
+        let t = Timer(timeInterval: 1.0 / 30, repeats: true) { _ in
+            BudSprite.speechLevel *= 0.80
+            if BudSprite.speechLevel < 0.02 { BudSprite.speechLevel = 0 }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        levelTimer = t
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Du texte écrit au texte dit
+// ═══════════════════════════════════════════════════════════
+
+enum SpeechText {
+
+    /// La version à lire d'une réponse : sans symboles ni puces, sans
+    /// adresses, les abréviations dites en toutes lettres, et pas plus de
+    /// quelques phrases — le reste est à l'écran.
+    static func speakable(_ raw: String, maxChars: Int = 330) -> String {
+        var lines: [String] = []
+        for l in raw.components(separatedBy: .newlines) {
+            var s = l.trimmingCharacters(in: .whitespaces)
+            if s.isEmpty { continue }
+            // Une commande ou une sortie de terminal ne se lit pas.
+            if s.hasPrefix("$ ") || s.hasPrefix("# ") || s.hasPrefix("— ") { continue }
+            for b in ["• ", "· ", "▸ ", "- ", "– ", "⚠︎ ", "✓ ", "✕ "] where s.hasPrefix(b) {
+                s = String(s.dropFirst(b.count))
+            }
+            if let last = s.last, !".!?:…".contains(last) { s += "." }
+            lines.append(s)
+        }
+        var t = lines.joined(separator: " ")
+
+        // Adresses web et chemins : illisibles à voix haute.
+        t = t.replacingOccurrences(of: "https?://\\S+", with: "le lien affiché", options: .regularExpression)
+        t = t.replacingOccurrences(of: "(~|/)[A-Za-z0-9._/-]{6,}", with: "", options: .regularExpression)
+        // « 1 message(s) » → « 1 message » ; « 3 message(s) » → « 3 messages ».
+        t = t.replacingOccurrences(of: "\\b1 ([\\p{L}-]+)\\((s|e|es)\\)", with: "1 $1", options: .regularExpression)
+        t = t.replacingOccurrences(of: "\\((s|e|es)\\)", with: "$1", options: .regularExpression)
+
+        let subs: [(String, String)] = [
+            (" — ", ", "), (" – ", ", "), (" · ", ". "), ("→", ", "), ("«", ""), ("»", ""),
+            ("°C", " degrés"), ("°", " degrés"), (" %", " pour cent"), ("%", " pour cent"),
+            ("km/h", " kilomètres heure"), (" Go ", " gigaoctets "), (" Mo ", " mégaoctets "),
+            ("⌘", "commande "), ("⌥", "option "), (" & ", " et "), ("…", ".")
+        ]
+        for (a, b) in subs { t = t.replacingOccurrences(of: a, with: b) }
+
+        // Émojis et symboles (✓, ✕, ⚠︎, ▸…) : silencieux.
+        var kept = String.UnicodeScalarView()
+        for sc in t.unicodeScalars {
+            if sc.properties.isEmojiPresentation { continue }
+            switch sc.properties.generalCategory {
+            case .otherSymbol, .modifierSymbol, .privateUse, .format: continue
+            default: kept.append(sc)
+            }
+        }
+        t = String(kept)
+        t = t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        t = t.replacingOccurrences(of: " ([.,:!?])", with: "$1", options: .regularExpression)
+        t = t.replacingOccurrences(of: "([.:]){2,}", with: ".", options: .regularExpression)
+        t = t.trimmingCharacters(in: .whitespaces)
+
+        guard t.count > maxChars else { return t }
+        // Trop long pour une réponse parlée : on s'arrête à la dernière
+        // phrase entière, et on renvoie à l'écran.
+        let head = String(t.prefix(maxChars))
+        let cut = head.range(of: ". ", options: .backwards).map { String(head[..<$0.upperBound]) }
+            ?? head.range(of: " ", options: .backwards).map { String(head[..<$0.lowerBound]) + "." }
+            ?? head
+        return cut.trimmingCharacters(in: .whitespaces) + " Le détail est à l'écran."
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  La boucle de dialogue
+//
+//  Un seul endroit sait où en est l'échange à voix haute ; le
+//  visage, la pilule du micro et l'écoute « Hey Bud » s'y
+//  abonnent. Une réflexion qui n'aboutit pas (réponse vide,
+//  action silencieuse) retombe d'elle-même au repos.
+// ═══════════════════════════════════════════════════════════
+
+final class VoiceLoop {
+
+    static let shared = VoiceLoop()
+
+    enum Phase: Equatable {
+        case idle, listening, thinking
+        /// `confused` : BUD lit un « je n'ai pas saisi » — le visage reste
+        /// perplexe au lieu de prendre l'air de quelqu'un qui répond.
+        case speaking(confused: Bool)
+    }
+
+    private(set) var phase: Phase = .idle
+    var onPhase: ((Phase) -> Void)?
+
+    /// Le ton de la prochaine réponse lue.
+    var confusedTone = false
+
+    private var watchdog: Timer?
+
+    private init() {
+        BudSpeaker.shared.onSpeaking = { [weak self] on in
+            guard let s = self else { return }
+            s.set(on ? .speaking(confused: s.confusedTone) : .idle)
+        }
+    }
+
+    func set(_ p: Phase) {
+        guard p != phase else { return }
+        let was = phase
+        phase = p
+        watchdog?.invalidate(); watchdog = nil
+
+        // Pas d'écho : le micro de veille se tait pendant que BUD parle.
+        if case .speaking = p { BudVoice.shared.suspendWake() }
+        if case .speaking = was { BudVoice.shared.resumeWake() }
+
+        if p == .thinking {
+            // Une réflexion ne dure pas : une réponse qui n'arrive pas ne
+            // doit pas laisser BUD figé, le regard en l'air.
+            watchdog = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in
+                if self?.phase == .thinking { self?.set(.idle) }
+            }
+        }
+        onPhase?(p)
+    }
+
+    /// Retour au repos s'il n'y a rien à dire.
+    func settle() {
+        if phase == .thinking || phase == .listening { set(.idle) }
+    }
+}
+EOF_BUDSPEECH_SWIFT
 
 cat << 'EOF_BUDSTORAGE_SWIFT' > "$SRC_DIR/BudStorage.swift"
 import Cocoa
@@ -32742,7 +33856,10 @@ final class BudVoice {
     static let shared = BudVoice()
 
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "fr_FR"))
-    private let engine = AVAudioEngine()
+    /// Le moteur audio n'existe que pendant une écoute : créé au début,
+    /// libéré à l'arrêt. Un AVAudioEngine gardé « au cas où » tient le
+    /// graphe audio et la prise du micro en mémoire toute la journée.
+    private var engine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var hardStop: Timer?
@@ -32775,7 +33892,28 @@ final class BudVoice {
     /// La phrase prononcée après le mot d'activation, une fois terminée.
     var onWakeCommand: ((String) -> Void)?
 
-    private init() {}
+    /// Vrai pendant que BUD parle : la veille « Hey Bud » est suspendue,
+    /// sinon le micro entendrait le haut-parleur.
+    private var wakeSuspended = false
+
+    private init() {
+        // Un micro branché ou débranché (casque USB, AirPods, écran) :
+        // l'état du bouton suit, et une écoute qui perd son entrée s'arrête
+        // proprement au lieu de tourner à vide.
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: .AVCaptureDeviceWasConnected, object: nil, queue: .main) { [weak self] _ in
+            self?.onState?()
+        }
+        nc.addObserver(forName: .AVCaptureDeviceWasDisconnected, object: nil, queue: .main) { [weak self] _ in
+            guard let s = self else { return }
+            if s.mode != .idle, AVCaptureDevice.default(for: .audio) == nil {
+                let wasDictation = s.mode == .dictation
+                s.stop(final: wasDictation)
+                s.onTrouble?("Le micro vient d'être débranché : écoute arrêtée.")
+            }
+            s.onState?()
+        }
+    }
 
     // ─────────────────────────────────────────────────────────
     //  Disponibilité
@@ -32783,6 +33921,25 @@ final class BudVoice {
 
     /// `nil` si la dictée est possible, sinon la raison, en clair.
     func unavailableReason() -> String? {
+        // Un Mac mini ou un Mac Pro n'a pas de micro intégré : sans entrée,
+        // le bouton se barre au lieu de promettre une écoute impossible.
+        guard AVCaptureDevice.default(for: .audio) != nil else {
+            return "Aucun micro détecté. Branchez un micro ou un casque, puis réessayez."
+        }
+        // Les refus déjà donnés se lisent sans rien demander : le bouton
+        // peut ainsi dire d'avance pourquoi il est barré.
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .denied, .restricted:
+            return "La reconnaissance vocale est refusée pour BUD. "
+                + "Réglages Système → Confidentialité et sécurité → Reconnaissance vocale."
+        default: break
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .denied, .restricted:
+            return "Le microphone est refusé pour BUD. "
+                + "Réglages Système → Confidentialité et sécurité → Microphone."
+        default: break
+        }
         guard let r = recognizer else {
             return "La reconnaissance du français n'est pas installée sur ce Mac."
         }
@@ -32861,6 +34018,8 @@ final class BudVoice {
         req.requiresOnDeviceRecognition = true
         request = req
 
+        let engine = self.engine ?? AVAudioEngine()
+        self.engine = engine
         let input = engine.inputNode
         let fmt = input.outputFormat(forBus: 0)
         // Sans entrée audio valable, `installTap` lève une exception
@@ -32869,6 +34028,7 @@ final class BudVoice {
         guard fmt.channelCount > 0, fmt.sampleRate > 0 else {
             onTrouble?("Aucune entrée audio utilisable. Vérifiez le microphone dans Réglages Système → Son.")
             request = nil
+            self.engine = nil
             return
         }
 
@@ -32882,6 +34042,7 @@ final class BudVoice {
         } catch {
             input.removeTap(onBus: 0)
             request = nil
+            self.engine = nil
             onTrouble?("Le moteur audio n'a pas démarré : \(error.localizedDescription)")
             return
         }
@@ -32958,9 +34119,9 @@ final class BudVoice {
         hardStop?.invalidate(); hardStop = nil
         silence?.invalidate();  silence = nil
         wakeRecycle?.invalidate(); wakeRecycle = nil
-        if engine.isRunning {
-            engine.stop()
-            engine.inputNode.removeTap(onBus: 0)
+        if let e = engine, e.isRunning {
+            e.stop()
+            e.inputNode.removeTap(onBus: 0)
         }
         request?.endAudio()
         task?.cancel()
@@ -32972,6 +34133,9 @@ final class BudVoice {
         let wasDictation = mode == .dictation
         guard mode != .idle else { return }
         teardown()
+        // Plus d'écoute : le moteur est rendu. Le prochain départ en recrée
+        // un, ce qui coûte quelques millisecondes et rien entre-temps.
+        engine = nil
         mode = .idle
         onState?()
 
@@ -32982,7 +34146,7 @@ final class BudVoice {
         // La dictée rend la main : si la veille était armée, elle reprend.
         if wasDictation && wakeArmed {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let s = self, s.wakeArmed, s.mode == .idle else { return }
+                guard let s = self, s.wakeArmed, !s.wakeSuspended, s.mode == .idle else { return }
                 s.begin(.wake)
             }
         }
@@ -33027,7 +34191,27 @@ final class BudVoice {
         if let why = unavailableReason() { onTrouble?(why); return }
         wakeArmed = true
         onState?()
-        if mode == .idle { begin(.wake) }
+        if mode == .idle && !wakeSuspended { begin(.wake) }
+    }
+
+    /// BUD va parler : la veille se tait. Une dictée en cours n'est pas
+    /// touchée — c'est vous qui avez la parole.
+    func suspendWake() {
+        guard !wakeSuspended else { return }
+        wakeSuspended = true
+        if mode == .wake { stop(final: false) }
+    }
+
+    /// BUD a fini : la veille reprend, si elle était armée.
+    func resumeWake() {
+        guard wakeSuspended else { return }
+        wakeSuspended = false
+        guard wakeArmed else { return }
+        // Un court délai : la fin de la phrase résonne encore dans la pièce.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let s = self, s.wakeArmed, !s.wakeSuspended, s.mode == .idle else { return }
+            s.begin(.wake)
+        }
     }
 
     func disarmWake() {
@@ -33056,7 +34240,7 @@ final class BudVoice {
         teardown()
         mode = .idle
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let s = self, s.wakeArmed, s.mode == .idle else { return }
+            guard let s = self, s.wakeArmed, !s.wakeSuspended, s.mode == .idle else { return }
             s.begin(.wake)
         }
     }
@@ -33165,6 +34349,16 @@ final class BudVoice {
 
 final class MicButton: NSView {
     var listening = false { didSet { listening ? startPulse() : stopPulse(); needsDisplay = true } }
+    /// La raison pour laquelle l'écoute est impossible (pas de micro,
+    /// autorisation refusée…), ou nil. Le bouton se barre et l'infobulle
+    /// la dit ; un clic l'écrit dans le fil, sans alerte bloquante.
+    var unavailable: String? {
+        didSet {
+            guard unavailable != oldValue else { return }
+            toolTip = unavailable ?? "Dicter (la reconnaissance se fait sur ce Mac)"
+            needsDisplay = true
+        }
+    }
     var onClick: (() -> Void)?
 
     private var t: CGFloat = 0
@@ -33201,7 +34395,8 @@ final class MicButton: NSView {
     override func draw(_ dirty: NSRect) {
         let b = bounds
         let c = NSPoint(x: b.midX, y: b.midY)
-        let col = listening ? dangerColor : (hover ? TH.text : TH.dim(0.55))
+        let off = unavailable != nil && !listening
+        let col = listening ? dangerColor : (off ? TH.dim(0.32) : (hover ? TH.text : TH.dim(0.55)))
 
         if listening {
             // Trois anneaux décalés d'un tiers de cycle, qui grandissent
@@ -33221,7 +34416,7 @@ final class MicButton: NSView {
         let disc = NSRect(x: c.x - 13, y: c.y - 13, width: 26, height: 26)
         TH.fill(listening ? 0.16 : (hover ? 0.12 : 0.07)).setFill()
         NSBezierPath(ovalIn: disc).fill()
-        drawSymbol(listening ? "waveform" : "mic.fill", center: c, size: 13,
+        drawSymbol(listening ? "waveform" : (off ? "mic.slash.fill" : "mic.fill"), center: c, size: 13,
                    weight: .semibold, color: col)
     }
 }
@@ -35332,7 +36527,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSRemovableVolumesUsageDescription</key>
   <string>BUD affiche et éjecte vos disques externes.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>BUD écoute le microphone uniquement pendant que vous tenez la dictée ouverte, et la reconnaissance se fait sur votre Mac.</string>
+  <string>BUD n'ouvre le microphone que pendant une dictée, ou tant que vous laissez l'écoute « Hey Bud » activée. La reconnaissance se fait sur votre Mac : votre voix n'en sort pas.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>BUD transforme votre parole en texte sur l'appareil. Si ce Mac ne sait pas le faire hors ligne, BUD refuse la dictée plutôt que d'envoyer votre voix sur le réseau.</string>
   <key>NSLocalNetworkUsageDescription</key>

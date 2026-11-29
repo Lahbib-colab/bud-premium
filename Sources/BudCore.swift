@@ -90,6 +90,11 @@ struct BudState: Codable {
     //  ce qui manque retombe sur le raccourci d'usine.
     var shortcuts: [String: String] = [:]
     var voiceEnabled: Bool = true     // dictée accessible depuis le chat
+    /// Réponses vocales (26.19) : 0 texte seul · 1 voix quand on parle à
+    /// BUD · 2 voix pour toutes les réponses.
+    var voiceMode: Int = 1
+    /// Débit de la voix, en crans de −2 à +2.
+    var voiceRate: Int = 0
     /// Les quatre pastilles de l'aperçu, par clé. Vide = celles d'usine.
     var previewChips: [String] = []
 
@@ -141,6 +146,8 @@ struct BudState: Codable {
         budSkin = try c.decodeIfPresent(Int.self, forKey: .budSkin) ?? z.budSkin
         shortcuts = try c.decodeIfPresent([String: String].self, forKey: .shortcuts) ?? z.shortcuts
         voiceEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceEnabled) ?? z.voiceEnabled
+        voiceMode = try c.decodeIfPresent(Int.self, forKey: .voiceMode) ?? z.voiceMode
+        voiceRate = try c.decodeIfPresent(Int.self, forKey: .voiceRate) ?? z.voiceRate
         previewChips = try c.decodeIfPresent([String].self, forKey: .previewChips) ?? z.previewChips
         sawLogoSkin = try c.decodeIfPresent(Bool.self, forKey: .sawLogoSkin) ?? false
         // L'écoute « Hey Bud » n'était jamais relue depuis la 24.5 :
@@ -663,7 +670,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.18"
+let budVersion = "26.19"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult

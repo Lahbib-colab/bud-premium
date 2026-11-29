@@ -2,6 +2,18 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.19 — BUD vous répond à voix haute
+
+**Synthèse vocale.** BUD lit désormais ses réponses avec la meilleure voix française installée (premium, puis améliorée, puis standard ; jamais une voix « fantaisie »). La réponse reste **toujours écrite** dans le fil ; la voix en lit une version faite pour l'oreille — sans puces, symboles, adresses ni chemins, « ° » et « % » dits en toutes lettres — et s'arrête après quelques phrases quand le détail est une liste (« le détail est à l'écran »). Trois modes, depuis la nouvelle pastille haut-parleur du chat ou l'interrupteur *Réponses vocales* des réglages : **Texte seul**, **Voix quand je vous parle** (par défaut : dictée ou « Hey Bud ») et **Voix pour toutes les réponses**. Débit réglable, exemple à écouter. « Stop », « chut » ou un clic sur le micro coupent la parole aussitôt.
+
+**Le visage suit l'échange.** Attentif pendant l'écoute, songeur pendant la réflexion, et pendant la parole la bouche s'ouvre **au rythme des mots réellement prononcés** (la synthèse annonce chaque mot), puis BUD revient au repos.
+
+**Léger.** Le moteur audio de la dictée n'existe plus que pendant une écoute (il était gardé en mémoire en permanence) ; le synthétiseur est libéré vingt secondes après la dernière phrase. Pendant que BUD parle, l'écoute « Hey Bud » est suspendue : le micro n'entend pas le haut-parleur.
+
+**Micro absent ou refusé.** Sans micro (Mac mini), ou si le micro ou la reconnaissance vocale sont refusés, le bouton se **barre** et son infobulle dit pourquoi et où le réactiver — sans alerte bloquante. Brancher ou débrancher un micro met le bouton à jour ; un micro débranché en pleine écoute arrête l'écoute proprement.
+
+**Routeur d'intentions.** Les phrases sont classées par domaine — météo, focus, tâches et rappels, courrier, réglages, musique, maison, stockage — par un score plutôt que par l'ordre d'une chaîne de « si » (« rappelle-moi de répondre au message de Paul à 18 h » crée enfin un rappel au lieu d'ouvrir le courrier). Nouveau : **prévisions** (« et demain ? »), **tâches** (« ajoute une tâche : acheter du pain », « mes tâches », « marque la tâche courses comme terminée »), **ce qui joue** (« quel est ce morceau ? »), **pause / reprise** franches (« pause » ne relance plus un lecteur arrêté), **état de la maison** (volets ouverts, températures et consignes, prises, scènes, ponts en échec), **réglages de la voix** (« coupe la voix », « active la voix », « parle plus lentement »), **désinstaller une app**. Ce qui n'est pas compris reçoit une réponse courte avec quatre boutons utiles.
+
 ## 26.18 — Actions rapides
 
 La rangée de suggestions du chat débordait : la dernière pastille finissait coupée au bord (« Q… »). Elle est remplacée par une seule pilule **Actions rapides** (éclair), à côté d'*Outils* et de *Terminal* : un clic ouvre la liste — Mes mails, Météo, Batterie, Espace disque, Capture la fenêtre, Focus de 25 minutes, Mes rappels, un calcul, Que sais-tu faire ? —, chaque entrée avec son icône. Choisir une action envoie sa phrase comme si on l'avait tapée : même chemin, mêmes confirmations. La rangée ne compte plus que trois pilules, qui tiennent à toutes les largeurs, et la liste peut s'allonger sans rien pousser.

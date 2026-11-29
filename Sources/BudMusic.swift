@@ -1171,6 +1171,15 @@ final class MusicPanelView: NSView {
         case "play", "pause", "playpause", "toggle":
             act({ $0.playing.toggle() }) { MusicBridge.playPause() }
             return "C'est fait."
+        // La voix dit « pause » ou « reprends » : un ordre, pas une bascule —
+        // « pause » sur un lecteur déjà arrêté ne doit pas le relancer.
+        case "pauseonly":
+            act({ $0.playing = false }) { MusicBridge.pause() }
+            return "Musique en pause."
+        case "playonly":
+            if !MusicBridge.running() { MusicBridge.launch() }
+            act({ $0.playing = true }) { MusicBridge.play() }
+            return "Lecture."
         case "next":
             act({ _ in }) { MusicBridge.next() }
             return "Morceau suivant."
