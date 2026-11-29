@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.11 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.12 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -6859,7 +6859,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.11"
+let budVersion = "26.12"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -16331,6 +16331,8 @@ final class MailPanelView: NSView {
     // ── Tri et sélection ──
     private var catSeg: SegmentedBar!
     private var selectBtn: GlassButton!
+    /// « Tout sélectionner » : visible en mode sélection.
+    private var selectAllBtn: GlassButton!
     /// 0 = tous, sinon `MailCategory(rawValue: filter - 1)`.
     private var filter = 0
     private var selecting = false
@@ -16437,6 +16439,7 @@ final class MailPanelView: NSView {
         catSeg.onSelect = { [weak self] i in
             self?.filter = i
             self?.rebuildList()
+            self?.updateSelectionStatus()
         }
         addSubview(catSeg)
 
@@ -16444,6 +16447,13 @@ final class MailPanelView: NSView {
                                 title: "Sélection", icon: "checklist", compact: true)
         selectBtn.onClick = { [weak self] _ in self?.toggleSelecting() }
         addSubview(selectBtn)
+
+        selectAllBtn = GlassButton(frame: NSRect(x: W - 104 - 8 - 150, y: 396, width: 150, height: 32),
+                                   title: "Tout sélectionner", icon: "checkmark.circle", compact: true)
+        selectAllBtn.toolTip = "Coche tous les messages de l'onglet affiché (⌘A)"
+        selectAllBtn.onClick = { [weak self] _ in self?.toggleSelectAll() }
+        selectAllBtn.isHidden = true
+        addSubview(selectAllBtn)
 
         // Les trois modes partagent le même cadre bas, à 66, pour que la
         // bascule ne décale rien à l'écran.
@@ -16593,6 +16603,7 @@ final class MailPanelView: NSView {
         let boxViews: [NSView?] = [scroll, threatCard, catSeg, selectBtn]
         let writeViews: [NSView?] = [toBox, subjectBox, bodyScrollView, accountLabel]
         boxViews.forEach { $0?.isHidden = !box }
+        if selectAllBtn != nil && catSeg != nil { layoutSelectionBar() }
         writeViews.forEach { $0?.isHidden = box }
         inline?.isHidden = true
         if box, inline?.message != nil { layoutInline(animated: false) }
@@ -16948,8 +16959,57 @@ final class MailPanelView: NSView {
         if !selecting { checked.removeAll() }
         selectBtn.selected = selecting
         selectBtn.title = selecting ? "Terminer" : "Sélection"
+        layoutSelectionBar()
         updateSelectionStatus()
         rebuildList()
+    }
+
+    /// Les messages de l'onglet affiché qu'on peut cocher.
+    private var shownSelectable: [MailMessage] {
+        let shown = filter == 0 ? lastMessages : lastMessages.filter { $0.category.rawValue == filter - 1 }
+        return shown.filter { !$0.uid.isEmpty }
+    }
+
+    /// Tout cocher, ou tout décocher si tout l'est déjà — dans l'onglet
+    /// affiché seulement : « Promotions » puis « Tout sélectionner » ne
+    /// coche pas le courrier principal.
+    private func toggleSelectAll() {
+        if !selecting { toggleSelecting() }
+        let ids = Set(shownSelectable.map { $0.uid })
+        guard !ids.isEmpty else {
+            statusLabel.stringValue = MailRouter.gmailReady ? "Aucun message dans cet onglet."
+                                                            : "La sélection demande un compte relié."
+            return
+        }
+        if ids.isSubset(of: checked) { checked.subtract(ids) } else { checked.formUnion(ids) }
+        for r in rows {
+            guard let row = r as? MailRow else { continue }
+            row.checked = checked.contains(row.message.uid)
+        }
+        updateSelectionStatus()
+    }
+
+    /// La barre des catégories laisse la place au bouton « Tout
+    /// sélectionner » en mode sélection.
+    private func layoutSelectionBar() {
+        guard selectAllBtn != nil, catSeg != nil else { return }
+        let W = bounds.width
+        selectAllBtn.isHidden = !selecting || mode != 0
+        catSeg.frame.size.width = selecting ? W - 112 - 158 : W - 112
+        catSeg.needsDisplay = true
+    }
+
+    /// ⌘A dans la boîte : tout sélectionner (hors champ de texte).
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        if mode == 0, !isHidden, e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           e.charactersIgnoringModifiers == "a", !(window?.firstResponder is NSText),
+           review == nil, inline.isHidden {
+            if !selecting { toggleSelecting() }
+            let ids = Set(shownSelectable.map { $0.uid })
+            if !ids.isSubset(of: checked) { toggleSelectAll() }
+            return true
+        }
+        return super.performKeyEquivalent(with: e)
     }
 
     private func toggleCheck(_ m: MailMessage) {
@@ -16974,9 +17034,12 @@ final class MailPanelView: NSView {
         }
         let n = checked.count
         deleteBtn?.enabledFlag = n > 0
+        let all = !shownSelectable.isEmpty && Set(shownSelectable.map { $0.uid }).isSubset(of: checked)
+        selectAllBtn?.title = all ? "Tout désélectionner" : "Tout sélectionner"
+        selectAllBtn?.iconName = all ? "circle" : "checkmark.circle"
         statusLabel?.stringValue = n == 0
-            ? "Cochez les messages à supprimer."
-            : (n == 1 ? "1 message sélectionné." : "\(n) messages sélectionnés.")
+            ? "Cochez les messages à supprimer, ou « Tout sélectionner »."
+            : (n == 1 ? "1 message sélectionné." : "\(n) messages sélectionnés\(all ? " (tous ceux de l'onglet)" : "").")
     }
 
     /// Un balayage est vite fait, et parfois fait sans le vouloir : la

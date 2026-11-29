@@ -2,6 +2,10 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.12 — Tout sélectionner
+
+Dans le **Courrier**, le mode *Sélection* gagne **Tout sélectionner** : un clic coche tous les messages de l'onglet affiché (Tous, Principal, Transactions, Mises à jour ou Promotions), un second clic — devenu *Tout désélectionner* — les décoche. **⌘A** fait la même chose depuis la boîte (hors champ de texte), en entrant dans le mode sélection si besoin. La barre d'état compte la sélection et précise quand elle couvre tout l'onglet ; *Supprimer* agit ensuite sur l'ensemble coché, avec la suppression immédiate de la 26.7 : en cas de refus du serveur, tout revient à sa place avec l'erreur réelle.
+
 ## 26.11 — Vous décidez
 
 Deux agents essentiels passent sous une règle stricte : **aucune action destructive sans votre validation**.
