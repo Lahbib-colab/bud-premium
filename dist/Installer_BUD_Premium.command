@@ -24397,7 +24397,7 @@ final class SecurityDetailController: NSViewController {
 
     override func cancelOperation(_ sender: Any?) { close?() }
 
-    private var title: String {
+    private var heading: String {
         switch kind {
         case .risk: return "Niveau de risque — éléments relevés"
         case .senders: return "Expéditeurs des messages signalés"
@@ -24434,7 +24434,7 @@ final class SecurityDetailController: NSViewController {
         view.setFrameSize(NSSize(width: W, height: H))
         preferredContentSize = NSSize(width: W, height: H)
 
-        let t = mkLabel(title, NSRect(x: 16, y: H - 34, width: W - 130, height: 20), 14, .bold)
+        let t = mkLabel(heading, NSRect(x: 16, y: H - 34, width: W - 130, height: 20), 14, .bold)
         view.addSubview(t)
         let n = mkLabel("Rien n'est bloqué ni supprimé sans votre clic. Les adresses ne sont pas cliquables.",
                         NSRect(x: 16, y: H - 52, width: W - 32, height: 15), 10.5, .medium, alpha: 0.55)
