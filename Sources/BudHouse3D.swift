@@ -190,8 +190,12 @@ struct RoomSummary {
             tone = .warn
         }
         if parts.isEmpty { parts.append("\(devs.count) appareil\(devs.count > 1 ? "s" : "")") }
-        return RoomSummary(text: parts.prefix(2).joined(separator: " · "), tone: tone,
-                           tip: devs.map { "\($0.name)\($0.stale ? " — échec" : ($0.reachable ? "" : " — non connecté"))" }.joined(separator: "\n"))
+        let lines: [String] = devs.map { d -> String in
+            if d.stale { return d.name + " — échec" }
+            return d.reachable ? d.name : d.name + " — non connecté"
+        }
+        let text: String = parts.prefix(2).joined(separator: " · ")
+        return RoomSummary(text: text, tone: tone, tip: lines.joined(separator: "\n"))
     }
 }
 
@@ -641,10 +645,12 @@ final class HousePlan2DView: NSView {
             let devs = devices[r.id] ?? []
             let heating = devs.contains { $0.kind == .thermostat && $0.heating == true && !$0.stale }
             let failed = !devs.isEmpty && devs.allSatisfy { $0.stale }
-            (r.outdoor ? NSColor(srgbRed: 0.10, green: 0.17, blue: 0.13, alpha: 1)
-             : failed ? NSColor(srgbRed: 0.28, green: 0.09, blue: 0.10, alpha: 1)
-             : heating ? NSColor(srgbRed: 0.30, green: 0.17, blue: 0.10, alpha: 1)
-             : NSColor(srgbRed: 0.13, green: 0.17, blue: 0.25, alpha: 1)).setFill()
+            let fill: NSColor
+            if r.outdoor { fill = NSColor(srgbRed: 0.10, green: 0.17, blue: 0.13, alpha: 1) }
+            else if failed { fill = NSColor(srgbRed: 0.28, green: 0.09, blue: 0.10, alpha: 1) }
+            else if heating { fill = NSColor(srgbRed: 0.30, green: 0.17, blue: 0.10, alpha: 1) }
+            else { fill = NSColor(srgbRed: 0.13, green: 0.17, blue: 0.25, alpha: 1) }
+            fill.setFill()
             path.fill()
             (selected == r.id ? NSColor(srgbRed: 0.30, green: 0.70, blue: 1, alpha: 0.9) : NSColor(white: 1, alpha: 0.18)).setStroke()
             path.lineWidth = selected == r.id ? 2 : 1.2
@@ -812,8 +818,12 @@ final class HouseVolumeView: NSView {
             if auto.rooms.map({ $0.name }) != plan.rooms.map({ $0.name }) { plan = auto }
         }
         let (byRoom, unplaced) = devicesByRoom(plan, hub.devices)
-        let sig = "\(style)|\(level)|" + plan.rooms.map { $0.id }.joined(separator: ",") + "|"
-            + byRoom.keys.sorted().map { k in k + ":" + (byRoom[k] ?? []).map { $0.id }.sorted().joined(separator: ",") }.joined(separator: ";")
+        var parts: [String] = ["\(style)", "\(level)", plan.rooms.map { $0.id }.joined(separator: ",")]
+        for k in byRoom.keys.sorted() {
+            let ids: [String] = (byRoom[k] ?? []).map { $0.id }.sorted()
+            parts.append(k + ":" + ids.joined(separator: ","))
+        }
+        let sig = parts.joined(separator: "|")
         if style == .scene3D, let s = scene3D {
             if sig != builtSignature { s.build(plan, level: level, devices: byRoom); builtSignature = sig }
             else { s.update(devices: byRoom) }
