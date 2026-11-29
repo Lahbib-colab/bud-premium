@@ -2,6 +2,19 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.16 — Un terminal dans le chat, sous votre contrôle
+
+Tapez **`$ commande`** (ou `/sh commande`) dans le chat. Avant toute exécution, BUD lit la commande comme un shell la lirait — guillemets, tubes `|`, enchaînements `;` `&&` `||`, redirections `>`, substitutions `$(…)` — et la classe :
+
+- **Sûre** — lecture seule, programmes connus (`ls`, `cat`, `grep`, `du`, `df`, `ps`, `git status`, `diskutil list`, `defaults read`…) : exécutée tout de suite.
+- **À valider** — elle supprime (`rm`, sans Corbeille), déplace, écrit un fichier (redirection), modifie des droits, arrête des processus, installe, touche au réseau ou au système, ou contient ce que BUD ne peut pas analyser d'avance (`$(…)`, `xargs`, `eval`, un programme inconnu) : une **carte de validation** montre la commande exacte, le dossier courant et chaque risque relevé, avec **Approuver** et **Rejeter**. Une carte ne sert qu'une fois.
+- **Administrateur** — `sudo commande` : seule une approbation explicite, puis la **fenêtre d'authentification de macOS**, l'exécutent avec les privilèges. BUD ne voit jamais le mot de passe ; une élévation annulée n'exécute rien. Options de `sudo`, `su`, `doas` et `sudo` au milieu d'une commande composée sont refusés.
+- **Refusée** — jamais exécutée, même approuvée : suppression récursive de la racine, du dossier personnel ou du système, bombe de processus, `mkfs`, `dd` vers un disque, écriture brute sur `/dev/disk`, `csrutil`, `nvram`, script téléchargé ou décodé puis exécuté (`curl … | sh`), `chmod 777 /`, `diskutil erase…`.
+
+**L'exécution est confinée** : `zsh -f` (aucun fichier de démarrage), environnement réduit, **sans entrée standard** (rien ne peut attendre un mot de passe en silence), délai maximal de 2 minutes, sortie plafonnée à 512 Ko. stdout et stderr s'affichent **en direct** dans une bulle à chasse fixe, avec **Arrêter** (SIGTERM, puis SIGKILL) ; à la fin, le code de sortie, la durée et **Copier la sortie**. `cd` change le dossier courant du terminal de BUD. Chaque commande et la décision prise sont consignées dans `terminal.log` — jamais la sortie.
+
+BUDs travaille pendant l'exécution, puis il est content ou déçu selon le code de sortie.
+
 ## 26.15 — Musique, redessinée
 
 L'onglet **Musique** se lit d'un coup d'œil, sans rien de coupé ni de superposé.

@@ -23,6 +23,8 @@ struct ChatMsg {
     /// Des boutons sous la bulle : « Texte (OCR) », « Fusionner »… Chacun
     /// lance une vraie opération, qui répond dans sa propre bulle.
     var actions: [ChatAction] = []
+    /// Texte en police à chasse fixe : la sortie du terminal.
+    var mono = false
 }
 
 struct ChatAction {
@@ -144,6 +146,7 @@ enum BudBrain {
             • « combien d'espace reste-t-il ? » — état des disques
             • « vide la corbeille » ou « nettoie les résidus »
             • « éjecte les disques externes »
+            • « $ ls -la » — terminal : lecture seule exécutée, le reste sur votre validation
             • « lance un focus de 30 minutes » / « arrête le focus »
             • « note : rappeler le dentiste » — ajoute une note
             • « mes snippets » / « copie le snippet signature »
@@ -548,13 +551,17 @@ final class ChatBubble: NSView {
     private static let iconW: CGFloat = 34
     private static let imageMaxH: CGFloat = 150
 
-    private static func textHeight(_ text: String, width: CGFloat) -> CGFloat {
+    static func font(_ mono: Bool) -> NSFont {
+        mono ? NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular) : NSFont.systemFont(ofSize: 12.5)
+    }
+
+    private static func textHeight(_ text: String, width: CGFloat, mono: Bool = false) -> CGFloat {
         let p = NSMutableParagraphStyle()
-        p.lineBreakMode = .byWordWrapping
+        p.lineBreakMode = mono ? .byCharWrapping : .byWordWrapping
         let r = (text as NSString).boundingRect(
-            with: NSSize(width: width, height: 10_000),
+            with: NSSize(width: width, height: 100_000),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: NSFont.systemFont(ofSize: 12.5), .paragraphStyle: p])
+            attributes: [.font: font(mono), .paragraphStyle: p])
         return ceil(r.height)
     }
 
@@ -565,7 +572,7 @@ final class ChatBubble: NSView {
 
     static func height(for m: ChatMsg, width: CGFloat) -> CGFloat {
         let inner = width - 32 - (m.tool == nil ? 0 : iconW)
-        var h = textHeight(m.text, width: inner) + 26
+        var h = textHeight(m.text, width: inner, mono: m.mono) + 26
         let ih = imageHeight(m.image, width: inner)
         if ih > 0 { h += ih + 10 }
         if m.tapLabel != nil { h += 20 }
@@ -686,10 +693,10 @@ final class ChatBubble: NSView {
         }
 
         let p = NSMutableParagraphStyle()
-        p.lineBreakMode = .byWordWrapping
+        p.lineBreakMode = msg.mono ? .byCharWrapping : .byWordWrapping
         (msg.text as NSString).draw(
             with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: NSFont.systemFont(ofSize: 12.5),
+            attributes: [.font: ChatBubble.font(msg.mono),
                          .foregroundColor: TH.text.withAlphaComponent(msg.fromBud ? 0.92 : 1),
                          .paragraphStyle: p])
 
@@ -838,6 +845,14 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     }
 
     func send(_ text: String) {
+        // « $ commande » : le terminal, sous validation.
+        if let cmd = Self.terminalCommand(text) {
+            var m = ChatMsg(fromBud: false, text: "$ " + cmd, date: Date())
+            m.mono = true
+            append(m)
+            terminal(cmd)
+            return
+        }
         append(ChatMsg(fromBud: false, text: text, date: Date()))
         // Un outil demandé en toutes lettres passe par le même chemin que
         // la pilule : même confirmation, même bulle, mêmes expressions.
@@ -1067,13 +1082,13 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         })
     }
 
-    private func update(_ id: UUID, _ change: (inout ChatMsg) -> Void) {
+    func update(_ id: UUID, _ change: (inout ChatMsg) -> Void) {
         guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
         change(&messages[i])
         rebuild()
     }
 
-    private func append(_ m: ChatMsg) {
+    func append(_ m: ChatMsg) {
         messages.append(m)
         if messages.count > 60 { messages.removeFirst(messages.count - 60) }
         rebuild()
