@@ -1,5 +1,5 @@
 {
-  "version": "26.6",
+  "version": "26.7",
   "notes": "Canal de repli. Il pointe vers l'archive .zip de la version, que le bouton « Mettre à jour » de BUD sait installer ; une version très ancienne, dont le bouton ne fait qu'ouvrir une adresse, la télécharge dans le navigateur : décompressez-la et glissez BUD dans Applications. Les versions récentes lisent l'API des releases, avec l'empreinte SHA-256.",
-  "url": "https://github.com/Lahbib-colab/bud-premium/releases/download/v26.6/BUD-Premium-26.6.zip"
+  "url": "https://github.com/Lahbib-colab/bud-premium/releases/download/v26.7/BUD-Premium-26.7.zip"
 }
