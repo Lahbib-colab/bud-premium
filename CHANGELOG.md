@@ -2,6 +2,24 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.4 — Le courrier tel qu'il a été écrit
+
+### Courrier
+
+**Les accents réparés.** Le quoted-printable était décodé caractère par caractère : « =C3=A9 » devenait « Ã© ». Il est désormais décodé octet par octet, puis lu dans le jeu de caractères déclaré (UTF-8, ISO-8859-1 lu en Windows-1252, et les autres) — dans le corps comme dans les objets encodés.
+
+**Le message entier, mis en page.** Le lecteur ne montrait que les 8 premiers Ko de la première section, débarrassés de leurs balises : d'où les symboles et les morceaux de code au milieu du texte. BUD rapatrie maintenant le message complet en octets (jusqu'à 6 Mo), le découpe selon sa structure MIME, décode chaque partie et préfère la version HTML. Celle-ci s'affiche dans une vue web **sans JavaScript, sans cookies**, sous une politique de sécurité stricte : scripts, cadres, formulaires et gestionnaires d'événements retirés. Un courriel trop large est réduit à la largeur du panneau au lieu de défiler de côté.
+
+**Les images.** Les images intégrées (`cid:`) sont remplacées par leurs données, les images jointes s'affichent sous le message, les images distantes se chargent. Sauf pour un message signalé : une image distante est aussi un accusé de lecture, elle reste bloquée jusqu'au bouton « Afficher les images ». Un lien d'un message signalé demande confirmation avant de s'ouvrir.
+
+**Une fenêtre lisible et à la bonne taille.** Le panneau prenait le fond clair du système alors que ses textes sont dessinés pour le thème de BUD : blanc sur blanc. Il suit maintenant le thème de BUD, avec son verre en fond, et prend 760 points de large sur presque toute la hauteur de l'écran.
+
+**Plus rapide.** Les huit premiers messages de la boîte sont préparés en fond, sur une seule connexion, et gardés en mémoire : les ouvrir est instantané. Chaque ligne de la liste calcule une fois son aperçu, sa date et ses initiales, au lieu de le refaire à chaque survol. Les aperçus perdent les entités HTML (« &#233; ») et les caractères invisibles des envois en masse.
+
+### Flux
+
+**Plus rien de tronqué.** Nœuds resserrés : les sept sources et les quatre agents tiennent sans défilement. Le badge d'état monte sur la ligne du nom, la phrase de résultat prend toute la largeur du nœud, et le survol la montre en entier. Les cartes du bas passent en grille : plus de barre de défilement par-dessus leur texte, plus de titres coupés.
+
 ## 26.3 — La maison en volume
 
 ### Maison : trois façons de la voir

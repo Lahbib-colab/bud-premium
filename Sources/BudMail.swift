@@ -78,9 +78,14 @@ struct MailMessage: Codable {
     /// tabulations et les espaces insécables d'un courriel HTML converti
     /// deviennent un seul espace, sinon l'aperçu affiche des trous.
     var preview: String {
-        let flat = snippet
-            .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "&nbsp;", with: " ")
+        let flat = MailMessage.entities(snippet.prefix(6000)
+            .replacingOccurrences(of: "<(style|script|head|title)\\b[^>]*>[\\s\\S]*?</\\1\\s*>", with: " ",
+                                  options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression))
+            // Les caractères invisibles que les envois en masse glissent
+            // après l'objet pour remplir l'aperçu de Gmail.
+            .replacingOccurrences(of: "[\u{200B}-\u{200F}\u{034F}\u{FEFF}\u{00AD}\u{2060}]", with: "",
+                                  options: .regularExpression)
             // L'espace insécable est écrit en échappement Swift, et non en
             // « \u » d'expression régulière, qu'ICU n'accepte pas entre
             // accolades : la classe reçoit donc le caractère lui-même.
@@ -128,6 +133,36 @@ struct MailMessage: Codable {
         return NSColor(calibratedHue: hue, saturation: 0.52, brightness: 0.92, alpha: 1)
     }
 
+    /// Les entités HTML, nommées et numériques (« &#233; », « &#xE9; »).
+    static func entities(_ input: String) -> String {
+        guard input.contains("&") else { return input }
+        var s = input
+        for (e, c) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"),
+                       ("&eacute;", "é"), ("&egrave;", "è"), ("&ecirc;", "ê"), ("&agrave;", "à"), ("&acirc;", "â"),
+                       ("&ccedil;", "ç"), ("&ocirc;", "ô"), ("&ucirc;", "û"), ("&ugrave;", "ù"), ("&icirc;", "î"),
+                       ("&iuml;", "ï"), ("&euml;", "ë"), ("&oelig;", "œ"), ("&euro;", "€"), ("&rsquo;", "’"),
+                       ("&lsquo;", "‘"), ("&rdquo;", "”"), ("&ldquo;", "“"), ("&laquo;", "«"), ("&raquo;", "»"),
+                       ("&hellip;", "…"), ("&ndash;", "–"), ("&mdash;", "—"), ("&copy;", "©"), ("&reg;", "®"),
+                       ("&zwnj;", ""), ("&zwj;", "")] {
+            s = s.replacingOccurrences(of: e, with: c, options: .caseInsensitive)
+        }
+        if let re = try? NSRegularExpression(pattern: "&#(x?)([0-9A-Fa-f]{1,6});") {
+            let ns = s as NSString
+            var out = ""
+            var last = 0
+            for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+                out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+                let hexa = m.range(at: 1).length > 0
+                let v = UInt32(ns.substring(with: m.range(at: 2)), radix: hexa ? 16 : 10)
+                if let v = v, let u = UnicodeScalar(v) { out.unicodeScalars.append(u) }
+                last = m.range.location + m.range.length
+            }
+            out += ns.substring(from: last)
+            s = out
+        }
+        return s.replacingOccurrences(of: "&amp;", with: "&", options: .caseInsensitive)
+    }
+
     /// Le corps, prêt à lire. Beaucoup de courriels n'ont qu'une version
     /// HTML : affiché tel quel, on lirait des balises. On ne rend pas le
     /// HTML — on en extrait le texte, en gardant les sauts de paragraphe.
@@ -143,11 +178,9 @@ struct MailMessage: Codable {
                                        options: [.regularExpression, .caseInsensitive])
             s = s.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
         }
-        for (e, c) in [("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
-                       ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&eacute;", "é"),
-                       ("&egrave;", "è"), ("&agrave;", "à"), ("&ccedil;", "ç"), ("&euro;", "€")] {
-            s = s.replacingOccurrences(of: e, with: c, options: .caseInsensitive)
-        }
+        s = MailMessage.entities(s)
+            .replacingOccurrences(of: "[\u{200B}-\u{200F}\u{034F}\u{FEFF}\u{00AD}\u{2060}]", with: "",
+                                  options: .regularExpression)
         // Les espaces en fin de ligne et les lignes vides en rafale : un
         // courriel HTML converti en produit des dizaines.
         s = s.replacingOccurrences(of: "[ \\t\u{00A0}]+\n", with: "\n", options: .regularExpression)
@@ -501,7 +534,7 @@ enum MailRouter {
         return "Mail.app"
     }
 
-    private static func mode() -> (String, GmailAuthMode)? {
+    static func mode() -> (String, GmailAuthMode)? {
         if oauthReady, let x = GmailAuth.shared.xoauth2() {
             return (GmailAuth.shared.email, .oauth(x))
         }
@@ -626,10 +659,25 @@ final class MailRow: NSView {
     /// Au-delà de ce décalage, le geste déclenche son action au relâchement.
     private let trigger: CGFloat = 78
 
+    // Calculés une fois : l'aperçu passe trois expressions régulières sur
+    // huit kilo-octets, la date essaie plusieurs formats. Les refaire à
+    // chaque survol, pour soixante lignes, faisait saccader la liste.
+    private let previewText: String
+    private let whenText: String
+    private let senderText: String
+    private let initialsText: String
+    private let tintColor: NSColor
+
     init(frame: NSRect, message: MailMessage) {
         self.message = message
+        previewText = message.preview
+        whenText = message.shortDate
+        senderText = message.shortSender.isEmpty ? "(inconnu)" : message.shortSender
+        initialsText = message.initials
+        tintColor = message.tint
         super.init(frame: frame)
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -767,7 +815,7 @@ final class MailRow: NSView {
         // correspondant garde sa couleur, et on le reconnaît avant
         // d'avoir lu son nom.
         let av = NSRect(x: 14, y: r.midY - 17, width: 34, height: 34)
-        let tint = message.tint
+        let tint = tintColor
         if picking {
             // La case prend exactement la place de la pastille : la colonne
             // de texte ne bouge pas quand on entre en sélection.
@@ -788,7 +836,7 @@ final class MailRow: NSView {
             let ring = NSBezierPath(ovalIn: av.insetBy(dx: 0.5, dy: 0.5))
             ring.lineWidth = 1
             ring.stroke()
-            drawString(message.initials,
+            drawString(initialsText,
                        in: NSRect(x: av.minX, y: av.midY - 7.5, width: av.width, height: 15),
                        size: 12.5, weight: .bold, color: tint, align: .center)
         }
@@ -829,7 +877,7 @@ final class MailRow: NSView {
                        size: 9.5, weight: .bold, color: lvl.color, align: .center)
             rightEdge -= w + 8
         }
-        let when = message.shortDate
+        let when = whenText
         if !when.isEmpty {
             // Même rectangle que l'expéditeur : le texte étant dessiné
             // depuis le haut, les deux lignes partent du même bord.
@@ -840,7 +888,7 @@ final class MailRow: NSView {
             rightEdge -= dw + 10
         }
 
-        drawString(message.shortSender.isEmpty ? "(inconnu)" : message.shortSender,
+        drawString(senderText,
                    in: NSRect(x: x, y: line1.minY, width: max(60, rightEdge - x), height: line1.height),
                    size: 12.5, weight: message.unread ? .bold : .semibold, color: TH.text)
 
@@ -869,7 +917,7 @@ final class MailRow: NSView {
                    size: 9, weight: .semibold,
                    color: message.category.color.withAlphaComponent(0.85), align: .center)
 
-        let preview = message.preview
+        let preview = previewText
         if !preview.isEmpty {
             drawString(preview,
                        in: NSRect(x: x, y: line3.minY, width: max(60, catBox.minX - 10 - x),
@@ -1134,9 +1182,20 @@ final class MailPanelView: NSView {
         let r = readerWindow()
         r.show(m)
 
-        // Le corps des messages au-delà des premiers n'est pas encore là :
-        // on le demande maintenant et on remplit le panneau à l'arrivée.
-        guard m.snippet.isEmpty, !m.uid.isEmpty, MailRouter.gmailReady else { return }
+        // Le message complet — HTML, jeu de caractères, images —, depuis
+        // le cache s'il a été préparé, sinon rapatrié maintenant. Le texte
+        // déjà connu s'affiche en attendant.
+        if !m.uid.isEmpty, MailRouter.gmailReady, MailContentCache.shared.get(m.uid) == nil {
+            let uid = m.uid
+            if !m.snippet.isEmpty { r.setStatus("Mise en page du message…") }
+            MailContentCache.shared.load(uid) { [weak self] c in
+                guard let win = self?.reader, win.message?.uid == uid else { return }
+                if let c = c { win.setContent(c) }
+                else if !m.snippet.isEmpty { win.setStatus("Version complète indisponible : texte seul affiché.") }
+            }
+        }
+        guard m.snippet.isEmpty, !m.uid.isEmpty, MailRouter.gmailReady,
+              MailContentCache.shared.get(m.uid) == nil else { return }
         r.setBody("Chargement du message…")
         let uid = m.uid
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1155,7 +1214,9 @@ final class MailPanelView: NSView {
                     s.lastMessages[i].snippet = fetched
                 }
                 s.selected = filled
-                win.show(filled)
+                // La version complète est peut-être déjà arrivée : on ne la
+                // remplace pas par le texte seul.
+                if MailContentCache.shared.get(uid) == nil { win.show(filled) }
             }
         }
     }
@@ -1799,6 +1860,11 @@ final class MailPanelView: NSView {
         let newDanger = msgs.filter { $0.threat.level == .dangerous && !hadDanger.contains($0.uid) }
         lastMessages = msgs
         if !newDanger.isEmpty { onDanger?(newDanger.count) }
+        // Les premiers messages sont préparés en fond, sur une connexion :
+        // les ouvrir est ensuite instantané.
+        if MailRouter.gmailReady {
+            MailContentCache.shared.prefetch(msgs.prefix(8).map { $0.uid })
+        }
 
         // Le filtre ne change que ce qu'on voit : `lastMessages` garde tout,
         // sans quoi passer sur « Promotions » puis « Tous » aurait perdu le

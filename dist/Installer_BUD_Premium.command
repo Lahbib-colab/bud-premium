@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.3 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.4 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -6650,7 +6650,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.3"
+let budVersion = "26.4"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -10302,10 +10302,12 @@ final class FlowCanvasView: NSView {
 
     // Les mesures du graphe. Les colonnes extrêmes sont fixes, celle des
     // agents prend le reste.
-    private let pad: CGFloat = 14, gap: CGFloat = 54
-    private let srcW: CGFloat = 140, budW: CGFloat = 138
-    private let srcH: CGFloat = 30, srcGap: CGFloat = 8
-    private let agentH: CGFloat = 64, agentGap: CGFloat = 14
+    // Resserrées pour que sept sources et quatre agents tiennent sans
+    // défilement, et pour laisser aux agents la largeur de leur phrase.
+    private let pad: CGFloat = 12, gap: CGFloat = 40
+    private let srcW: CGFloat = 128, budW: CGFloat = 122
+    private let srcH: CGFloat = 26, srcGap: CGFloat = 5
+    private let agentH: CGFloat = 52, agentGap: CGFloat = 8
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -10317,8 +10319,8 @@ final class FlowCanvasView: NSView {
     /// défilement quand les agents se multiplient.
     func neededHeight() -> CGFloat {
         let m = BudAgentManager.shared
-        let s = CGFloat(m.sources.count) * (srcH + srcGap)
-        let a = CGFloat(m.agents.count) * (agentH + agentGap)
+        let s = CGFloat(m.sources.count) * (srcH + srcGap) - srcGap
+        let a = CGFloat(m.agents.count) * (agentH + agentGap) - agentGap
         return max(s, a, 190) + pad * 2
     }
 
@@ -10393,7 +10395,21 @@ final class FlowCanvasView: NSView {
 
     override func mouseMoved(with e: NSEvent) {
         let h = hit(convert(e.locationInWindow, from: nil))
-        if h != hover { hover = h; needsDisplay = true }
+        if h != hover {
+            hover = h
+            needsDisplay = true
+            // La phrase entière au survol : le nœud en montre le début.
+            switch h {
+            case .agent(let id)?:
+                let st = BudAgentManager.shared.state(id)
+                let a = BudAgentManager.shared.agent(id)
+                toolTip = [a?.name, st.line.isEmpty ? a?.summary : st.line].compactMap { $0 }.joined(separator: "\n")
+            case .source(let id)?:
+                toolTip = BudAgentManager.shared.sources.first { $0.id == id }?.note
+            default:
+                toolTip = nil
+            }
+        }
         if h != nil { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
     }
     override func mouseExited(with e: NSEvent) { hover = nil; NSCursor.arrow.set(); needsDisplay = true }
@@ -10548,19 +10564,20 @@ final class FlowCanvasView: NSView {
         NSRect(x: r.minX, y: r.minY, width: 4, height: r.height).fill()
         NSGraphicsContext.current?.restoreGraphicsState()
 
-        let tile = NSRect(x: r.minX + 14, y: r.maxY - 40, width: 28, height: 28)
+        let tile = NSRect(x: r.minX + 13, y: r.midY - 14, width: 28, height: 28)
         NSGradient(colors: [a.tint, a.tint.blended(withFraction: 0.35, of: .black) ?? a.tint])?
             .draw(in: NSBezierPath(roundedRect: tile, xRadius: 8, yRadius: 8), angle: -90)
         drawSymbol(a.icon, center: NSPoint(x: tile.midX, y: tile.midY), size: 13, weight: .semibold, color: .white)
 
-        drawString(a.name, in: NSRect(x: tile.maxX + 9, y: r.maxY - 33, width: r.maxX - tile.maxX - 20, height: 17),
-                   size: 12.5, weight: .bold, color: TH.text)
-
-        // En bas : la dernière ligne à gauche, le badge d'état à droite.
+        // En haut : le nom et le badge d'état ; en bas, la dernière phrase,
+        // sur toute la largeur — elle était coupée à moitié par le badge.
         var label = st.status.label
         if st.status == .needsApproval, let n = st.result?.approval?.items.count { label += " · \(n)" }
         let bw = textWidth(label, size: 9.5, weight: .bold) + 24
-        let badge = NSRect(x: r.maxX - bw - 8, y: r.minY + 7, width: bw, height: 16)
+        let badge = NSRect(x: r.maxX - bw - 8, y: r.maxY - 23, width: bw, height: 16)
+        let tx = tile.maxX + 9
+        drawString(a.name, in: NSRect(x: tx, y: r.maxY - 25, width: badge.minX - tx - 6, height: 17),
+                   size: 12.5, weight: .bold, color: TH.text)
         st.status.color.withAlphaComponent(0.18).setFill()
         capsule(badge).fill()
         if st.status == .running {
@@ -10578,7 +10595,7 @@ final class FlowCanvasView: NSView {
                    size: 9.5, weight: .bold, color: st.status.color)
 
         let line = st.line.isEmpty ? a.summary : st.line
-        drawString(line, in: NSRect(x: r.minX + 14, y: r.minY + 8, width: badge.minX - r.minX - 20, height: 14),
+        drawString(line, in: NSRect(x: tx, y: r.minY + 8, width: r.maxX - tx - 10, height: 14),
                    size: 10.5, weight: .medium, color: TH.dim(0.6))
 
         // Pendant le travail, un trait qui parcourt le bas du nœud : la
@@ -11204,12 +11221,15 @@ final class FlowPanelView: NSView {
             return BudCard(icon: a.icon, title: a.name.uppercased(), value: st.status.label,
                            detail: st.line.isEmpty ? "Pas encore lancé" : st.line, tint: a.tint)
         }
-        addCards(cards, placeholder: "")
+        addCards(cards, placeholder: "", top: inspector.bounds.height - 66)
     }
 
-    private func addCards(_ cards: [BudCard], placeholder: String) {
+    /// Les cartes en grille : autant de colonnes que la largeur en permet à
+    /// 180 points au moins, la hauteur partagée entre les rangées. Plus de
+    /// défilement de côté, dont la barre passait sur le texte des cartes.
+    private func addCards(_ cards: [BudCard], placeholder: String, top: CGFloat? = nil) {
         let W = inspector.bounds.width
-        let cw: CGFloat = 150, ch: CGFloat = 96, gapX: CGFloat = 10
+        let gapX: CGFloat = 10
         guard !cards.isEmpty else {
             if !placeholder.isEmpty {
                 inspector.addSubview(mkLabel(placeholder, NSRect(x: 16, y: 52, width: W - 32, height: 18),
@@ -11217,14 +11237,25 @@ final class FlowPanelView: NSView {
             }
             return
         }
-        let scroll = NSScrollView(frame: NSRect(x: 12, y: 10, width: W - 24, height: ch + 4))
+        let availW = W - 24
+        let availH = max(90, (top ?? (inspector.bounds.height - 130)) - 10)
+        let cols = max(1, min(cards.count, Int((availW + gapX) / (180 + gapX))))
+        let rows = (cards.count + cols - 1) / cols
+        let cw = (availW - CGFloat(cols - 1) * gapX - 8) / CGFloat(cols)
+        // Entre 80 et 96 points : au-dessous, le titre touche la valeur.
+        let fitH = (availH - CGFloat(rows - 1) * 8 - 4) / CGFloat(rows)
+        let ch = min(96, max(80, fitH))
+        let docH = CGFloat(rows) * ch + CGFloat(rows - 1) * 8 + 4
+        let scroll = NSScrollView(frame: NSRect(x: 12, y: 10, width: availW, height: min(availH, docH)))
         scroll.drawsBackground = false
-        scroll.hasHorizontalScroller = true
+        scroll.hasVerticalScroller = docH > availH
+        scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
-        let docW = max(W - 24, CGFloat(cards.count) * (cw + gapX) + 4)
-        let doc = NSView(frame: NSRect(x: 0, y: 0, width: docW, height: ch + 4))
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: availW, height: docH))
         for (i, c) in cards.enumerated() {
-            doc.addSubview(BudCardView(frame: NSRect(x: 4 + CGFloat(i) * (cw + gapX), y: 2, width: cw, height: ch), card: c))
+            let col = i % cols, row = i / cols
+            doc.addSubview(BudCardView(frame: NSRect(x: 4 + CGFloat(col) * (cw + gapX), y: 2 + CGFloat(row) * (ch + 8),
+                                                     width: cw, height: ch), card: c))
         }
         scroll.documentView = doc
         inspector.addSubview(scroll)
@@ -11423,6 +11454,19 @@ final class TLSLineSocket {
         }
     }
 
+    /// Lit exactement `n` octets : le littéral `{n}` d'une réponse IMAP.
+    /// Un message entier ne se lit pas ligne à ligne — ses octets ne sont
+    /// pas forcément de l'UTF-8, et les convertir en chaîne les abîmerait.
+    func readBytes(_ n: Int, timeout: TimeInterval = 30) -> Data? {
+        while buffer.count < n {
+            if !fill(timeout: timeout) { return nil }
+        }
+        let end = buffer.startIndex + n
+        let d = buffer.subdata(in: buffer.startIndex..<end)
+        buffer.removeSubrange(buffer.startIndex..<end)
+        return d
+    }
+
     @discardableResult
     func write(_ s: String, newline: Bool = true) -> Bool {
         let sem = DispatchSemaphore(value: 0)
@@ -11453,18 +11497,17 @@ func decodeMimeHeader(_ s: String) -> String {
               let txtR = Range(m.range(at: 3), in: s) else { continue }
         let enc = s[encR].uppercased()
         let txt = String(s[txtR])
+        let charset = Range(m.range(at: 1), in: s).map { String(s[$0]) }
         var decoded = txt
         if enc == "B" {
-            if let d = Data(base64Encoded: txt), let t = String(data: d, encoding: .utf8) { decoded = t }
-        } else {
-            var t = txt.replacingOccurrences(of: "_", with: " ")
-            while let r = t.range(of: "=[0-9A-Fa-f]{2}", options: .regularExpression) {
-                let hex = String(t[r]).dropFirst()
-                if let v = UInt8(hex, radix: 16) {
-                    t.replaceSubrange(r, with: String(UnicodeScalar(v)))
-                } else { break }
+            if let d = Data(base64Encoded: txt, options: .ignoreUnknownCharacters) {
+                decoded = MimeParser.string(d, charset: charset)
             }
-            decoded = t
+        } else {
+            // Les octets d'abord, le jeu de caractères ensuite : « =C3=A9 »
+            // est un seul « é » en UTF-8, pas « Ã© ».
+            let bytes = MimeParser.quotedPrintable(Data(txt.replacingOccurrences(of: "_", with: " ").utf8))
+            decoded = MimeParser.string(bytes, charset: charset)
         }
         if let wr = Range(NSRange(whole, in: s), in: out) ?? out.range(of: String(s[whole])) {
             out.replaceSubrange(wr, with: decoded)
@@ -11897,13 +11940,10 @@ enum GmailClient {
         var body = lines.joined(separator: "\n")
 
         // Quoted-printable : les coupures « = » en fin de ligne et les =XX.
+        // Décodé octet par octet puis lu en UTF-8 (ou Windows-1252) : un
+        // « =C3=A9 » converti caractère par caractère donnait « Ã© ».
         if body.contains("=\n") || body.range(of: "=[0-9A-Fa-f]{2}", options: .regularExpression) != nil {
-            body = body.replacingOccurrences(of: "=\n", with: "")
-            while let r = body.range(of: "=[0-9A-Fa-f]{2}", options: .regularExpression) {
-                let hex = String(body[r]).dropFirst()
-                guard let v = UInt8(hex, radix: 16) else { break }
-                body.replaceSubrange(r, with: String(UnicodeScalar(v)))
-            }
+            body = MimeParser.string(MimeParser.quotedPrintable(Data(body.utf8)), charset: nil)
         }
 
         // Partie encodée en base64 : sans décodage, l'analyse ne verrait rien.
@@ -11911,7 +11951,7 @@ enum GmailClient {
         if compact.count > 80,
            compact.range(of: "^[A-Za-z0-9+/=]+$", options: .regularExpression) != nil,
            let d = Data(base64Encoded: compact, options: .ignoreUnknownCharacters),
-           let decoded = String(data: d, encoding: .utf8) {
+           case let decoded = MimeParser.string(d, charset: nil), !decoded.isEmpty {
             body = decoded
         }
         return String(body.prefix(maxChars))
@@ -14560,9 +14600,14 @@ struct MailMessage: Codable {
     /// tabulations et les espaces insécables d'un courriel HTML converti
     /// deviennent un seul espace, sinon l'aperçu affiche des trous.
     var preview: String {
-        let flat = snippet
-            .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "&nbsp;", with: " ")
+        let flat = MailMessage.entities(snippet.prefix(6000)
+            .replacingOccurrences(of: "<(style|script|head|title)\\b[^>]*>[\\s\\S]*?</\\1\\s*>", with: " ",
+                                  options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression))
+            // Les caractères invisibles que les envois en masse glissent
+            // après l'objet pour remplir l'aperçu de Gmail.
+            .replacingOccurrences(of: "[\u{200B}-\u{200F}\u{034F}\u{FEFF}\u{00AD}\u{2060}]", with: "",
+                                  options: .regularExpression)
             // L'espace insécable est écrit en échappement Swift, et non en
             // « \u » d'expression régulière, qu'ICU n'accepte pas entre
             // accolades : la classe reçoit donc le caractère lui-même.
@@ -14610,6 +14655,36 @@ struct MailMessage: Codable {
         return NSColor(calibratedHue: hue, saturation: 0.52, brightness: 0.92, alpha: 1)
     }
 
+    /// Les entités HTML, nommées et numériques (« &#233; », « &#xE9; »).
+    static func entities(_ input: String) -> String {
+        guard input.contains("&") else { return input }
+        var s = input
+        for (e, c) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"),
+                       ("&eacute;", "é"), ("&egrave;", "è"), ("&ecirc;", "ê"), ("&agrave;", "à"), ("&acirc;", "â"),
+                       ("&ccedil;", "ç"), ("&ocirc;", "ô"), ("&ucirc;", "û"), ("&ugrave;", "ù"), ("&icirc;", "î"),
+                       ("&iuml;", "ï"), ("&euml;", "ë"), ("&oelig;", "œ"), ("&euro;", "€"), ("&rsquo;", "’"),
+                       ("&lsquo;", "‘"), ("&rdquo;", "”"), ("&ldquo;", "“"), ("&laquo;", "«"), ("&raquo;", "»"),
+                       ("&hellip;", "…"), ("&ndash;", "–"), ("&mdash;", "—"), ("&copy;", "©"), ("&reg;", "®"),
+                       ("&zwnj;", ""), ("&zwj;", "")] {
+            s = s.replacingOccurrences(of: e, with: c, options: .caseInsensitive)
+        }
+        if let re = try? NSRegularExpression(pattern: "&#(x?)([0-9A-Fa-f]{1,6});") {
+            let ns = s as NSString
+            var out = ""
+            var last = 0
+            for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+                out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+                let hexa = m.range(at: 1).length > 0
+                let v = UInt32(ns.substring(with: m.range(at: 2)), radix: hexa ? 16 : 10)
+                if let v = v, let u = UnicodeScalar(v) { out.unicodeScalars.append(u) }
+                last = m.range.location + m.range.length
+            }
+            out += ns.substring(from: last)
+            s = out
+        }
+        return s.replacingOccurrences(of: "&amp;", with: "&", options: .caseInsensitive)
+    }
+
     /// Le corps, prêt à lire. Beaucoup de courriels n'ont qu'une version
     /// HTML : affiché tel quel, on lirait des balises. On ne rend pas le
     /// HTML — on en extrait le texte, en gardant les sauts de paragraphe.
@@ -14625,11 +14700,9 @@ struct MailMessage: Codable {
                                        options: [.regularExpression, .caseInsensitive])
             s = s.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
         }
-        for (e, c) in [("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
-                       ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&eacute;", "é"),
-                       ("&egrave;", "è"), ("&agrave;", "à"), ("&ccedil;", "ç"), ("&euro;", "€")] {
-            s = s.replacingOccurrences(of: e, with: c, options: .caseInsensitive)
-        }
+        s = MailMessage.entities(s)
+            .replacingOccurrences(of: "[\u{200B}-\u{200F}\u{034F}\u{FEFF}\u{00AD}\u{2060}]", with: "",
+                                  options: .regularExpression)
         // Les espaces en fin de ligne et les lignes vides en rafale : un
         // courriel HTML converti en produit des dizaines.
         s = s.replacingOccurrences(of: "[ \\t\u{00A0}]+\n", with: "\n", options: .regularExpression)
@@ -14983,7 +15056,7 @@ enum MailRouter {
         return "Mail.app"
     }
 
-    private static func mode() -> (String, GmailAuthMode)? {
+    static func mode() -> (String, GmailAuthMode)? {
         if oauthReady, let x = GmailAuth.shared.xoauth2() {
             return (GmailAuth.shared.email, .oauth(x))
         }
@@ -15108,10 +15181,25 @@ final class MailRow: NSView {
     /// Au-delà de ce décalage, le geste déclenche son action au relâchement.
     private let trigger: CGFloat = 78
 
+    // Calculés une fois : l'aperçu passe trois expressions régulières sur
+    // huit kilo-octets, la date essaie plusieurs formats. Les refaire à
+    // chaque survol, pour soixante lignes, faisait saccader la liste.
+    private let previewText: String
+    private let whenText: String
+    private let senderText: String
+    private let initialsText: String
+    private let tintColor: NSColor
+
     init(frame: NSRect, message: MailMessage) {
         self.message = message
+        previewText = message.preview
+        whenText = message.shortDate
+        senderText = message.shortSender.isEmpty ? "(inconnu)" : message.shortSender
+        initialsText = message.initials
+        tintColor = message.tint
         super.init(frame: frame)
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -15249,7 +15337,7 @@ final class MailRow: NSView {
         // correspondant garde sa couleur, et on le reconnaît avant
         // d'avoir lu son nom.
         let av = NSRect(x: 14, y: r.midY - 17, width: 34, height: 34)
-        let tint = message.tint
+        let tint = tintColor
         if picking {
             // La case prend exactement la place de la pastille : la colonne
             // de texte ne bouge pas quand on entre en sélection.
@@ -15270,7 +15358,7 @@ final class MailRow: NSView {
             let ring = NSBezierPath(ovalIn: av.insetBy(dx: 0.5, dy: 0.5))
             ring.lineWidth = 1
             ring.stroke()
-            drawString(message.initials,
+            drawString(initialsText,
                        in: NSRect(x: av.minX, y: av.midY - 7.5, width: av.width, height: 15),
                        size: 12.5, weight: .bold, color: tint, align: .center)
         }
@@ -15311,7 +15399,7 @@ final class MailRow: NSView {
                        size: 9.5, weight: .bold, color: lvl.color, align: .center)
             rightEdge -= w + 8
         }
-        let when = message.shortDate
+        let when = whenText
         if !when.isEmpty {
             // Même rectangle que l'expéditeur : le texte étant dessiné
             // depuis le haut, les deux lignes partent du même bord.
@@ -15322,7 +15410,7 @@ final class MailRow: NSView {
             rightEdge -= dw + 10
         }
 
-        drawString(message.shortSender.isEmpty ? "(inconnu)" : message.shortSender,
+        drawString(senderText,
                    in: NSRect(x: x, y: line1.minY, width: max(60, rightEdge - x), height: line1.height),
                    size: 12.5, weight: message.unread ? .bold : .semibold, color: TH.text)
 
@@ -15351,7 +15439,7 @@ final class MailRow: NSView {
                    size: 9, weight: .semibold,
                    color: message.category.color.withAlphaComponent(0.85), align: .center)
 
-        let preview = message.preview
+        let preview = previewText
         if !preview.isEmpty {
             drawString(preview,
                        in: NSRect(x: x, y: line3.minY, width: max(60, catBox.minX - 10 - x),
@@ -15616,9 +15704,20 @@ final class MailPanelView: NSView {
         let r = readerWindow()
         r.show(m)
 
-        // Le corps des messages au-delà des premiers n'est pas encore là :
-        // on le demande maintenant et on remplit le panneau à l'arrivée.
-        guard m.snippet.isEmpty, !m.uid.isEmpty, MailRouter.gmailReady else { return }
+        // Le message complet — HTML, jeu de caractères, images —, depuis
+        // le cache s'il a été préparé, sinon rapatrié maintenant. Le texte
+        // déjà connu s'affiche en attendant.
+        if !m.uid.isEmpty, MailRouter.gmailReady, MailContentCache.shared.get(m.uid) == nil {
+            let uid = m.uid
+            if !m.snippet.isEmpty { r.setStatus("Mise en page du message…") }
+            MailContentCache.shared.load(uid) { [weak self] c in
+                guard let win = self?.reader, win.message?.uid == uid else { return }
+                if let c = c { win.setContent(c) }
+                else if !m.snippet.isEmpty { win.setStatus("Version complète indisponible : texte seul affiché.") }
+            }
+        }
+        guard m.snippet.isEmpty, !m.uid.isEmpty, MailRouter.gmailReady,
+              MailContentCache.shared.get(m.uid) == nil else { return }
         r.setBody("Chargement du message…")
         let uid = m.uid
         DispatchQueue.global(qos: .userInitiated).async {
@@ -15637,7 +15736,9 @@ final class MailPanelView: NSView {
                     s.lastMessages[i].snippet = fetched
                 }
                 s.selected = filled
-                win.show(filled)
+                // La version complète est peut-être déjà arrivée : on ne la
+                // remplace pas par le texte seul.
+                if MailContentCache.shared.get(uid) == nil { win.show(filled) }
             }
         }
     }
@@ -16281,6 +16382,11 @@ final class MailPanelView: NSView {
         let newDanger = msgs.filter { $0.threat.level == .dangerous && !hadDanger.contains($0.uid) }
         lastMessages = msgs
         if !newDanger.isEmpty { onDanger?(newDanger.count) }
+        // Les premiers messages sont préparés en fond, sur une connexion :
+        // les ouvrir est ensuite instantané.
+        if MailRouter.gmailReady {
+            MailContentCache.shared.prefetch(msgs.prefix(8).map { $0.uid })
+        }
 
         // Le filtre ne change que ce qu'on voit : `lastMessages` garde tout,
         // sans quoi passer sur « Promotions » puis « Tous » aurait perdu le
@@ -16430,12 +16536,19 @@ final class MailReaderWindow: NSWindowController {
 
     /// Hauteurs des deux états. Rétracté, il ne reste que l'en-tête :
     /// de quoi savoir quel message est ouvert sans qu'il occupe l'écran.
-    private static let fullHeight: CGFloat = 560
+    /// Le panneau prend la place qu'un courriel demande : 760 points de
+    /// large (un courriel HTML est dessiné pour 600 à 650), et la hauteur
+    /// de l'écran moins une marge.
+    private static var fullHeight: CGFloat = 640
     private static let retractedHeight: CGFloat = 132
-    private static let width: CGFloat = 620
+    private static var width: CGFloat = 760
 
-    private var body: NSTextView!
-    private var bodyScroll: NSScrollView!
+    private var bodyView: MailBodyView!
+    private var imagesBtn: GlassButton!
+    private var backdrop: NSVisualEffectView!
+    /// Ce qui est affiché, pour réafficher avec les images sur demande.
+    private var shown: MailContent?
+    private var imagesBlocked = false
     private var disc: InitialsDisc!
     private var fromLabel: NSTextField!
     private var addressLabel: NSTextField!
@@ -16479,6 +16592,10 @@ final class MailReaderWindow: NSWindowController {
     private var approved = false
 
     init() {
+        if let vf = NSScreen.main?.visibleFrame {
+            MailReaderWindow.width = min(780, max(560, vf.width * 0.5))
+            MailReaderWindow.fullHeight = min(860, max(480, vf.height * 0.86))
+        }
         let w = NSPanel(contentRect: NSRect(x: 0, y: 0,
                                             width: MailReaderWindow.width,
                                             height: MailReaderWindow.fullHeight),
@@ -16493,6 +16610,7 @@ final class MailReaderWindow: NSWindowController {
         // sans cela le lecteur passerait dessous dès qu'on rouvre BUD.
         w.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         w.minSize = NSSize(width: 460, height: MailReaderWindow.retractedHeight)
+        w.titlebarAppearsTransparent = true
         super.init(window: w)
         build()
     }
@@ -16506,6 +16624,16 @@ final class MailReaderWindow: NSWindowController {
         guard let content = window?.contentView else { return }
         let W = MailReaderWindow.width, H = MailReaderWindow.fullHeight
         content.autoresizesSubviews = true
+
+        // Le verre de BUD en fond. Sans lui le panneau prenait le fond clair
+        // du système, et les textes, dessinés pour le thème sombre de BUD,
+        // devenaient blancs sur blanc.
+        backdrop = NSVisualEffectView(frame: content.bounds)
+        backdrop.autoresizingMask = [.width, .height]
+        backdrop.blendingMode = .behindWindow
+        backdrop.material = .hudWindow
+        backdrop.state = .active
+        content.addSubview(backdrop)
 
         disc = InitialsDisc(frame: NSRect(x: 18, y: H - 66, width: 46, height: 46))
         disc.autoresizingMask = [.minYMargin]
@@ -16536,27 +16664,18 @@ final class MailReaderWindow: NSWindowController {
         attachHost.autoresizingMask = [.minYMargin, .width]
         content.addSubview(attachHost)
 
-        bodyScroll = NSScrollView(frame: NSRect(x: 12, y: 58, width: W - 24, height: H - 220))
-        bodyScroll.autoresizingMask = [.width, .height]
-        bodyScroll.hasVerticalScroller = true
-        bodyScroll.scrollerStyle = .overlay
-        bodyScroll.drawsBackground = false
-        body = NSTextView(frame: NSRect(x: 0, y: 0, width: W - 24, height: H - 220))
-        body.isEditable = false
-        body.isSelectable = true
-        body.drawsBackground = false
-        body.isRichText = false
-        body.textContainerInset = NSSize(width: 16, height: 14)
-        body.isVerticallyResizable = true
-        body.isHorizontallyResizable = false
-        body.autoresizingMask = [.width]
-        body.textContainer?.widthTracksTextView = true
-        let para = NSMutableParagraphStyle()
-        para.lineHeightMultiple = 1.40
-        para.paragraphSpacing = 8
-        body.defaultParagraphStyle = para
-        bodyScroll.documentView = body
-        content.addSubview(bodyScroll)
+        bodyView = MailBodyView(frame: NSRect(x: 12, y: 66, width: W - 24, height: H - 66 - 160))
+        bodyView.autoresizingMask = [.width, .height]
+        bodyView.confirmLink = { [weak self] u in self?.confirmOpen(u) ?? false }
+        content.addSubview(bodyView)
+
+        imagesBtn = GlassButton(frame: NSRect(x: W - 262, y: H - 50, width: 136, height: 30),
+                                title: "Afficher les images", icon: "photo", compact: true)
+        imagesBtn.autoresizingMask = [.minXMargin, .minYMargin]
+        imagesBtn.toolTip = "Les images distantes de ce message suspect sont bloquées : les charger dirait à l'expéditeur que vous l'avez ouvert."
+        imagesBtn.isHidden = true
+        imagesBtn.onClick = { [weak self] _ in self?.render(remote: true) }
+        content.addSubview(imagesBtn)
 
         statusLabel = mkLabel("", NSRect(x: 18, y: 40, width: W - 36, height: 15),
                               10.5, .regular, alpha: Typo.Ink.muted)
@@ -16777,10 +16896,10 @@ final class MailReaderWindow: NSWindowController {
         let D = drawerOpen ? MailReaderWindow.drawerHeight : 0
         drawer.frame = NSRect(x: 12, y: 58, width: W - 24,
                               height: MailReaderWindow.drawerHeight)
-        let bodyTop = H - 152
+        let bodyTop = attachHost.isHidden ? H - 122 : H - 160
         let bodyBottom = 66 + D
-        bodyScroll.frame = NSRect(x: 12, y: bodyBottom, width: W - 24,
-                                  height: max(60, bodyTop - bodyBottom))
+        bodyView.frame = NSRect(x: 12, y: bodyBottom, width: W - 24,
+                                height: max(60, bodyTop - bodyBottom))
     }
 
     // ─────────────────────────────────────────────────────────
@@ -16808,9 +16927,19 @@ final class MailReaderWindow: NSWindowController {
 
         buildAttachments(m)
         buildActions(m)
-        setBody(m.readableBody.isEmpty
-                ? "Le corps de ce message n'a pas encore été rapatrié."
-                : m.readableBody)
+        applyTheme()
+        relayout()
+        if let c = MailContentCache.shared.get(m.uid) {
+            setContent(c)
+        } else {
+            shown = nil
+            imagesBlocked = false
+            imagesBtn.isHidden = true
+            setStatus("")
+            setBody(m.readableBody.isEmpty
+                    ? "Le corps de ce message n'a pas encore été rapatrié."
+                    : m.readableBody)
+        }
 
         if retracted { toggleRetract() }
         showWindow(nil)
@@ -16819,14 +16948,49 @@ final class MailReaderWindow: NSWindowController {
     }
 
     func setBody(_ text: String) {
-        body.string = text
-        if let para = body.defaultParagraphStyle {
-            let all = NSRange(location: 0, length: body.string.utf16.count)
-            body.textStorage?.addAttributes([.paragraphStyle: para,
-                                             .font: NSFont.systemFont(ofSize: 13),
-                                             .foregroundColor: TH.dim(0.88)], range: all)
+        bodyView.showText(text)
+    }
+
+    /// Le message complet, tel qu'il a été écrit.
+    func setContent(_ c: MailContent) {
+        shown = c
+        render(remote: (message?.threat.level ?? .clean) == .clean)
+    }
+
+    private func render(remote: Bool) {
+        guard let c = shown else { return }
+        let p = MailRenderer.page(c, dark: TH.dark, remote: remote)
+        bodyView.show(html: p.html, paperWhite: p.isHTML)
+        let blocked = p.hasRemote && !remote
+        imagesBlocked = blocked
+        imagesBtn.isHidden = !blocked || retracted
+        if blocked {
+            setStatus("Images distantes bloquées : message signalé. « Afficher les images » pour les charger.")
+        } else if remote && p.hasRemote && (message?.threat.level ?? .clean) != .clean {
+            setStatus("Images distantes chargées à votre demande.")
+        } else {
+            setStatus("")
         }
-        body.scroll(NSPoint(x: 0, y: 0))
+    }
+
+    /// Le panneau suit le thème de BUD, pas celui du système : ses textes
+    /// sont dessinés pour lui.
+    private func applyTheme() {
+        window?.appearance = NSAppearance(named: TH.dark ? .darkAqua : .aqua)
+        backdrop.material = TH.dark ? .hudWindow : .popover
+        window?.backgroundColor = TH.dark ? NSColor(calibratedWhite: 0.08, alpha: 1) : NSColor(calibratedWhite: 0.97, alpha: 1)
+    }
+
+    /// Un lien d'un message signalé ne s'ouvre qu'après confirmation.
+    private func confirmOpen(_ u: URL) -> Bool {
+        guard let m = message, m.threat.level != .clean else { return true }
+        let a = NSAlert()
+        a.messageText = "Ouvrir ce lien d'un message signalé ?"
+        a.informativeText = "\(u.host ?? u.absoluteString)\n\nCe message est classé « \(m.threat.level.label) ». N'y saisissez ni mot de passe ni coordonnées bancaires."
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Annuler")
+        a.addButton(withTitle: "Ouvrir")
+        return a.runModal() == .alertSecondButtonReturn
     }
 
     func setStatus(_ s: String) { statusLabel.stringValue = s }
@@ -16967,7 +17131,8 @@ final class MailReaderWindow: NSWindowController {
         f.size.height = target
         f.origin.y = top - target
 
-        bodyScroll.isHidden = retracted
+        bodyView.isHidden = retracted
+        imagesBtn.isHidden = retracted || !imagesBlocked
         statusLabel.isHidden = retracted
         actionRow.isHidden = retracted
         attachHost.isHidden = retracted || attachHost.subviews.isEmpty
@@ -16988,6 +17153,568 @@ final class MailReaderWindow: NSWindowController {
     }
 }
 EOF_BUDMAILREADER_SWIFT
+
+cat << 'EOF_BUDMAILRENDER_SWIFT' > "$SRC_DIR/BudMailRender.swift"
+import Cocoa
+import WebKit
+
+// ═══════════════════════════════════════════════════════════
+//  Lire un courriel comme il a été écrit
+//
+//  Jusqu'ici le lecteur montrait les 8 premiers kilo-octets de
+//  la première section, débarrassés de leurs balises. D'où les
+//  trois défauts qu'on voyait : des accents en « Ã© » (le
+//  quoted-printable décodé caractère par caractère au lieu
+//  d'octet par octet), des symboles au milieu du texte (le
+//  texte brut d'une page faite pour être mise en page) et pas
+//  une image.
+//
+//  Désormais le message entier est rapatrié, en octets, puis :
+//    1. découpé selon sa structure MIME, partie par partie ;
+//    2. chaque partie décodée (base64, quoted-printable) puis
+//       lue dans SON jeu de caractères ;
+//    3. la version HTML préférée, ses images intégrées
+//       (cid:) remplacées par leurs données ;
+//    4. affichée dans une vue web sans JavaScript, sans
+//       cookies, sous une politique de sécurité stricte.
+//
+//  Un message suspect n'a pas droit aux images distantes : une
+//  image distante est aussi un accusé de lecture.
+// ═══════════════════════════════════════════════════════════
+
+/// Ce qu'un message a à montrer.
+struct MailContent {
+    var html: String?
+    var text: String?
+    /// Les images intégrées, par Content-ID : (type, octets).
+    var inline: [String: (String, Data)] = [:]
+    /// Les images jointes sans référence dans le HTML : montrées en bas.
+    var loose: [(String, Data)] = []
+    /// Le message a été coupé au rapatriement (très gros).
+    var truncated = false
+}
+
+enum MimeParser {
+
+    // ── Jeux de caractères ──
+
+    /// Des octets vers du texte, dans le jeu déclaré ; à défaut UTF-8, puis
+    /// Windows-1252 — le « Latin-1 » réel de la plupart des messages qui se
+    /// disent ISO-8859-1.
+    static func string(_ d: Data, charset: String?) -> String {
+        if let raw = charset?.trimmingCharacters(in: CharacterSet(charactersIn: "\"' ")).lowercased(),
+           !raw.isEmpty {
+            let name = raw == "iso-8859-1" || raw == "latin1" || raw == "us-ascii" ? "windows-1252" : raw
+            let cf = CFStringConvertIANACharSetNameToEncoding(name as CFString)
+            if cf != kCFStringEncodingInvalidId {
+                let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))
+                if let s = String(data: d, encoding: enc) { return s }
+            }
+        }
+        if let s = String(data: d, encoding: .utf8) { return s }
+        if let s = String(data: d, encoding: .windowsCP1252) { return s }
+        return String(decoding: d, as: UTF8.self)
+    }
+
+    // ── Encodages de transfert ──
+
+    private static func hex(_ c: UInt8) -> UInt8? {
+        switch c {
+        case 48...57:  return c - 48
+        case 65...70:  return c - 55
+        case 97...102: return c - 87
+        default:       return nil
+        }
+    }
+
+    /// Quoted-printable, octet par octet : « =C3=A9 » donne deux octets,
+    /// qui ensemble font un « é ».
+    static func quotedPrintable(_ d: Data) -> Data {
+        let b = [UInt8](d)
+        var out = Data(capacity: b.count)
+        var i = 0
+        while i < b.count {
+            let x = b[i]
+            if x == 61 {   // =
+                // Coupure douce : « = » en fin de ligne, éventuellement
+                // suivi d'espaces, disparaît avec son retour à la ligne.
+                var j = i + 1
+                while j < b.count, b[j] == 32 || b[j] == 9 { j += 1 }
+                if j < b.count, b[j] == 13 || b[j] == 10 {
+                    if b[j] == 13, j + 1 < b.count, b[j + 1] == 10 { j += 1 }
+                    i = j + 1
+                    continue
+                }
+                if j >= b.count { break }
+                if i + 2 < b.count, let h = hex(b[i + 1]), let l = hex(b[i + 2]) {
+                    out.append(h << 4 | l)
+                    i += 3
+                    continue
+                }
+            }
+            out.append(x)
+            i += 1
+        }
+        return out
+    }
+
+    private static func decode(_ d: Data, _ enc: String) -> Data {
+        switch enc {
+        case "base64":
+            let s = String(decoding: d, as: UTF8.self)
+            return Data(base64Encoded: s, options: .ignoreUnknownCharacters) ?? Data()
+        case "quoted-printable":
+            return quotedPrintable(d)
+        default:
+            return d
+        }
+    }
+
+    // ── En-têtes ──
+
+    private static func split(_ d: Data) -> ([String: String], Data) {
+        let crlf = d.range(of: Data([13, 10, 13, 10]))
+        let lf = d.range(of: Data([10, 10]))
+        let cut: Range<Data.Index>?
+        switch (crlf, lf) {
+        case let (a?, b?): cut = a.lowerBound <= b.lowerBound ? a : b
+        case let (a?, nil): cut = a
+        case let (nil, b?): cut = b
+        default: cut = nil
+        }
+        guard let c = cut else { return ([:], d) }
+        let head = String(decoding: d.subdata(in: d.startIndex..<c.lowerBound), as: UTF8.self)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n[ \t]+", with: " ", options: .regularExpression)
+        var h: [String: String] = [:]
+        for line in head.split(separator: "\n") {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let k = line[line.startIndex..<colon].lowercased().trimmingCharacters(in: .whitespaces)
+            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if h[k] == nil { h[k] = v }
+        }
+        return (h, d.subdata(in: c.upperBound..<d.endIndex))
+    }
+
+    /// « text/html; charset="utf-8" » → ("text/html", ["charset": "utf-8"]).
+    private static func params(_ v: String) -> (String, [String: String]) {
+        let parts = v.split(separator: ";", omittingEmptySubsequences: true)
+        let main = parts.first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+        var p: [String: String] = [:]
+        for raw in parts.dropFirst() {
+            guard let eq = raw.firstIndex(of: "=") else { continue }
+            var k = raw[raw.startIndex..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            var val = raw[raw.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if val.hasPrefix("\"") && val.hasSuffix("\"") && val.count >= 2 { val = String(val.dropFirst().dropLast()) }
+            // RFC 2231 : « filename*=utf-8''nom%20%C3%A9 ».
+            if k.hasSuffix("*") {
+                k.removeLast()
+                if let q = val.range(of: "''") { val = String(val[q.upperBound...]) }
+                val = val.removingPercentEncoding ?? val
+            }
+            p[k] = val
+        }
+        return (main, p)
+    }
+
+    // ── Structure ──
+
+    /// Les parties d'un multipart, entre ses délimiteurs.
+    private static func parts(_ body: Data, boundary: String) -> [Data] {
+        let delim = Data(("--" + boundary).utf8)
+        var out: [Data] = []
+        var marks: [Range<Data.Index>] = []
+        var from = body.startIndex
+        while from < body.endIndex, let r = body.range(of: delim, in: from..<body.endIndex) {
+            marks.append(r)
+            from = r.upperBound
+        }
+        guard marks.count >= 1 else { return [] }
+        for (i, m) in marks.enumerated() {
+            // « --frontière-- » ferme le multipart.
+            if m.upperBound + 1 < body.endIndex, body[m.upperBound] == 45, body[m.upperBound + 1] == 45 { break }
+            // Le reste de la ligne du délimiteur.
+            var start = m.upperBound
+            while start < body.endIndex, body[start] != 10 { start += 1 }
+            if start < body.endIndex { start += 1 }
+            let end = i + 1 < marks.count ? marks[i + 1].lowerBound : body.endIndex
+            guard start < end else { continue }
+            var e = end
+            // Le retour à la ligne qui précède le délimiteur suivant lui appartient.
+            if e > start, body[e - 1] == 10 { e -= 1 }
+            if e > start, body[e - 1] == 13 { e -= 1 }
+            out.append(body.subdata(in: start..<e))
+        }
+        return out
+    }
+
+    static func parse(_ raw: Data) -> MailContent {
+        var c = MailContent()
+        walk(raw, &c, depth: 0)
+        return c
+    }
+
+    private static func walk(_ d: Data, _ c: inout MailContent, depth: Int) {
+        guard depth < 12 else { return }
+        let (h, body) = split(d)
+        let (type, p) = params(h["content-type"] ?? "text/plain; charset=us-ascii")
+        let enc = (h["content-transfer-encoding"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+
+        if type.hasPrefix("multipart/"), let b = p["boundary"], !b.isEmpty {
+            for part in parts(body, boundary: b) { walk(part, &c, depth: depth + 1) }
+            return
+        }
+        if type == "message/rfc822" {
+            walk(decode(body, enc), &c, depth: depth + 1)
+            return
+        }
+        let data = decode(body, enc)
+        let (disp, dp) = params(h["content-disposition"] ?? "")
+        let attached = disp == "attachment"
+        if type == "text/html" && !attached && c.html == nil {
+            var cs = p["charset"]
+            if cs == nil {
+                // Sans jeu déclaré dans l'en-tête, le HTML le dit souvent lui-même.
+                let peek = String(decoding: data.prefix(4096), as: UTF8.self)
+                if let r = peek.range(of: "charset=[\"']?([A-Za-z0-9_\\-]+)", options: [.regularExpression, .caseInsensitive]) {
+                    cs = String(peek[r]).components(separatedBy: "=").last?
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                }
+            }
+            c.html = string(data, charset: cs)
+        } else if type == "text/plain" && !attached && c.text == nil {
+            c.text = string(data, charset: p["charset"])
+        } else if type.hasPrefix("image/"), !data.isEmpty, data.count < 6_000_000 {
+            if let id = h["content-id"]?.trimmingCharacters(in: CharacterSet(charactersIn: "<> ")), !id.isEmpty {
+                c.inline[id] = (type, data)
+            } else if c.loose.count < 8 {
+                _ = dp
+                c.loose.append((type, data))
+            }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Rapatriement : le message entier, en octets
+// ═══════════════════════════════════════════════════════════
+
+extension GmailClient {
+    /// Plusieurs messages complets sur une seule connexion : ouvrir une
+    /// session TLS et s'authentifier coûte plus cher que lire un message.
+    /// Chaque message est plafonné : au-delà, ce sont des pièces jointes,
+    /// que le lecteur va chercher à part.
+    static func rawMessages(user: String, auth: GmailAuthMode, uids: [String],
+                            maxBytes: Int = 6_000_000) -> [String: Data] {
+        let wanted = uids.filter { !$0.isEmpty && $0.allSatisfy { $0.isNumber } }
+        guard !wanted.isEmpty, let s = TLSLineSocket(host: imapHost, port: 993) else { return [:] }
+        defer { s.close() }
+        _ = s.readLine()
+        switch auth {
+        case .appPassword(let p): s.write("m1 LOGIN \"\(user)\" \"\(normalizedPassword(p))\"")
+        case .oauth(let token):   s.write("m1 AUTHENTICATE XOAUTH2 \(token)")
+        }
+        var logged = false
+        while let l = s.readLine() {
+            if l.hasPrefix("m1 OK") { logged = true; break }
+            if l.hasPrefix("m1 NO") || l.hasPrefix("m1 BAD") { break }
+            if l.hasPrefix("+ ") { s.write("") }
+        }
+        guard logged else { return [:] }
+        // EXAMINE : lire ici ne marque rien comme lu.
+        s.write("m2 EXAMINE INBOX")
+        while let l = s.readLine() { if l.hasPrefix("m2 ") { break } }
+
+        var out: [String: Data] = [:]
+        for (i, uid) in wanted.enumerated() {
+            let tag = "f\(i)"
+            s.write("\(tag) UID FETCH \(uid) (BODY.PEEK[]<0.\(maxBytes)>)")
+            var got: Data?
+            while let l = s.readLine(timeout: 30) {
+                if l.hasPrefix("\(tag) ") { break }
+                if got == nil, l.hasPrefix("*"),
+                   let r = l.range(of: "\\{[0-9]+\\}$", options: .regularExpression),
+                   let n = Int(l[r].dropFirst().dropLast()), n > 0 {
+                    got = s.readBytes(n)
+                    if got == nil { break }
+                }
+            }
+            if let d = got { out[uid] = d }
+        }
+        s.write("m9 LOGOUT")
+        return out
+    }
+}
+
+/// Les messages déjà lus et analysés, en mémoire : rouvrir un message est
+/// instantané, et ceux du haut de la boîte sont préparés d'avance.
+final class MailContentCache {
+    static let shared = MailContentCache()
+    private var store: [String: MailContent] = [:]
+    private var order: [String] = []
+    private var inflight: Set<String> = []
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "fr.lahbib.bud.mailcontent", qos: .userInitiated)
+
+    func get(_ uid: String) -> MailContent? {
+        lock.lock(); defer { lock.unlock() }
+        return store[uid]
+    }
+
+    private func put(_ uid: String, _ c: MailContent) {
+        lock.lock(); defer { lock.unlock() }
+        store[uid] = c
+        order.removeAll { $0 == uid }
+        order.append(uid)
+        // Une cinquantaine de messages : la mémoire reste raisonnable même
+        // avec des images intégrées.
+        while order.count > 50 { store[order.removeFirst()] = nil }
+    }
+
+    /// Charge un message (ou le rend s'il est déjà là), sur le fil principal.
+    func load(_ uid: String, done: @escaping (MailContent?) -> Void) {
+        if let c = get(uid) { done(c); return }
+        queue.async { [weak self] in
+            guard let s = self else { return }
+            if let c = s.get(uid) { DispatchQueue.main.async { done(c) }; return }
+            let c = s.fetch([uid])[uid]
+            DispatchQueue.main.async { done(c) }
+        }
+    }
+
+    /// Prépare en fond les premiers messages de la boîte, sur une connexion.
+    func prefetch(_ uids: [String]) {
+        lock.lock()
+        let todo = uids.filter { store[$0] == nil && !inflight.contains($0) }.prefix(8)
+        todo.forEach { inflight.insert($0) }
+        lock.unlock()
+        guard !todo.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            _ = self?.fetch(Array(todo))
+        }
+    }
+
+    private func fetch(_ uids: [String]) -> [String: MailContent] {
+        defer {
+            lock.lock(); uids.forEach { inflight.remove($0) }; lock.unlock()
+        }
+        guard let (user, auth) = MailRouter.mode() else { return [:] }
+        let cap = 6_000_000
+        var out: [String: MailContent] = [:]
+        for (uid, raw) in GmailClient.rawMessages(user: user, auth: auth, uids: uids, maxBytes: cap) {
+            var c = MimeParser.parse(raw)
+            c.truncated = raw.count >= cap
+            if c.html == nil && c.text == nil && c.loose.isEmpty { continue }
+            put(uid, c)
+            out[uid] = c
+        }
+        return out
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Mise en page
+// ═══════════════════════════════════════════════════════════
+
+enum MailRenderer {
+
+    private static func esc(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    private static func rx(_ s: String, _ p: String, _ t: String) -> String {
+        s.replacingOccurrences(of: p, with: t, options: [.regularExpression, .caseInsensitive])
+    }
+
+    /// Retire ce qui pourrait agir : scripts, cadres, objets, formulaires,
+    /// gestionnaires d'événements, liens `javascript:`. Le JavaScript est de
+    /// toute façon coupé dans la vue ; ceci retire aussi ce qu'il resterait
+    /// de visible et d'inutile.
+    static func sanitize(_ html: String) -> String {
+        var s = html
+        s = rx(s, "<script\\b[\\s\\S]*?</script\\s*>", "")
+        s = rx(s, "<(iframe|object|embed|applet|frameset|noscript)\\b[\\s\\S]*?</\\1\\s*>", "")
+        s = rx(s, "<(script|iframe|object|embed|applet|frame|frameset|base|link\\b(?![^>]*stylesheet))\\b[^>]*>", "")
+        s = rx(s, "<meta\\b[^>]*(http-equiv|charset)[^>]*>", "")
+        s = rx(s, "</?form\\b[^>]*>", "")
+        s = rx(s, "\\son[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)", "")
+        s = rx(s, "(href|src|action)\\s*=\\s*([\"'])\\s*(javascript|vbscript|data:text/html)[^\"']*\\2", "$1=$2#$2")
+        return s
+    }
+
+    private static func dataURI(_ mime: String, _ d: Data) -> String {
+        "data:\(mime);base64," + d.base64EncodedString()
+    }
+
+    private static func gallery(_ c: MailContent) -> String {
+        guard !c.loose.isEmpty else { return "" }
+        return "<div class=\"bud-gallery\">" + c.loose.map { "<img src=\"\(dataURI($0.0, $0.1))\" alt=\"\">" }.joined() + "</div>"
+    }
+
+    /// La page à afficher. `remote` autorise les images distantes.
+    /// Rend aussi vrai si le message contenait des images distantes.
+    static func page(_ c: MailContent, dark: Bool, remote: Bool) -> (html: String, hasRemote: Bool, isHTML: Bool) {
+        let img = remote ? "data: https: http:" : "data:"
+        let csp = "default-src 'none'; img-src \(img); style-src 'unsafe-inline' https: http:; font-src data: https: http:; media-src 'none'; form-action 'none'"
+        let head = """
+        <meta http-equiv="Content-Security-Policy" content="\(csp)">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="light">
+        """
+        if var h = c.html, !h.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            h = sanitize(h)
+            // Les images intégrées : cid:… → leurs octets.
+            for (id, v) in c.inline {
+                let uri = dataURI(v.0, v.1)
+                h = h.replacingOccurrences(of: "cid:" + id, with: uri, options: .caseInsensitive)
+                if let enc = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed), enc != id {
+                    h = h.replacingOccurrences(of: "cid:" + enc, with: uri, options: .caseInsensitive)
+                }
+            }
+            let hasRemote = h.range(of: "(src|background)\\s*=\\s*[\"']?\\s*https?:|url\\(\\s*[\"']?https?:",
+                                    options: [.regularExpression, .caseInsensitive]) != nil
+            // Une feuille de papier blanche : les courriels HTML sont dessinés
+            // pour elle, et les repeindre en sombre casserait leurs couleurs.
+            let style = """
+            <style>
+            html{background:#ffffff}
+            body{margin:0;padding:18px 20px;font:14px/1.45 -apple-system,"Helvetica Neue",Helvetica,Arial,sans-serif;color:#1d1d1f;overflow-wrap:break-word;-webkit-text-size-adjust:100%}
+            img{max-width:100%;height:auto}
+            table{border-collapse:collapse}
+            pre{white-space:pre-wrap}
+            a{color:#0a64d8}
+            .bud-gallery img{display:block;margin:14px auto 0;border-radius:10px}
+            </style>
+            """
+            let extra = gallery(c) + (c.truncated ? "<p style=\"color:#888;font-size:12px\">Message tronqué : il dépasse 6 Mo.</p>" : "")
+            var doc: String
+            if let r = h.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+                doc = h
+                doc.insert(contentsOf: head + style, at: r.upperBound)
+            } else {
+                doc = "<!doctype html><html><head>" + head + style + "</head><body>" + h + "</body></html>"
+            }
+            if let r = doc.range(of: "</body>", options: [.caseInsensitive, .backwards]) {
+                doc.insert(contentsOf: extra, at: r.lowerBound)
+            } else {
+                doc += extra
+            }
+            return (doc, hasRemote, true)
+        }
+        return (plain(c.text ?? "", dark: dark, extra: gallery(c)), false, false)
+    }
+
+    /// Le texte brut, mis en page aux couleurs de BUD, liens cliquables.
+    static func plain(_ text: String, dark: Bool, extra: String = "") -> String {
+        var t = esc(text.replacingOccurrences(of: "\r\n", with: "\n"))
+        t = t.replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+        t = t.replacingOccurrences(of: "(https?://[^\\s<>\"']+[^\\s<>\"'.,;:!?)\\]])",
+                                   with: "<a href=\"$1\">$1</a>", options: .regularExpression)
+        let fg = dark ? "rgba(255,255,255,.88)" : "rgba(0,0,0,.84)"
+        let link = dark ? "#6cb2ff" : "#0a64d8"
+        return """
+        <!doctype html><html><head>
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+        <style>
+        html,body{background:transparent}
+        body{margin:0;padding:14px 18px;font:13.5px/1.55 -apple-system,"Helvetica Neue",sans-serif;color:\(fg);white-space:pre-wrap;overflow-wrap:anywhere}
+        a{color:\(link);text-decoration:none}
+        img{max-width:100%;height:auto;display:block;margin:14px auto 0;border-radius:10px}
+        </style></head><body>\(t)\(extra)</body></html>
+        """
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  La vue
+// ═══════════════════════════════════════════════════════════
+
+/// Une vue web de lecture : pas de JavaScript, pas de cookies, pas de
+/// navigation. Un lien ouvre le navigateur ; la page s'ajuste à la largeur.
+final class MailBodyView: NSView, WKNavigationDelegate {
+    private let web: WKWebView
+    private let paper = NSView()
+    /// Consulté avant d'ouvrir un lien : un message suspect demande confirmation.
+    var confirmLink: ((URL) -> Bool)?
+    private var isHTML = false
+
+    override init(frame: NSRect) {
+        let cfg = WKWebViewConfiguration()
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
+        cfg.websiteDataStore = .nonPersistent()
+        cfg.suppressesIncrementalRendering = true
+        web = WKWebView(frame: NSRect(origin: .zero, size: frame.size), configuration: cfg)
+        super.init(frame: frame)
+        wantsLayer = true
+        paper.frame = bounds
+        paper.autoresizingMask = [.width, .height]
+        paper.wantsLayer = true
+        paper.layer?.cornerRadius = 12
+        paper.layer?.masksToBounds = true
+        addSubview(paper)
+        web.frame = paper.bounds
+        web.autoresizingMask = [.width, .height]
+        web.navigationDelegate = self
+        web.setValue(false, forKey: "drawsBackground")
+        web.allowsMagnification = true
+        paper.addSubview(web)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(html: String, paperWhite: Bool) {
+        isHTML = paperWhite
+        paper.layer?.backgroundColor = paperWhite ? NSColor.white.cgColor : NSColor.clear.cgColor
+        web.pageZoom = 1
+        web.loadHTMLString(html, baseURL: nil)
+    }
+
+    func showText(_ text: String) {
+        show(html: MailRenderer.plain(text, dark: TH.dark), paperWhite: false)
+    }
+
+    /// Un courriel dessiné pour 640 points dans une vue de 600 : on réduit
+    /// d'autant plutôt que de faire défiler de côté.
+    private func fit() {
+        guard isHTML else { return }
+        web.evaluateJavaScript("Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0)") { [weak self] v, _ in
+            guard let s = self, let w = (v as? NSNumber).map({ CGFloat($0.doubleValue) }), w > 0 else { return }
+            let avail = s.web.bounds.width
+            if w > avail + 4 { s.web.pageZoom = max(0.55, (avail / w * 100).rounded(.down) / 100) }
+        }
+    }
+
+    func webView(_ w: WKWebView, didFinish n: WKNavigation!) { fit() }
+
+    override func setFrameSize(_ s: NSSize) {
+        let changed = abs(s.width - frame.width) > 1
+        super.setFrameSize(s)
+        if changed && isHTML {
+            web.pageZoom = 1
+            fit()
+        }
+    }
+
+    func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        // Seul le document qu'on a chargé s'affiche ici ; tout le reste est
+        // un clic, qui part dans le navigateur.
+        if a.navigationType == .other, a.request.url?.scheme == "about" || a.request.url == nil {
+            decisionHandler(.allow); return
+        }
+        if a.targetFrame?.isMainFrame == true, a.navigationType == .other,
+           a.request.url?.absoluteString == "about:blank" {
+            decisionHandler(.allow); return
+        }
+        decisionHandler(.cancel)
+        guard a.navigationType == .linkActivated, let u = a.request.url,
+              ["http", "https", "mailto"].contains(u.scheme?.lowercased() ?? "") else { return }
+        if confirmLink?(u) ?? true { NSWorkspace.shared.open(u) }
+    }
+}
+EOF_BUDMAILRENDER_SWIFT
 
 cat << 'EOF_BUDMAILSYNC_SWIFT' > "$SRC_DIR/BudMailSync.swift"
 import Cocoa
@@ -28913,7 +29640,7 @@ fi
 FRAMEWORKS=(-framework Cocoa -framework IOKit -framework Carbon
             -framework Security -framework Network -framework CoreImage
             -framework Speech -framework AVFoundation
-            -framework CoreAudio -framework AudioToolbox -framework SceneKit)
+            -framework CoreAudio -framework AudioToolbox -framework SceneKit -framework WebKit)
 
 # ─────────────────────────────────────────────────────────────────
 #  Compilation

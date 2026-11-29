@@ -109,6 +109,19 @@ final class TLSLineSocket {
         }
     }
 
+    /// Lit exactement `n` octets : le littéral `{n}` d'une réponse IMAP.
+    /// Un message entier ne se lit pas ligne à ligne — ses octets ne sont
+    /// pas forcément de l'UTF-8, et les convertir en chaîne les abîmerait.
+    func readBytes(_ n: Int, timeout: TimeInterval = 30) -> Data? {
+        while buffer.count < n {
+            if !fill(timeout: timeout) { return nil }
+        }
+        let end = buffer.startIndex + n
+        let d = buffer.subdata(in: buffer.startIndex..<end)
+        buffer.removeSubrange(buffer.startIndex..<end)
+        return d
+    }
+
     @discardableResult
     func write(_ s: String, newline: Bool = true) -> Bool {
         let sem = DispatchSemaphore(value: 0)
@@ -139,18 +152,17 @@ func decodeMimeHeader(_ s: String) -> String {
               let txtR = Range(m.range(at: 3), in: s) else { continue }
         let enc = s[encR].uppercased()
         let txt = String(s[txtR])
+        let charset = Range(m.range(at: 1), in: s).map { String(s[$0]) }
         var decoded = txt
         if enc == "B" {
-            if let d = Data(base64Encoded: txt), let t = String(data: d, encoding: .utf8) { decoded = t }
-        } else {
-            var t = txt.replacingOccurrences(of: "_", with: " ")
-            while let r = t.range(of: "=[0-9A-Fa-f]{2}", options: .regularExpression) {
-                let hex = String(t[r]).dropFirst()
-                if let v = UInt8(hex, radix: 16) {
-                    t.replaceSubrange(r, with: String(UnicodeScalar(v)))
-                } else { break }
+            if let d = Data(base64Encoded: txt, options: .ignoreUnknownCharacters) {
+                decoded = MimeParser.string(d, charset: charset)
             }
-            decoded = t
+        } else {
+            // Les octets d'abord, le jeu de caractères ensuite : « =C3=A9 »
+            // est un seul « é » en UTF-8, pas « Ã© ».
+            let bytes = MimeParser.quotedPrintable(Data(txt.replacingOccurrences(of: "_", with: " ").utf8))
+            decoded = MimeParser.string(bytes, charset: charset)
         }
         if let wr = Range(NSRange(whole, in: s), in: out) ?? out.range(of: String(s[whole])) {
             out.replaceSubrange(wr, with: decoded)
@@ -583,13 +595,10 @@ enum GmailClient {
         var body = lines.joined(separator: "\n")
 
         // Quoted-printable : les coupures « = » en fin de ligne et les =XX.
+        // Décodé octet par octet puis lu en UTF-8 (ou Windows-1252) : un
+        // « =C3=A9 » converti caractère par caractère donnait « Ã© ».
         if body.contains("=\n") || body.range(of: "=[0-9A-Fa-f]{2}", options: .regularExpression) != nil {
-            body = body.replacingOccurrences(of: "=\n", with: "")
-            while let r = body.range(of: "=[0-9A-Fa-f]{2}", options: .regularExpression) {
-                let hex = String(body[r]).dropFirst()
-                guard let v = UInt8(hex, radix: 16) else { break }
-                body.replaceSubrange(r, with: String(UnicodeScalar(v)))
-            }
+            body = MimeParser.string(MimeParser.quotedPrintable(Data(body.utf8)), charset: nil)
         }
 
         // Partie encodée en base64 : sans décodage, l'analyse ne verrait rien.
@@ -597,7 +606,7 @@ enum GmailClient {
         if compact.count > 80,
            compact.range(of: "^[A-Za-z0-9+/=]+$", options: .regularExpression) != nil,
            let d = Data(base64Encoded: compact, options: .ignoreUnknownCharacters),
-           let decoded = String(data: d, encoding: .utf8) {
+           case let decoded = MimeParser.string(d, charset: nil), !decoded.isEmpty {
             body = decoded
         }
         return String(body.prefix(maxChars))

@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.4** | **Courrier tel qu'il a été écrit** : message complet décodé selon sa structure MIME et son jeu de caractères (fini les « Ã© »), version HTML dans une vue web sans JavaScript ni cookies, images intégrées et jointes affichées (distantes bloquées pour un message signalé), panneau au thème de BUD et à la taille de l'écran, premiers messages préparés d'avance. **Flux** sans texte tronqué. |
 | **26.3** | **La maison en volume** : dans Maison, un sélecteur *Natif · Homekits · 3D*. Plan vu de dessus ou scène SceneKit (murs de verre, orbite, zoom) où les volets descendent à leur vraie position, les prises allumées font un halo et le sol chauffe avec Netatmo ; pastilles d'état à la Ma maison, « ✕ Échec » ou « Non connecté » sans valeur inventée ; import du plan Ma maison (géométrie seule). |
 | **26.1 – 26.2** | **Météo en bento** : grande carte au ciel en calques Core Animation, courbe des 24 h, cinq jours, vent, humidité, UV ; villes choisies dans des suggestions. **Maison multi-ponts, sans Raccourcis** : Somfy TaHoma en local, Aqara (Chine ou Europe), caméra G3 en RTSP, chauffage Netatmo ; tuiles par pièce, scènes multi-ponts. |
 | **26.0** | **Agents 100 % réels** : plus de démo ni de données d'exemple. Nouvel agent **Fichiers, PDF & OCR** (Vision, PDFKit, ImageIO), fichiers glissés sur le Flux ou le chat. Rangement réel du Bureau, liens raccourcis déroulés, VirusTotal en option. |

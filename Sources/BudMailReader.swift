@@ -26,12 +26,19 @@ final class MailReaderWindow: NSWindowController {
 
     /// Hauteurs des deux états. Rétracté, il ne reste que l'en-tête :
     /// de quoi savoir quel message est ouvert sans qu'il occupe l'écran.
-    private static let fullHeight: CGFloat = 560
+    /// Le panneau prend la place qu'un courriel demande : 760 points de
+    /// large (un courriel HTML est dessiné pour 600 à 650), et la hauteur
+    /// de l'écran moins une marge.
+    private static var fullHeight: CGFloat = 640
     private static let retractedHeight: CGFloat = 132
-    private static let width: CGFloat = 620
+    private static var width: CGFloat = 760
 
-    private var body: NSTextView!
-    private var bodyScroll: NSScrollView!
+    private var bodyView: MailBodyView!
+    private var imagesBtn: GlassButton!
+    private var backdrop: NSVisualEffectView!
+    /// Ce qui est affiché, pour réafficher avec les images sur demande.
+    private var shown: MailContent?
+    private var imagesBlocked = false
     private var disc: InitialsDisc!
     private var fromLabel: NSTextField!
     private var addressLabel: NSTextField!
@@ -75,6 +82,10 @@ final class MailReaderWindow: NSWindowController {
     private var approved = false
 
     init() {
+        if let vf = NSScreen.main?.visibleFrame {
+            MailReaderWindow.width = min(780, max(560, vf.width * 0.5))
+            MailReaderWindow.fullHeight = min(860, max(480, vf.height * 0.86))
+        }
         let w = NSPanel(contentRect: NSRect(x: 0, y: 0,
                                             width: MailReaderWindow.width,
                                             height: MailReaderWindow.fullHeight),
@@ -89,6 +100,7 @@ final class MailReaderWindow: NSWindowController {
         // sans cela le lecteur passerait dessous dès qu'on rouvre BUD.
         w.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         w.minSize = NSSize(width: 460, height: MailReaderWindow.retractedHeight)
+        w.titlebarAppearsTransparent = true
         super.init(window: w)
         build()
     }
@@ -102,6 +114,16 @@ final class MailReaderWindow: NSWindowController {
         guard let content = window?.contentView else { return }
         let W = MailReaderWindow.width, H = MailReaderWindow.fullHeight
         content.autoresizesSubviews = true
+
+        // Le verre de BUD en fond. Sans lui le panneau prenait le fond clair
+        // du système, et les textes, dessinés pour le thème sombre de BUD,
+        // devenaient blancs sur blanc.
+        backdrop = NSVisualEffectView(frame: content.bounds)
+        backdrop.autoresizingMask = [.width, .height]
+        backdrop.blendingMode = .behindWindow
+        backdrop.material = .hudWindow
+        backdrop.state = .active
+        content.addSubview(backdrop)
 
         disc = InitialsDisc(frame: NSRect(x: 18, y: H - 66, width: 46, height: 46))
         disc.autoresizingMask = [.minYMargin]
@@ -132,27 +154,18 @@ final class MailReaderWindow: NSWindowController {
         attachHost.autoresizingMask = [.minYMargin, .width]
         content.addSubview(attachHost)
 
-        bodyScroll = NSScrollView(frame: NSRect(x: 12, y: 58, width: W - 24, height: H - 220))
-        bodyScroll.autoresizingMask = [.width, .height]
-        bodyScroll.hasVerticalScroller = true
-        bodyScroll.scrollerStyle = .overlay
-        bodyScroll.drawsBackground = false
-        body = NSTextView(frame: NSRect(x: 0, y: 0, width: W - 24, height: H - 220))
-        body.isEditable = false
-        body.isSelectable = true
-        body.drawsBackground = false
-        body.isRichText = false
-        body.textContainerInset = NSSize(width: 16, height: 14)
-        body.isVerticallyResizable = true
-        body.isHorizontallyResizable = false
-        body.autoresizingMask = [.width]
-        body.textContainer?.widthTracksTextView = true
-        let para = NSMutableParagraphStyle()
-        para.lineHeightMultiple = 1.40
-        para.paragraphSpacing = 8
-        body.defaultParagraphStyle = para
-        bodyScroll.documentView = body
-        content.addSubview(bodyScroll)
+        bodyView = MailBodyView(frame: NSRect(x: 12, y: 66, width: W - 24, height: H - 66 - 160))
+        bodyView.autoresizingMask = [.width, .height]
+        bodyView.confirmLink = { [weak self] u in self?.confirmOpen(u) ?? false }
+        content.addSubview(bodyView)
+
+        imagesBtn = GlassButton(frame: NSRect(x: W - 262, y: H - 50, width: 136, height: 30),
+                                title: "Afficher les images", icon: "photo", compact: true)
+        imagesBtn.autoresizingMask = [.minXMargin, .minYMargin]
+        imagesBtn.toolTip = "Les images distantes de ce message suspect sont bloquées : les charger dirait à l'expéditeur que vous l'avez ouvert."
+        imagesBtn.isHidden = true
+        imagesBtn.onClick = { [weak self] _ in self?.render(remote: true) }
+        content.addSubview(imagesBtn)
 
         statusLabel = mkLabel("", NSRect(x: 18, y: 40, width: W - 36, height: 15),
                               10.5, .regular, alpha: Typo.Ink.muted)
@@ -373,10 +386,10 @@ final class MailReaderWindow: NSWindowController {
         let D = drawerOpen ? MailReaderWindow.drawerHeight : 0
         drawer.frame = NSRect(x: 12, y: 58, width: W - 24,
                               height: MailReaderWindow.drawerHeight)
-        let bodyTop = H - 152
+        let bodyTop = attachHost.isHidden ? H - 122 : H - 160
         let bodyBottom = 66 + D
-        bodyScroll.frame = NSRect(x: 12, y: bodyBottom, width: W - 24,
-                                  height: max(60, bodyTop - bodyBottom))
+        bodyView.frame = NSRect(x: 12, y: bodyBottom, width: W - 24,
+                                height: max(60, bodyTop - bodyBottom))
     }
 
     // ─────────────────────────────────────────────────────────
@@ -404,9 +417,19 @@ final class MailReaderWindow: NSWindowController {
 
         buildAttachments(m)
         buildActions(m)
-        setBody(m.readableBody.isEmpty
-                ? "Le corps de ce message n'a pas encore été rapatrié."
-                : m.readableBody)
+        applyTheme()
+        relayout()
+        if let c = MailContentCache.shared.get(m.uid) {
+            setContent(c)
+        } else {
+            shown = nil
+            imagesBlocked = false
+            imagesBtn.isHidden = true
+            setStatus("")
+            setBody(m.readableBody.isEmpty
+                    ? "Le corps de ce message n'a pas encore été rapatrié."
+                    : m.readableBody)
+        }
 
         if retracted { toggleRetract() }
         showWindow(nil)
@@ -415,14 +438,49 @@ final class MailReaderWindow: NSWindowController {
     }
 
     func setBody(_ text: String) {
-        body.string = text
-        if let para = body.defaultParagraphStyle {
-            let all = NSRange(location: 0, length: body.string.utf16.count)
-            body.textStorage?.addAttributes([.paragraphStyle: para,
-                                             .font: NSFont.systemFont(ofSize: 13),
-                                             .foregroundColor: TH.dim(0.88)], range: all)
+        bodyView.showText(text)
+    }
+
+    /// Le message complet, tel qu'il a été écrit.
+    func setContent(_ c: MailContent) {
+        shown = c
+        render(remote: (message?.threat.level ?? .clean) == .clean)
+    }
+
+    private func render(remote: Bool) {
+        guard let c = shown else { return }
+        let p = MailRenderer.page(c, dark: TH.dark, remote: remote)
+        bodyView.show(html: p.html, paperWhite: p.isHTML)
+        let blocked = p.hasRemote && !remote
+        imagesBlocked = blocked
+        imagesBtn.isHidden = !blocked || retracted
+        if blocked {
+            setStatus("Images distantes bloquées : message signalé. « Afficher les images » pour les charger.")
+        } else if remote && p.hasRemote && (message?.threat.level ?? .clean) != .clean {
+            setStatus("Images distantes chargées à votre demande.")
+        } else {
+            setStatus("")
         }
-        body.scroll(NSPoint(x: 0, y: 0))
+    }
+
+    /// Le panneau suit le thème de BUD, pas celui du système : ses textes
+    /// sont dessinés pour lui.
+    private func applyTheme() {
+        window?.appearance = NSAppearance(named: TH.dark ? .darkAqua : .aqua)
+        backdrop.material = TH.dark ? .hudWindow : .popover
+        window?.backgroundColor = TH.dark ? NSColor(calibratedWhite: 0.08, alpha: 1) : NSColor(calibratedWhite: 0.97, alpha: 1)
+    }
+
+    /// Un lien d'un message signalé ne s'ouvre qu'après confirmation.
+    private func confirmOpen(_ u: URL) -> Bool {
+        guard let m = message, m.threat.level != .clean else { return true }
+        let a = NSAlert()
+        a.messageText = "Ouvrir ce lien d'un message signalé ?"
+        a.informativeText = "\(u.host ?? u.absoluteString)\n\nCe message est classé « \(m.threat.level.label) ». N'y saisissez ni mot de passe ni coordonnées bancaires."
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Annuler")
+        a.addButton(withTitle: "Ouvrir")
+        return a.runModal() == .alertSecondButtonReturn
     }
 
     func setStatus(_ s: String) { statusLabel.stringValue = s }
@@ -563,7 +621,8 @@ final class MailReaderWindow: NSWindowController {
         f.size.height = target
         f.origin.y = top - target
 
-        bodyScroll.isHidden = retracted
+        bodyView.isHidden = retracted
+        imagesBtn.isHidden = retracted || !imagesBlocked
         statusLabel.isHidden = retracted
         actionRow.isHidden = retracted
         attachHost.isHidden = retracted || attachHost.subviews.isEmpty

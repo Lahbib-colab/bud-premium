@@ -63,10 +63,12 @@ final class FlowCanvasView: NSView {
 
     // Les mesures du graphe. Les colonnes extrêmes sont fixes, celle des
     // agents prend le reste.
-    private let pad: CGFloat = 14, gap: CGFloat = 54
-    private let srcW: CGFloat = 140, budW: CGFloat = 138
-    private let srcH: CGFloat = 30, srcGap: CGFloat = 8
-    private let agentH: CGFloat = 64, agentGap: CGFloat = 14
+    // Resserrées pour que sept sources et quatre agents tiennent sans
+    // défilement, et pour laisser aux agents la largeur de leur phrase.
+    private let pad: CGFloat = 12, gap: CGFloat = 40
+    private let srcW: CGFloat = 128, budW: CGFloat = 122
+    private let srcH: CGFloat = 26, srcGap: CGFloat = 5
+    private let agentH: CGFloat = 52, agentGap: CGFloat = 8
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -78,8 +80,8 @@ final class FlowCanvasView: NSView {
     /// défilement quand les agents se multiplient.
     func neededHeight() -> CGFloat {
         let m = BudAgentManager.shared
-        let s = CGFloat(m.sources.count) * (srcH + srcGap)
-        let a = CGFloat(m.agents.count) * (agentH + agentGap)
+        let s = CGFloat(m.sources.count) * (srcH + srcGap) - srcGap
+        let a = CGFloat(m.agents.count) * (agentH + agentGap) - agentGap
         return max(s, a, 190) + pad * 2
     }
 
@@ -154,7 +156,21 @@ final class FlowCanvasView: NSView {
 
     override func mouseMoved(with e: NSEvent) {
         let h = hit(convert(e.locationInWindow, from: nil))
-        if h != hover { hover = h; needsDisplay = true }
+        if h != hover {
+            hover = h
+            needsDisplay = true
+            // La phrase entière au survol : le nœud en montre le début.
+            switch h {
+            case .agent(let id)?:
+                let st = BudAgentManager.shared.state(id)
+                let a = BudAgentManager.shared.agent(id)
+                toolTip = [a?.name, st.line.isEmpty ? a?.summary : st.line].compactMap { $0 }.joined(separator: "\n")
+            case .source(let id)?:
+                toolTip = BudAgentManager.shared.sources.first { $0.id == id }?.note
+            default:
+                toolTip = nil
+            }
+        }
         if h != nil { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
     }
     override func mouseExited(with e: NSEvent) { hover = nil; NSCursor.arrow.set(); needsDisplay = true }
@@ -309,19 +325,20 @@ final class FlowCanvasView: NSView {
         NSRect(x: r.minX, y: r.minY, width: 4, height: r.height).fill()
         NSGraphicsContext.current?.restoreGraphicsState()
 
-        let tile = NSRect(x: r.minX + 14, y: r.maxY - 40, width: 28, height: 28)
+        let tile = NSRect(x: r.minX + 13, y: r.midY - 14, width: 28, height: 28)
         NSGradient(colors: [a.tint, a.tint.blended(withFraction: 0.35, of: .black) ?? a.tint])?
             .draw(in: NSBezierPath(roundedRect: tile, xRadius: 8, yRadius: 8), angle: -90)
         drawSymbol(a.icon, center: NSPoint(x: tile.midX, y: tile.midY), size: 13, weight: .semibold, color: .white)
 
-        drawString(a.name, in: NSRect(x: tile.maxX + 9, y: r.maxY - 33, width: r.maxX - tile.maxX - 20, height: 17),
-                   size: 12.5, weight: .bold, color: TH.text)
-
-        // En bas : la dernière ligne à gauche, le badge d'état à droite.
+        // En haut : le nom et le badge d'état ; en bas, la dernière phrase,
+        // sur toute la largeur — elle était coupée à moitié par le badge.
         var label = st.status.label
         if st.status == .needsApproval, let n = st.result?.approval?.items.count { label += " · \(n)" }
         let bw = textWidth(label, size: 9.5, weight: .bold) + 24
-        let badge = NSRect(x: r.maxX - bw - 8, y: r.minY + 7, width: bw, height: 16)
+        let badge = NSRect(x: r.maxX - bw - 8, y: r.maxY - 23, width: bw, height: 16)
+        let tx = tile.maxX + 9
+        drawString(a.name, in: NSRect(x: tx, y: r.maxY - 25, width: badge.minX - tx - 6, height: 17),
+                   size: 12.5, weight: .bold, color: TH.text)
         st.status.color.withAlphaComponent(0.18).setFill()
         capsule(badge).fill()
         if st.status == .running {
@@ -339,7 +356,7 @@ final class FlowCanvasView: NSView {
                    size: 9.5, weight: .bold, color: st.status.color)
 
         let line = st.line.isEmpty ? a.summary : st.line
-        drawString(line, in: NSRect(x: r.minX + 14, y: r.minY + 8, width: badge.minX - r.minX - 20, height: 14),
+        drawString(line, in: NSRect(x: tx, y: r.minY + 8, width: r.maxX - tx - 10, height: 14),
                    size: 10.5, weight: .medium, color: TH.dim(0.6))
 
         // Pendant le travail, un trait qui parcourt le bas du nœud : la
@@ -965,12 +982,15 @@ final class FlowPanelView: NSView {
             return BudCard(icon: a.icon, title: a.name.uppercased(), value: st.status.label,
                            detail: st.line.isEmpty ? "Pas encore lancé" : st.line, tint: a.tint)
         }
-        addCards(cards, placeholder: "")
+        addCards(cards, placeholder: "", top: inspector.bounds.height - 66)
     }
 
-    private func addCards(_ cards: [BudCard], placeholder: String) {
+    /// Les cartes en grille : autant de colonnes que la largeur en permet à
+    /// 180 points au moins, la hauteur partagée entre les rangées. Plus de
+    /// défilement de côté, dont la barre passait sur le texte des cartes.
+    private func addCards(_ cards: [BudCard], placeholder: String, top: CGFloat? = nil) {
         let W = inspector.bounds.width
-        let cw: CGFloat = 150, ch: CGFloat = 96, gapX: CGFloat = 10
+        let gapX: CGFloat = 10
         guard !cards.isEmpty else {
             if !placeholder.isEmpty {
                 inspector.addSubview(mkLabel(placeholder, NSRect(x: 16, y: 52, width: W - 32, height: 18),
@@ -978,14 +998,25 @@ final class FlowPanelView: NSView {
             }
             return
         }
-        let scroll = NSScrollView(frame: NSRect(x: 12, y: 10, width: W - 24, height: ch + 4))
+        let availW = W - 24
+        let availH = max(90, (top ?? (inspector.bounds.height - 130)) - 10)
+        let cols = max(1, min(cards.count, Int((availW + gapX) / (180 + gapX))))
+        let rows = (cards.count + cols - 1) / cols
+        let cw = (availW - CGFloat(cols - 1) * gapX - 8) / CGFloat(cols)
+        // Entre 80 et 96 points : au-dessous, le titre touche la valeur.
+        let fitH = (availH - CGFloat(rows - 1) * 8 - 4) / CGFloat(rows)
+        let ch = min(96, max(80, fitH))
+        let docH = CGFloat(rows) * ch + CGFloat(rows - 1) * 8 + 4
+        let scroll = NSScrollView(frame: NSRect(x: 12, y: 10, width: availW, height: min(availH, docH)))
         scroll.drawsBackground = false
-        scroll.hasHorizontalScroller = true
+        scroll.hasVerticalScroller = docH > availH
+        scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
-        let docW = max(W - 24, CGFloat(cards.count) * (cw + gapX) + 4)
-        let doc = NSView(frame: NSRect(x: 0, y: 0, width: docW, height: ch + 4))
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: availW, height: docH))
         for (i, c) in cards.enumerated() {
-            doc.addSubview(BudCardView(frame: NSRect(x: 4 + CGFloat(i) * (cw + gapX), y: 2, width: cw, height: ch), card: c))
+            let col = i % cols, row = i / cols
+            doc.addSubview(BudCardView(frame: NSRect(x: 4 + CGFloat(col) * (cw + gapX), y: 2 + CGFloat(row) * (ch + 8),
+                                                     width: cw, height: ch), card: c))
         }
         scroll.documentView = doc
         inspector.addSubview(scroll)
