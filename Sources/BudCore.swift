@@ -663,7 +663,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.14"
+let budVersion = "26.15"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult

@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.14 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.15 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -7197,7 +7197,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.14"
+let budVersion = "26.15"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -21217,13 +21217,12 @@ final class MusicPanelView: NSView {
     private var playBtn: GlassButton!
     private var shuffleBtn: GlassButton!
     private var repeatBtn: GlassButton!
-    private var volLabel: NSTextField!
-    private var volSlider: NSSlider!
-    private var sysLabel: NSTextField!
-    private var sysSlider: NSSlider!
-    private var muteBtn: GlassButton!
+    /// Les deux volumes, en pilules côte à côte.
+    private var sysPill: VolumePill!
+    private var musicPill: VolumePill!
     private var authBtn: GlassButton!
     private var stopBtn: GlassButton!
+    private var bottomButtons: [GlassButton] = []
     private var sysHeld = false
     private var sysMuted = false
     private var eq: EqualizerView!
@@ -21247,166 +21246,167 @@ final class MusicPanelView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    // ═══════════ Mise en page ═══════════
+    //
+    //  De haut en bas, sans chevauchement (hauteurs en points) :
+    //
+    //    en-tête           92
+    //    carte en lecture 176   pochette 96, titre, artiste, album,
+    //                           égaliseur, barre et temps
+    //    lecture           56   une seule rangée centrée : aléatoire ·
+    //                           −15 · précédent · LECTURE · suivant ·
+    //                           +15 · arrêt · répétition
+    //    volumes           34   deux pilules côte à côte, Mac et Musique
+    //    message           32   deux lignes au plus, jamais sous un bouton
+    //    actions           36   Ouvrir Musique · Actualiser (· Autoriser)
+
     private func build() {
         let W = bounds.width, H = bounds.height
         addSubview(hero)
 
-        // ── Carte « en lecture » avec l'égaliseur ──
-        let card = mkCard(self, NSRect(x: 0, y: H - 258, width: W, height: 152), radius: 18, alpha: 0.07)
-        // La pochette prend la place de l'ancienne note : 68 pt, assez
-        // grands pour reconnaître un album d'un coup d'œil.
-        cover = CoverPlate(frame: NSRect(x: 24, y: 66, width: 68, height: 68))
+        // ── Carte « en lecture » ──
+        let cardH: CGFloat = 176
+        let card = mkCard(self, NSRect(x: 0, y: H - 104 - cardH, width: W, height: cardH), radius: 18, alpha: 0.07)
+        cover = CoverPlate(frame: NSRect(x: 20, y: 62, width: 96, height: 96))
         card.addSubview(cover)
 
-        let tx: CGFloat = 108
-        let tw2 = W - tx - 132          // 132 : la largeur réservée à l'égaliseur
-        titleLabel = mkLabel("—", NSRect(x: tx, y: 110, width: tw2, height: 26), 17, .bold)
-        artistLabel = mkLabel("", NSRect(x: tx, y: 88, width: tw2, height: 18), 12.5, .medium, alpha: 0.6)
-        albumLabel = mkLabel("", NSRect(x: tx, y: 68, width: tw2, height: 16), 11, .regular, alpha: 0.4)
-        [titleLabel, artistLabel, albumLabel].forEach { card.addSubview($0) }
+        let tx: CGFloat = 134
+        let tw2 = W - tx - 136          // 136 : la place de l'égaliseur
+        titleLabel = mkLabel("—", NSRect(x: tx, y: 128, width: tw2, height: 26), 17, .bold)
+        artistLabel = mkLabel("", NSRect(x: tx, y: 106, width: tw2, height: 18), 12.5, .medium, alpha: 0.6)
+        albumLabel = mkLabel("", NSRect(x: tx, y: 86, width: tw2, height: 16), 11, .regular, alpha: 0.4)
+        [titleLabel, artistLabel, albumLabel].forEach {
+            $0.lineBreakMode = .byTruncatingTail
+            card.addSubview($0)
+        }
 
-        eq = EqualizerView(frame: NSRect(x: W - 118, y: 74, width: 94, height: 58))
+        eq = EqualizerView(frame: NSRect(x: W - 116, y: 92, width: 94, height: 58))
         card.addSubview(eq)
 
-        bar = ProgressBar(frame: NSRect(x: 24, y: 38, width: W - 48, height: 10))
+        bar = ProgressBar(frame: NSRect(x: 20, y: 36, width: W - 40, height: 10))
         card.addSubview(bar)
-        timeLabel = mkLabel("", NSRect(x: 24, y: 14, width: W - 48, height: 16),
-                            11, .medium, alpha: 0.45, .center)
+        timeLabel = mkLabel("", NSRect(x: 20, y: 12, width: W - 40, height: 16), 11, .medium, alpha: 0.45, .center)
         timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         card.addSubview(timeLabel)
 
-        // ── Transport : reculer · précédent · lecture · suivant · avancer ──
-        let ty = H - 326
-        let tw = (W - 60) / 6
-        // Chaque bouton dit d'abord ce qu'il attend, puis le demande. Le
-        // saut de quinze secondes bouge la barre tout de suite ; la lecture
-        // retourne l'icône tout de suite ; l'arrêt éteint l'égaliseur tout
-        // de suite. Musique confirme quatre dixièmes plus tard, et corrige
-        // si elle a refusé.
-        let specs: [(String, () -> Void)] = [
-            ("gobackward.15", { [weak self] in
-                self?.act({ $0.position = max(0, $0.position - 15) }) { MusicBridge.seek(by: -15) } }),
-            ("backward.fill", { [weak self] in
-                self?.act({ _ in }) { MusicBridge.previous() } }),
-            ("play.fill", { [weak self] in
-                self?.act({ $0.playing.toggle() }) { MusicBridge.playPause() } }),
-            ("stop.fill", { [weak self] in
-                self?.act({ $0.playing = false; $0.position = 0 }) { MusicBridge.stop() } }),
-            ("forward.fill", { [weak self] in
-                self?.act({ _ in }) { MusicBridge.next() } }),
-            ("goforward.15", { [weak self] in
-                self?.act({ $0.position = min($0.duration, $0.position + 15) }) { MusicBridge.seek(by: 15) } })
-        ]
-        var made: [GlassButton] = []
-        for (i, sp) in specs.enumerated() {
-            let b = GlassButton(frame: NSRect(x: CGFloat(i) * (tw + 12), y: ty, width: tw, height: 56),
-                                title: "", icon: sp.0, prominent: i == 2)
-            b.onClick = { _ in sp.1() }
-            addSubview(b)
-            made.append(b)
-        }
-        playBtn = made[2]
-        stopBtn = made[3]
-
-        // ── Aléatoire et répétition ──
-        let my = ty - 60
-        let mw = (W - 12) / 2
-        shuffleBtn = GlassButton(frame: NSRect(x: 0, y: my, width: mw, height: 46),
-                                 title: "Aléatoire", icon: "shuffle")
+        // ── La lecture, en une rangée ──
+        //  Chaque bouton dit d'abord ce qu'il attend, puis le demande : la
+        //  barre bouge tout de suite au saut de quinze secondes, l'icône se
+        //  retourne tout de suite à la lecture. Musique confirme ensuite, et
+        //  corrige si elle a refusé.
+        let rowTop = card.frame.minY - 16
+        let side: CGFloat = 48, sideH: CGFloat = 44, playW: CGFloat = 88, playH: CGFloat = 56, gap: CGFloat = 12
+        shuffleBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: side, height: sideH), title: "", icon: "shuffle")
+        shuffleBtn.toolTip = "Aléatoire"
         shuffleBtn.onClick = { [weak self] _ in
             self?.act({ $0.shuffle.toggle() }) { MusicBridge.toggleShuffle() }
         }
-        repeatBtn = GlassButton(frame: NSRect(x: mw + 12, y: my, width: mw, height: 46),
-                                title: "Répétition", icon: "repeat")
+        repeatBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: side, height: sideH), title: "", icon: "repeat")
+        repeatBtn.toolTip = "Répétition"
         repeatBtn.onClick = { [weak self] _ in
             self?.act({ n in
-                n.repeatMode = n.repeatMode == "off" ? "all"
-                             : (n.repeatMode == "all" ? "one" : "off")
+                n.repeatMode = n.repeatMode == "off" ? "all" : (n.repeatMode == "all" ? "one" : "off")
             }) { MusicBridge.cycleRepeat() }
         }
-        [shuffleBtn, repeatBtn].forEach { addSubview($0) }
+        func transport(_ icon: String, _ tip: String, _ f: @escaping () -> Void) -> GlassButton {
+            let b = GlassButton(frame: NSRect(x: 0, y: 0, width: side, height: sideH), title: "", icon: icon)
+            b.toolTip = tip
+            b.onClick = { _ in f() }
+            return b
+        }
+        let back15 = transport("gobackward.15", "Reculer de 15 s") { [weak self] in
+            self?.act({ $0.position = max(0, $0.position - 15) }) { MusicBridge.seek(by: -15) } }
+        let prev = transport("backward.fill", "Morceau précédent") { [weak self] in
+            self?.act({ _ in }) { MusicBridge.previous() } }
+        playBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: playW, height: playH), title: "", icon: "play.fill", prominent: true)
+        playBtn.toolTip = "Lecture / pause"
+        playBtn.onClick = { [weak self] _ in
+            self?.act({ $0.playing.toggle() }) { MusicBridge.playPause() } }
+        let next = transport("forward.fill", "Morceau suivant") { [weak self] in
+            self?.act({ _ in }) { MusicBridge.next() } }
+        let fwd15 = transport("goforward.15", "Avancer de 15 s") { [weak self] in
+            self?.act({ $0.position = min($0.duration, $0.position + 15) }) { MusicBridge.seek(by: 15) } }
+        stopBtn = transport("stop.fill", "Arrêter") { [weak self] in
+            self?.act({ $0.playing = false; $0.position = 0 }) { MusicBridge.stop() } }
+        let row: [GlassButton] = [shuffleBtn, back15, prev, playBtn, next, fwd15, stopBtn, repeatBtn]
+        let total = row.reduce(CGFloat(0)) { $0 + $1.frame.width } + gap * CGFloat(row.count - 1)
+        var x = (W - total) / 2
+        for b in row {
+            // Tous centrés sur la même ligne : la lecture dépasse de 6 pt
+            // de chaque côté, les autres s'alignent sur son milieu.
+            b.frame.origin = NSPoint(x: x, y: rowTop - playH + (playH - b.frame.height) / 2)
+            addSubview(b)
+            x += b.frame.width + gap
+        }
+        let rowBottom = rowTop - playH
 
-        // ── Les deux volumes ──
-        //
+        // ── Les deux volumes, en pilules ──
         //  Celui du Mac d'abord : c'est celui des touches du clavier, et
-        //  celui qu'on cherche neuf fois sur dix. Celui de Musique ensuite,
-        //  qui n'est que le niveau de l'application dans le mélangeur.
-        //  Les confondre, c'est passer un quart d'heure à monter l'un
-        //  pendant que l'autre est à zéro.
-        mkSection(self, my - 26, W, "Volume du Mac")
-        muteBtn = GlassButton(frame: NSRect(x: 0, y: my - 58, width: 44, height: 28),
-                              title: "", icon: "speaker.slash.fill")
-        muteBtn.onClick = { [weak self] _ in self?.toggleMute() }
-        addSubview(muteBtn)
-        sysSlider = NSSlider(frame: NSRect(x: 54, y: my - 56, width: W - 118, height: 24))
-        sysSlider.minValue = 0
-        sysSlider.maxValue = 100
-        sysSlider.doubleValue = 50
-        sysSlider.isContinuous = true
-        sysSlider.target = self
-        sysSlider.action = #selector(systemVolumeChanged(_:))
-        addSubview(sysSlider)
-        sysLabel = mkLabel("50", NSRect(x: W - 58, y: my - 56, width: 58, height: 20),
-                           13, .semibold, alpha: 0.7, .right)
-        sysLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
-        addSubview(sysLabel)
+        //  celui qu'on cherche neuf fois sur dix. L'icône de sa pilule coupe
+        //  ou rétablit le son. Celui de Musique ensuite, qui n'est que le
+        //  niveau de l'application dans le mélangeur.
+        let pillY = rowBottom - 18 - 34
+        let pw = (W - 12) / 2
+        sysPill = VolumePill(frame: NSRect(x: 0, y: pillY, width: pw, height: 34), label: "Mac",
+                             tint: TH.accent)
+        sysPill.toolTip = "Volume du Mac — cliquez l'icône pour couper le son"
+        sysPill.onChange = { [weak self] v in self?.systemVolumeChanged(v) }
+        sysPill.onIcon = { [weak self] in self?.toggleMute() }
+        musicPill = VolumePill(frame: NSRect(x: pw + 12, y: pillY, width: pw, height: 34), label: "Musique",
+                               tint: NSColor(calibratedRed: 0.98, green: 0.36, blue: 0.47, alpha: 1))
+        musicPill.toolTip = "Volume de l'application Musique"
+        musicPill.onChange = { [weak self] v in self?.volumeChanged(v) }
+        [sysPill, musicPill].forEach { addSubview($0) }
 
-        mkSection(self, my - 84, W, "Volume de Musique")
-        volSlider = NSSlider(frame: NSRect(x: 0, y: my - 116, width: W - 64, height: 24))
-        volSlider.minValue = 0
-        volSlider.maxValue = 100
-        volSlider.doubleValue = 50
-        volSlider.isContinuous = true
-        volSlider.target = self
-        volSlider.action = #selector(volumeChanged(_:))
-        addSubview(volSlider)
-        volLabel = mkLabel("50", NSRect(x: W - 58, y: my - 116, width: 58, height: 20),
-                           13, .semibold, alpha: 0.7, .right)
-        volLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
-        addSubview(volLabel)
-
-        hint = NSTextField(frame: NSRect(x: 0, y: 8, width: W, height: 40))
-        hint.isBezeled = false
-        hint.drawsBackground = false
-        hint.isEditable = false
-        hint.isSelectable = false
-        hint.font = NSFont.systemFont(ofSize: 11)
-        hint.textColor = TH.dim(0.42)
+        // ── Le message : sous les volumes, au-dessus des actions ──
+        hint = NSTextField(wrappingLabelWithString: "")
+        hint.frame = NSRect(x: 20, y: 46, width: W - 40, height: max(32, pillY - 12 - 46))
+        hint.font = NSFont.systemFont(ofSize: 11.5)
+        hint.textColor = TH.dim(0.5)
         hint.alignment = .center
-        hint.lineBreakMode = .byWordWrapping
-        hint.cell?.usesSingleLineMode = false
-        hint.cell?.wraps = true
         hint.maximumNumberOfLines = 2
-        ThemeRegistry.shared.register(hint, alpha: 0.42)
+        hint.lineBreakMode = .byWordWrapping
+        ThemeRegistry.shared.register(hint, alpha: 0.5)
         addSubview(hint)
 
-        authBtn = GlassButton(frame: NSRect(x: (W - 230) / 2, y: 54, width: 230, height: 30),
-                              title: "Ouvrir les réglages d'automatisation",
-                              icon: "lock.open", compact: true)
-        authBtn.onClick = { [weak self] _ in self?.openAutomationSettings() }
-        authBtn.isHidden = true
-        addSubview(authBtn)
-
-        followSystemVolume()
-
-        let bw = (W - 12) / 2
-        let openBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: bw, height: 44),
+        // ── Les actions, en pilules à leur largeur, centrées ──
+        let openBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: 100, height: 36),
                                   title: "Ouvrir Musique", icon: "arrow.up.forward.app.fill")
         openBtn.onClick = { [weak self] _ in
             MusicBridge.launch()
             self?.onStatus?("Ouverture de Musique")
         }
-        let refreshBtn = GlassButton(frame: NSRect(x: bw + 12, y: 0, width: bw, height: 44),
+        let refreshBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: 100, height: 36),
                                      title: "Actualiser", icon: "arrow.clockwise")
         refreshBtn.onClick = { [weak self] _ in self?.refresh() }
-        [openBtn, refreshBtn].forEach { addSubview($0) }
+        authBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: 100, height: 36),
+                              title: "Autoriser l'automatisation", icon: "lock.open", prominent: true)
+        authBtn.onClick = { [weak self] _ in self?.openAutomationSettings() }
+        authBtn.isHidden = true
+        bottomButtons = [openBtn, refreshBtn, authBtn]
+        bottomButtons.forEach {
+            $0.frame.size.width = $0.idealWidth()
+            addSubview($0)
+        }
+        layoutBottom()
+
+        followSystemVolume()
+    }
+
+    /// Les actions du bas, centrées : celles qui sont visibles seulement.
+    private func layoutBottom() {
+        let shown = bottomButtons.filter { !$0.isHidden }
+        let total = shown.reduce(CGFloat(0)) { $0 + $1.frame.width } + 12 * CGFloat(max(0, shown.count - 1))
+        var x = max(0, (bounds.width - total) / 2)
+        for b in shown {
+            b.frame.origin = NSPoint(x: x, y: 0)
+            x += b.frame.width + 12
+        }
     }
 
     /// Le volume du Mac, écrit pendant le glissement et relu seulement
     /// après : relire en même temps ferait sauter le curseur sous le doigt.
-    @objc private func systemVolumeChanged(_ s: NSSlider) {
-        let v = Int(s.doubleValue.rounded())
-        sysLabel.stringValue = "\(v)"
+    private func systemVolumeChanged(_ v: Int) {
         sysHeld = true
         MusicBridge.setSystemVolume(v)   // appel direct : aucune attente
         // Monter le son d'un Mac coupé doit le rallumer : autrement le
@@ -21414,7 +21414,7 @@ final class MusicPanelView: NSView {
         if sysMuted && v > 0 {
             MusicBridge.setSystemMuted(false)
             sysMuted = false
-            muteBtn.selected = false
+            sysPill.muted = false
         }
         NSObject.cancelPreviousPerformRequests(withTarget: self,
                                                selector: #selector(releaseSystemVolume), object: nil)
@@ -21429,7 +21429,7 @@ final class MusicPanelView: NSView {
     private func toggleMute() {
         sysMuted.toggle()
         MusicBridge.setSystemMuted(sysMuted)
-        muteBtn.selected = sysMuted
+        sysPill.muted = sysMuted
         hint.stringValue = sysMuted ? "Son du Mac coupé." : "Son du Mac rétabli."
     }
 
@@ -21441,12 +21441,11 @@ final class MusicPanelView: NSView {
     private func refreshSystemVolume() {
         guard !sysHeld else { return }
         let v = MusicBridge.systemVolume()
-        sysSlider.doubleValue = Double(v.level)
-        sysSlider.isEnabled = v.settable
-        muteBtn.enabledFlag = v.settable
-        sysLabel.stringValue = !v.settable ? "n/d" : (v.muted ? "coupé" : "\(v.level)")
+        sysPill.value = Double(v.level)
+        sysPill.enabled = v.settable
+        sysPill.override = v.settable ? nil : "n/d"
         sysMuted = v.muted
-        muteBtn.selected = v.muted
+        sysPill.muted = v.muted
     }
 
     /// Branche le panneau sur les changements de volume du système.
@@ -21463,9 +21462,7 @@ final class MusicPanelView: NSView {
         refreshSystemVolume()
     }
 
-    @objc private func volumeChanged(_ s: NSSlider) {
-        let v = Int(s.doubleValue.rounded())
-        volLabel.stringValue = "\(v)"
+    private func volumeChanged(_ v: Int) {
         // On écrit tout de suite, mais sans relire : un sondage pendant
         // le glissement ferait sauter le curseur sous le doigt.
         volumeHeld = true
@@ -21584,9 +21581,9 @@ final class MusicPanelView: NSView {
         // désactive au lieu de montrer un chiffre inventé, et c'est le
         // volume du Mac juste au-dessus qui reste la vraie poignée.
         if !volumeHeld {
-            volSlider.isEnabled = n.volumeKnown
-            volSlider.doubleValue = Double(n.volume)
-            volLabel.stringValue = n.volumeKnown ? "\(n.volume)" : "n/d"
+            musicPill.enabled = n.volumeKnown
+            musicPill.value = Double(n.volume)
+            musicPill.override = n.volumeKnown ? nil : "n/d"
         }
         // L'icône dit l'action à venir, pas l'état présent : pendant la
         // lecture on offre la pause, à l'arrêt on offre la lecture.
@@ -21595,10 +21592,13 @@ final class MusicPanelView: NSView {
 
         shuffleBtn.enabledFlag = n.modesKnown
         repeatBtn.enabledFlag = n.modesKnown
+        // Actifs, aléatoire et répétition prennent la couleur d'accent ;
+        // le mode de répétition se lit à l'icône et en info-bulle.
         shuffleBtn.prominent = n.shuffle
+        shuffleBtn.toolTip = n.shuffle ? "Aléatoire : activé" : "Aléatoire : désactivé"
         repeatBtn.prominent = n.repeatMode != "off"
-        repeatBtn.title = n.repeatMode == "one" ? "Répéter ce titre"
-                        : (n.repeatMode == "all" ? "Répéter tout" : "Répétition")
+        repeatBtn.toolTip = n.repeatMode == "one" ? "Répéter ce titre"
+                          : (n.repeatMode == "all" ? "Répéter tout" : "Répétition désactivée")
         repeatBtn.iconName = n.repeatMode == "one" ? "repeat.1" : "repeat"
 
         // Un obstacle l'emporte sur tout le reste : tant qu'on ne dit pas
@@ -21611,9 +21611,11 @@ final class MusicPanelView: NSView {
             hint.stringValue = n.trouble
             hint.textColor = warnColor
             authBtn.isHidden = !n.needsAuth
+            layoutBottom()
         } else {
-            hint.textColor = TH.dim(0.42)
+            hint.textColor = TH.dim(0.5)
             authBtn.isHidden = true
+            layoutBottom()
             hint.stringValue = n.playing
                 ? "BUD s'animera dans le notch pendant la lecture."
                 : (n.hasTrack ? "En pause." : "Lancez un morceau dans Musique.")
@@ -21682,6 +21684,135 @@ final class MusicPanelView: NSView {
 //  éviter tout motif qui se répète visiblement. C'est un signe
 //  de vie, pas un instrument de mesure.
 // ═══════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════
+//  Un volume en pilule
+//
+//  Une capsule de 34 pt qui se remplit jusqu'au niveau : l'icône
+//  du haut-parleur à gauche (qui suit le niveau, et coupe le son
+//  au clic si la pilule le permet), le nom et la valeur à droite.
+//  On règle en cliquant, en glissant, à la molette ou aux
+//  flèches du clavier.
+// ═══════════════════════════════════════════════════════════
+
+final class VolumePill: NSView {
+    var value: Double = 50 { didSet { value = min(100, max(0, value)); needsDisplay = true; updateAccessibility() } }
+    var enabled = true { didSet { needsDisplay = true } }
+    var muted = false { didSet { needsDisplay = true } }
+    /// Remplace la valeur affichée (« n/d » quand le niveau est inconnu).
+    var override: String? { didSet { needsDisplay = true } }
+    var onChange: ((Int) -> Void)?
+    var onIcon: (() -> Void)?
+    private let label: String
+    private let tint: NSColor
+    private var hovering = false
+    private var dragging = false
+
+    init(frame: NSRect, label: String, tint: NSColor) {
+        self.label = label
+        self.tint = tint
+        super.init(frame: frame)
+        wantsLayer = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.slider)
+        setAccessibilityLabel("Volume \(label)")
+        updateAccessibility()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func updateAccessibility() { setAccessibilityValue(override ?? "\(Int(value)) %") }
+
+    override var acceptsFirstResponder: Bool { enabled }
+    override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+    override func mouseEntered(with e: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with e: NSEvent) { hovering = false; needsDisplay = true }
+
+    private var iconZone: NSRect { NSRect(x: 0, y: 0, width: bounds.height + 4, height: bounds.height) }
+
+    private func set(from p: NSPoint) {
+        let inset = bounds.height / 2
+        let f = (p.x - inset) / max(1, bounds.width - inset * 2)
+        let v = (min(1, max(0, f)) * 100).rounded()
+        guard v != value else { return }
+        value = v
+        onChange?(Int(v))
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        guard enabled else { return }
+        let p = convert(e.locationInWindow, from: nil)
+        if onIcon != nil, iconZone.contains(p) { onIcon?(); return }
+        dragging = true
+        window?.makeFirstResponder(self)
+        set(from: p)
+    }
+    override func mouseDragged(with e: NSEvent) {
+        guard enabled, dragging else { return }
+        set(from: convert(e.locationInWindow, from: nil))
+    }
+    override func mouseUp(with e: NSEvent) { dragging = false }
+
+    override func scrollWheel(with e: NSEvent) {
+        guard enabled else { return }
+        let d = e.scrollingDeltaY == 0 ? e.scrollingDeltaX : e.scrollingDeltaY
+        let step = (e.hasPreciseScrollingDeltas ? d / 4 : d * 2).rounded()
+        guard step != 0 else { return }
+        value += step
+        onChange?(Int(value))
+    }
+
+    override func keyDown(with e: NSEvent) {
+        guard enabled else { return super.keyDown(with: e) }
+        switch e.keyCode {
+        case 123, 125: value -= 5; onChange?(Int(value))    // ← ↓
+        case 124, 126: value += 5; onChange?(Int(value))    // → ↑
+        default: super.keyDown(with: e)
+        }
+    }
+
+    override func draw(_ dirty: NSRect) {
+        let b = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let r = b.height / 2
+        let track = NSBezierPath(roundedRect: b, xRadius: r, yRadius: r)
+        TH.fill(hovering && enabled ? 0.11 : 0.075).setFill()
+        track.fill()
+
+        // Le remplissage, jamais plus court que l'icône.
+        let level = muted ? 0 : value / 100
+        let fw = max(b.height, b.width * CGFloat(level))
+        NSGraphicsContext.current?.saveGraphicsState()
+        track.addClip()
+        tint.withAlphaComponent(enabled ? (muted ? 0.18 : 0.42) : 0.12).setFill()
+        NSBezierPath(roundedRect: NSRect(x: b.minX, y: b.minY, width: fw, height: b.height), xRadius: r, yRadius: r).fill()
+        NSGraphicsContext.current?.restoreGraphicsState()
+        (window?.firstResponder === self ? tint : TH.fill(0.14)).setStroke()
+        track.lineWidth = window?.firstResponder === self ? 1.2 : 0.8
+        track.stroke()
+
+        let icon: String
+        if muted { icon = "speaker.slash.fill" }
+        else if value <= 0 { icon = "speaker.fill" }
+        else if value < 34 { icon = "speaker.wave.1.fill" }
+        else if value < 67 { icon = "speaker.wave.2.fill" }
+        else { icon = "speaker.wave.3.fill" }
+        let ink = TH.text.withAlphaComponent(enabled ? 1 : 0.4)
+        drawSymbol(icon, center: NSPoint(x: b.minX + r + 2, y: b.midY), size: 12, weight: .semibold, color: ink)
+
+        let shown = override ?? (muted ? "coupé" : "\(Int(value)) %")
+        let vw = textWidth(shown, size: 12, weight: .bold) + 4
+        drawString(shown, in: NSRect(x: b.maxX - r - vw, y: b.midY - 8, width: vw, height: 16),
+                   size: 12, weight: .bold, color: ink, align: .right)
+        drawString(label, in: NSRect(x: b.minX + b.height + 8, y: b.midY - 8, width: b.width - b.height - vw - r - 16, height: 16),
+                   size: 12, weight: .semibold, color: ink.withAlphaComponent(enabled ? 0.75 : 0.4))
+    }
+}
 
 final class EqualizerView: NSView {
     var playing = false {

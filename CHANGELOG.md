@@ -2,6 +2,16 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.15 — Musique, redessinée
+
+L'onglet **Musique** se lit d'un coup d'œil, sans rien de coupé ni de superposé.
+
+- **Plus de chevauchement en bas.** Le message (« Lancez un morceau dans Musique », ou la raison d'un obstacle) était posé sur la même hauteur que les boutons du bas et se faisait recouvrir ; le bouton d'autorisation mordait sur un curseur. Le message a maintenant sa propre place, sur deux lignes au plus, entre les volumes et les actions.
+- **Les volumes en pilules.** « Volume du Mac » et « Volume de Musique » occupaient quatre lignes. Ce sont désormais deux pilules côte à côte, **Mac** et **Musique** : la capsule se remplit jusqu'au niveau, l'icône du haut-parleur suit le niveau (et **coupe ou rétablit le son du Mac** d'un clic), la valeur s'affiche à droite (« 45 % », « coupé », « n/d » si le niveau est inconnu). Réglage au clic, au glisser, à la molette ou aux flèches du clavier ; accessibles à VoiceOver comme curseurs.
+- **Une seule rangée de lecture**, centrée et alignée sur son milieu : aléatoire · −15 s · précédent · **lecture / pause** (plus large, à la couleur d'accent) · suivant · +15 s · arrêt · répétition. Aléatoire et répétition prennent la couleur d'accent quand ils sont actifs ; le mode de répétition se lit à l'icône (répéter tout / ce titre) et en info-bulle — plus de libellé « Répéter ce titre » trop long pour son bouton.
+- **La carte en lecture** gagne une pochette de 96 pt.
+- **Les actions du bas** — Ouvrir Musique, Actualiser, et *Autoriser l'automatisation* quand elle manque — sont des pilules à la largeur de leur libellé, centrées.
+
 ## 26.14 — Une seule file d'approbations
 
 Les demandes de validation ne restent plus enfermées dans le nœud qui les a émises : **ApprovalManager** les centralise, et la section **Agents** les montre toutes, avec de quoi trancher.
