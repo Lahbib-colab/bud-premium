@@ -140,8 +140,20 @@ enum BudUpdater {
                     done(nil, "fichier de version illisible")
                     return
                 }
-                done(UpdateInfo(version: v, notes: j["notes"] as? String ?? "",
-                                url: j["url"] as? String ?? ""), nil)
+                let legacy = UpdateInfo(version: v, notes: j["notes"] as? String ?? "",
+                                        url: j["url"] as? String ?? "")
+                // Un canal qui ne donne pas d'archive .zip (le fichier de
+                // repli pointait vers le .dmg) : on va chercher l'archive et
+                // son empreinte dans la release elle-même, plutôt que
+                // d'annoncer une version qu'on ne saurait pas installer.
+                if !legacy.installable, channel != defaultChannel {
+                    check(defaultChannel) { rel, _ in
+                        if let r = rel, r.installable, !isNewer(v, than: r.version) { done(r, nil) }
+                        else { done(legacy, nil) }
+                    }
+                    return
+                }
+                done(legacy, nil)
             }
         }.resume()
     }

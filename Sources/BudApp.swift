@@ -858,6 +858,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// déçu si le réseau lâche.
     private func wireUpdates() {
         let m = BudUpdateManager.shared
+        // L'ancien canal de BUD lui-même (le fichier version.json du dépôt)
+        // est oublié : il ne sert qu'aux très vieilles versions, et ne porte
+        // ni l'archive .zip ni son empreinte. L'API des releases le remplace.
+        let saved = state.updateChannel.lowercased()
+        if saved.contains("bud-premium") && saved.contains("version.json") {
+            state.updateChannel = ""
+            BudStore.shared.save(state)
+        }
         m.channel = { [weak self] in
             let c = self?.state.updateChannel ?? ""
             return c.isEmpty ? BudUpdater.defaultChannel : c

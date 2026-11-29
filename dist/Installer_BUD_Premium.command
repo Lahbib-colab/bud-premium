@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.4 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.5 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -1123,6 +1123,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// déçu si le réseau lâche.
     private func wireUpdates() {
         let m = BudUpdateManager.shared
+        // L'ancien canal de BUD lui-même (le fichier version.json du dépôt)
+        // est oublié : il ne sert qu'aux très vieilles versions, et ne porte
+        // ni l'archive .zip ni son empreinte. L'API des releases le remplace.
+        let saved = state.updateChannel.lowercased()
+        if saved.contains("bud-premium") && saved.contains("version.json") {
+            state.updateChannel = ""
+            BudStore.shared.save(state)
+        }
         m.channel = { [weak self] in
             let c = self?.state.updateChannel ?? ""
             return c.isEmpty ? BudUpdater.defaultChannel : c
@@ -6650,7 +6658,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.4"
+let budVersion = "26.5"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -26252,8 +26260,20 @@ enum BudUpdater {
                     done(nil, "fichier de version illisible")
                     return
                 }
-                done(UpdateInfo(version: v, notes: j["notes"] as? String ?? "",
-                                url: j["url"] as? String ?? ""), nil)
+                let legacy = UpdateInfo(version: v, notes: j["notes"] as? String ?? "",
+                                        url: j["url"] as? String ?? "")
+                // Un canal qui ne donne pas d'archive .zip (le fichier de
+                // repli pointait vers le .dmg) : on va chercher l'archive et
+                // son empreinte dans la release elle-même, plutôt que
+                // d'annoncer une version qu'on ne saurait pas installer.
+                if !legacy.installable, channel != defaultChannel {
+                    check(defaultChannel) { rel, _ in
+                        if let r = rel, r.installable, !isNewer(v, than: r.version) { done(r, nil) }
+                        else { done(legacy, nil) }
+                    }
+                    return
+                }
+                done(legacy, nil)
             }
         }.resume()
     }

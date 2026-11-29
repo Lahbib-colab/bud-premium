@@ -2,6 +2,14 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.5 — La mise à jour retrouve son archive
+
+**« Cette version ne fournit pas d'archive installable. »** Une installation qui avait gardé dans ses réglages l'ancien canal de BUD — le fichier `version.json` du dépôt — y lisait l'adresse du disque `.dmg`, faite pour les très vieilles versions qui ne savent qu'ouvrir le navigateur. Le bouton « Mettre à jour » attend l'archive `.zip`, et s'arrêtait là.
+
+- Cet ancien canal est désormais oublié au démarrage : BUD revient à l'API des releases, qui donne l'archive et son empreinte SHA-256.
+- Un canal personnalisé qui annonce une version sans archive `.zip` n'arrête plus rien : BUD va chercher l'archive et l'empreinte dans la release de cette version.
+- `version.json` pointe maintenant vers l'archive `.zip`, pour que les versions déjà installées puissent se mettre à jour sans rien toucher.
+
 ## 26.4 — Le courrier tel qu'il a été écrit
 
 ### Courrier
