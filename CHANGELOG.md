@@ -2,6 +2,20 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.10 — Tâches & notes
+
+Les onglets **Rappels** et **Notes** n'en font plus qu'un : **Tâches & notes**. Une tâche peut porter une **alarme** — elle sonne alors dans le notch, exactement comme un rappel —, une **note**, un **statut** (À faire, En cours, Terminé) et une **tâche parente**. Cinq vues, gardées d'une ouverture à l'autre :
+
+- **Liste** — par échéance : en retard, aujourd'hui, à venir, sans échéance, terminées. Le rond termine ou rouvre ; un clic ouvre la fiche.
+- **Grille** — des cartes, la note en aperçu sur trois lignes.
+- **Kanban** — trois colonnes ; on **glisse** une carte d'une colonne à l'autre pour changer son statut, « + » en tête de colonne pour en créer une.
+- **Organigramme** — l'arbre des tâches et sous-tâches, traits en coude ; on glisse une tâche **sur une autre** pour l'y rattacher, sur le fond pour la remettre à la racine (les boucles sont refusées) ; « + » au survol d'un nœud crée une sous-tâche.
+- **Notes** — le bloc-notes d'avant, intact : sauvegarde à chaque frappe, Copier, Markdown, Effacer.
+
+La saisie rapide comprend toujours l'heure : « Appeler le plombier demain 10h » pose une tâche avec alarme ; sans heure, c'est une tâche simple. La fiche d'une tâche règle titre, note, statut, alarme (date, heure, répétition) et parent.
+
+**Rien n'est perdu.** Les rappels existants se relisent tels quels depuis `reminders.json`, comme des tâches avec alarme ; le texte des notes reste le même. Un rappel validé dans le notch (« Terminé ») passe désormais dans la colonne **Terminé** au lieu de disparaître ; un rappel répété repart à sa prochaine date. Les raccourcis et commandes qui ouvraient l'onglet Notes ouvrent la vue Notes.
+
 ## 26.9 — Ce que la maison annonce
 
 ### Pourquoi BUD ne lit pas l'app Maison

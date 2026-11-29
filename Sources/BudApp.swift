@@ -30,7 +30,12 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var statusPill: NSTextField!
     private var panels: [NSView] = []
 
-    private struct NavEntry { let icon: String; let title: String }
+    private struct NavEntry {
+        let icon: String; let title: String
+        /// Gardée pour l'ordre des onglets, mais absente de la barre : l'ancien
+        /// onglet Notes vit désormais dans « Tâches & notes ».
+        var hidden = false
+    }
     private let nav: [(String, [NavEntry])] = [
         ("Essentiel",     [NavEntry(icon: "face.smiling", title: "Compagnon"),
                            NavEntry(icon: "bubble.left.and.bubble.right.fill", title: "Chat"),
@@ -38,14 +43,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                            NavEntry(icon: "point.3.connected.trianglepath.dotted", title: "Flux")]),
         ("Communication", [NavEntry(icon: "envelope.fill", title: "Courrier"),
                            NavEntry(icon: "iphone", title: "Téléphone"),
-                           NavEntry(icon: "alarm.fill", title: "Rappels"),
+                           NavEntry(icon: "checklist", title: "Tâches & notes"),
                            NavEntry(icon: "music.note", title: "Musique")]),
         ("Maison",        [NavEntry(icon: "cloud.sun.fill", title: "Météo"),
                            NavEntry(icon: "house.fill", title: "Maison")]),
         ("Travail",       [NavEntry(icon: "internaldrive.fill", title: "Stockage"),
                            NavEntry(icon: "sparkles", title: "Nettoyage"),
                            NavEntry(icon: "timer", title: "Focus"),
-                           NavEntry(icon: "note.text", title: "Notes"),
+                           NavEntry(icon: "note.text", title: "Notes", hidden: true),
                            NavEntry(icon: "text.badge.plus", title: "Snippets"),
                            NavEntry(icon: "doc.on.clipboard", title: "Presse-papiers"),
                            NavEntry(icon: "tray.full.fill", title: "Rangement")]),
@@ -386,7 +391,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     // ═══════════ Rappels et courrier ═══════════
 
     private func refreshReminderBadge() {
-        let due = ReminderStore.shared.items.filter { $0.fireAt <= Date().timeIntervalSince1970 }.count
+        let due = ReminderStore.shared.alarms.filter { $0.fireAt <= Date().timeIntervalSince1970 }.count
         if sidebarItems.indices.contains(tabReminders) { sidebarItems[tabReminders].badgeCount = due }
     }
 
@@ -404,7 +409,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         approveBtn.iconName = "checkmark"
         rejectBtn.title = "+10 min"
         rejectBtn.iconName = "clock.arrow.circlepath"
-        detailBtn.title = "Rappels"
+        detailBtn.title = "Tâches"
         holdUntil = Date().addingTimeInterval(300)
         setState(.approval)
         if state.alarmSound { NSSound(named: NSSound.Name("Glass"))?.play() }
@@ -698,7 +703,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                 item.onClick = { [weak self] i in self?.selectTab(i) }
                 navDoc.addSubview(item)
                 sidebarItems.append(item)
-                y -= 30
+                item.isHidden = e.hidden
+                if !e.hidden { y -= 30 }
                 index += 1
             }
             y -= 6
@@ -855,7 +861,20 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         buildCompanion(companion)
         buildFocus(focus)
-        buildNotes(notes)
+        // Le bloc-notes vit dans « Tâches & notes » : même texte, même
+        // sauvegarde à chaque frappe, mêmes Copier, Markdown et Effacer.
+        notesView = remindersPanel.notesText
+        notesView.delegate = self
+        notesView.string = state.notes
+        notesCount = remindersPanel.notesCount
+        remindersPanel.onNotes = { [weak self] what in
+            switch what {
+            case "copy": self?.copyNotes()
+            case "markdown": self?.exportNotes()
+            default: self?.clearNotes()
+            }
+        }
+        updateNotesCount()
         buildClipboard(clip)
         buildSorting(sorting)
         buildSettings(settings)
@@ -1526,7 +1545,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
         a.remindersReport = { [weak self] in
             guard let s = self else { return "" }
-            let items = ReminderStore.shared.items
+            let items = ReminderStore.shared.alarms
             guard !items.isEmpty else { return "Aucun rappel programmé." }
             let list = items.prefix(4).map { "• \($0.title) — \($0.whenLabel)" }.joined(separator: "\n")
             _ = s
@@ -1649,7 +1668,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     /// L'heure du prochain rappel non fait, ou « — ».
     private func nextReminderShort() -> String {
-        let due = ReminderStore.shared.items
+        let due = ReminderStore.shared.alarms
             .filter { !$0.done }
             .sorted { $0.date < $1.date }
         guard let n = due.first else { return "—" }
@@ -2331,7 +2350,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         add("storage", "Stockage", #selector(openStorageTab))
         add("clean", "Nettoyer le Mac…", #selector(openCleanTab))
         add("mail", "Courrier", #selector(openMailTab))
-        add("reminders", "Rappels", #selector(openRemindersTab))
+        add("reminders", "Tâches & notes", #selector(openRemindersTab))
         add("music", "Musique", #selector(openMusicTab))
         add("settings", "Réglages…", #selector(openSettings))
         menu.addItem(.separator())
@@ -2554,6 +2573,13 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     // ═══════════ Navigation ═══════════
 
     private func selectTab(_ i: Int) {
+        // L'ancien onglet Notes (raccourcis, commandes) : la vue Notes de
+        // « Tâches & notes ».
+        if i == tabNotes {
+            selectTab(tabReminders)
+            remindersPanel.showNotes()
+            return
+        }
         let changed = (currentTab != i)
         currentTab = i
 

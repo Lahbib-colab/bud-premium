@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.10** | **Tâches & notes** : rappels et notes fusionnés. Une tâche porte alarme, note, statut et parent ; vues **Liste**, **Grille**, **Kanban** (glisser entre colonnes), **Organigramme** (glisser pour rattacher) et **Notes**. Les rappels existants sont repris tels quels. |
 | **26.9** | **Détecter sur le réseau** dans *Ajouter un pont* : BUD lit les annonces HomeKit (`_hap._tcp`) et TaHoma de votre réseau, propose le bon pont et pré-remplit ce qui s'annonce vraiment. L'app Maison elle-même reste fermée aux apps non signées par Apple (entitlement HomeKit). |
 | **26.8** | **Un seul dépôt, cinq actions** : glisser des fichiers sur BUD affiche Ranger, Texte (OCR), Fusionner, Compresser, Vers le Flux ; on lâche sur l'action voulue, ailleurs l'action par défaut s'applique. BUD ne se replie plus quand on saisit un fichier dans le Finder. Chaque traitement tourne sous son nœud dans le Flux, avec le vrai résultat. |
 | **26.5 – 26.7** | **Courrier sur place** : lecture intégrée à l'onglet (repliable, Échap ferme), suppression instantanée qui revient à sa place si le serveur refuse, champs et boutons en pilules selon le mode, BUDs au travail puis content ou déçu selon la réponse réelle. **Mise à jour** qui retrouve son archive, **autorisations** (trousseau, enregistrement de l'écran) gardées d'une version à l'autre. |

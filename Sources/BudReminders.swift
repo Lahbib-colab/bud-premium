@@ -6,14 +6,71 @@ import Cocoa
 //  avec report ou validation, même si aucune autre app n'est ouverte.
 // ═══════════════════════════════════════════════════════════
 
+/// Une tâche de BUD. Avec une alarme, c'est un rappel qui sonne dans le
+/// notch ; sans, une tâche à faire. Le même fichier `reminders.json` garde
+/// les deux : les rappels d'avant se relisent tels quels, comme des tâches
+/// à faire avec alarme.
 struct Reminder: Codable {
+    enum Status: Int, Codable, CaseIterable {
+        case todo, doing, done
+        var title: String {
+            switch self {
+            case .todo:  return "À faire"
+            case .doing: return "En cours"
+            case .done:  return "Terminé"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .todo:  return "circle"
+            case .doing: return "circle.lefthalf.filled"
+            case .done:  return "checkmark.circle.fill"
+            }
+        }
+        var color: NSColor {
+            switch self {
+            case .todo:  return NSColor(calibratedRed: 0.42, green: 0.66, blue: 1.00, alpha: 1)
+            case .doing: return NSColor(calibratedRed: 1.00, green: 0.70, blue: 0.28, alpha: 1)
+            case .done:  return NSColor(calibratedRed: 0.36, green: 0.82, blue: 0.55, alpha: 1)
+            }
+        }
+    }
+
     var id: String
     var title: String
     var fireAt: TimeInterval
     var repeatMode: Int        // 0 aucun · 1 chaque jour · 2 chaque semaine
     var done: Bool
+    // — Tâches (26.10) —
+    var status: Status = .todo
+    var hasAlarm: Bool = true
+    var note: String = ""
+    var parent: String? = nil
+    var createdAt: TimeInterval = Date().timeIntervalSince1970
+
+    init(id: String = UUID().uuidString, title: String, fireAt: TimeInterval = 0, repeatMode: Int = 0,
+         done: Bool = false, status: Status = .todo, hasAlarm: Bool = true, note: String = "", parent: String? = nil) {
+        self.id = id; self.title = title; self.fireAt = fireAt; self.repeatMode = repeatMode
+        self.done = done; self.status = status; self.hasAlarm = hasAlarm; self.note = note; self.parent = parent
+    }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        fireAt = try c.decodeIfPresent(TimeInterval.self, forKey: .fireAt) ?? 0
+        repeatMode = try c.decodeIfPresent(Int.self, forKey: .repeatMode) ?? 0
+        done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
+        status = try c.decodeIfPresent(Status.self, forKey: .status) ?? (done ? .done : .todo)
+        hasAlarm = try c.decodeIfPresent(Bool.self, forKey: .hasAlarm) ?? (fireAt > 0)
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        parent = try c.decodeIfPresent(String.self, forKey: .parent)
+        createdAt = try c.decodeIfPresent(TimeInterval.self, forKey: .createdAt) ?? fireAt
+    }
 
     var date: Date { Date(timeIntervalSince1970: fireAt) }
+    /// Une alarme encore à sonner.
+    var isAlarm: Bool { hasAlarm && fireAt > 0 && status != .done }
     var repeatLabel: String {
         switch repeatMode {
         case 1: return "chaque jour"
@@ -22,6 +79,7 @@ struct Reminder: Codable {
         }
     }
     var whenLabel: String {
+        guard hasAlarm, fireAt > 0 else { return "sans échéance" }
         let f = DateFormatter()
         f.locale = Locale(identifier: "fr_FR")
         if Calendar.current.isDateInToday(date) { f.dateFormat = "'aujourd''hui à' HH'h'mm" }
@@ -43,7 +101,13 @@ final class ReminderStore {
            let r = try? JSONDecoder().decode([Reminder].self, from: d) { items = r }
         sort()
     }
-    private func sort() { items.sort { $0.fireAt < $1.fireAt } }
+    /// Les alarmes d'abord, par heure ; puis les tâches, par création.
+    private func sort() {
+        items.sort { a, b in
+            if a.isAlarm != b.isAlarm { return a.isAlarm }
+            return a.isAlarm ? a.fireAt < b.fireAt : a.createdAt < b.createdAt
+        }
+    }
 
     func save() {
         sort()
@@ -52,24 +116,68 @@ final class ReminderStore {
         if let d = try? e.encode(items) { try? d.write(to: url, options: .atomic) }
     }
 
+    /// Les alarmes encore à sonner : ce que regarde le notch.
+    var alarms: [Reminder] { items.filter { $0.isAlarm } }
+
     @discardableResult
     func add(title: String, at date: Date, repeatMode: Int = 0) -> Reminder {
-        let r = Reminder(id: UUID().uuidString, title: title,
-                         fireAt: date.timeIntervalSince1970, repeatMode: repeatMode, done: false)
+        let r = Reminder(title: title, fireAt: date.timeIntervalSince1970, repeatMode: repeatMode)
         items.append(r)
         save()
         return r
     }
 
-    func remove(id: String) {
-        items.removeAll { $0.id == id }
+    /// Une tâche sans alarme.
+    @discardableResult
+    func addTask(title: String, note: String = "", status: Reminder.Status = .todo, parent: String? = nil) -> Reminder {
+        let r = Reminder(title: title, status: status, hasAlarm: false, note: note, parent: parent)
+        items.append(r)
+        save()
+        return r
+    }
+
+    func update(_ r: Reminder) {
+        guard let i = items.firstIndex(where: { $0.id == r.id }) else { return }
+        items[i] = r
         save()
     }
 
+    /// Supprime une tâche ; ses sous-tâches remontent d'un niveau.
+    func remove(id: String) {
+        let up = items.first { $0.id == id }?.parent
+        items.removeAll { $0.id == id }
+        for i in items.indices where items[i].parent == id { items[i].parent = up }
+        save()
+    }
+
+    func setStatus(id: String, _ st: Reminder.Status) {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        items[i].status = st
+        items[i].done = st == .done
+        save()
+    }
+
+    /// Rattache une tâche à une autre (nil : à la racine), sans boucle.
+    @discardableResult
+    func reparent(id: String, to parent: String?) -> Bool {
+        guard let i = items.firstIndex(where: { $0.id == id }), parent != id else { return false }
+        var p = parent
+        while let cur = p {
+            if cur == id { return false }
+            p = items.first { $0.id == cur }?.parent
+        }
+        items[i].parent = parent
+        save()
+        return true
+    }
+
+    /// L'alarme est faite : un rappel répété repart, un rappel simple passe
+    /// dans « Terminé » — il n'est plus effacé, la tâche reste visible.
     func complete(id: String) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         if items[i].repeatMode == 0 {
-            items.remove(at: i)
+            items[i].status = .done
+            items[i].done = true
         } else {
             let step: TimeInterval = items[i].repeatMode == 1 ? 86400 : 604800
             var next = items[i].fireAt
@@ -83,23 +191,24 @@ final class ReminderStore {
     func snooze(id: String, minutes: Int) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         items[i].fireAt = Date().addingTimeInterval(Double(minutes) * 60).timeIntervalSince1970
+        items[i].hasAlarm = true
         items[i].done = false
+        if items[i].status == .done { items[i].status = .todo }
         save()
     }
 
-    /// Le premier rappel dont l'heure est passée.
+    /// La première alarme dont l'heure est passée.
     func due() -> Reminder? {
         let now = Date().timeIntervalSince1970
-        return items.first { !$0.done && $0.fireAt <= now }
+        return items.first { $0.isAlarm && !$0.done && $0.fireAt <= now }
     }
 
     func next() -> Reminder? {
         let now = Date().timeIntervalSince1970
-        return items.first { $0.fireAt > now }
+        return alarms.filter { $0.fireAt > now }.min { $0.fireAt < $1.fireAt }
     }
 }
 
-/// Analyse une formulation française : « dans 20 minutes », « à 18h30 », « demain à 9h ».
 enum ReminderParser {
     static func parse(_ raw: String) -> (title: String, date: Date)? {
         let lower = raw.lowercased()
@@ -158,140 +267,3 @@ enum ReminderParser {
     }
 }
 
-final class RemindersPanelView: NSView {
-    private let hero: HeroHeader
-    private var nextTile: StatTile!, countTile: StatTile!
-    private let scroll = NSScrollView(frame: .zero)
-    private let listHost = NSView(frame: .zero)
-    private var rows: [NSView] = []
-    private var quickField: NSTextField!
-
-    var onStatus: ((String) -> Void)?
-    var onChanged: (() -> Void)?
-
-    override init(frame: NSRect) {
-        hero = HeroHeader(frame: NSRect(x: 0, y: frame.height - 92, width: frame.width, height: 92),
-                          title: "Rappels", subtitle: "Une alarme dans le notch, même app fermée.")
-        super.init(frame: frame)
-        build()
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    private func build() {
-        let W = bounds.width, H = bounds.height
-
-        nextTile = StatTile(frame: NSRect(x: W - 330, y: H - 86, width: 190, height: 78),
-                            caption: "Prochain", hint: "—")
-        countTile = StatTile(frame: NSRect(x: W - 130, y: H - 86, width: 120, height: 78),
-                             caption: "En attente", hint: "rappels actifs")
-        [nextTile, countTile].forEach { addSubview($0) }
-
-        mkSection(self, H - 116, W, "Ajouter")
-        quickField = NSTextField(frame: NSRect(x: 0, y: H - 156, width: W - 230, height: 34))
-        quickField.placeholderString = "Sortir les poubelles à 19h30 · dans 20 minutes · demain"
-        quickField.font = NSFont.systemFont(ofSize: 12.5)
-        quickField.target = self
-        quickField.action = #selector(addFromField)
-        addSubview(quickField)
-
-        let bAdd = GlassButton(frame: NSRect(x: W - 222, y: H - 158, width: 106, height: 38),
-                               title: "Ajouter", icon: "plus", prominent: true)
-        bAdd.onClick = { [weak self] _ in self?.addFromField() }
-        let bIn15 = GlassButton(frame: NSRect(x: W - 108, y: H - 158, width: 108, height: 38),
-                                title: "Dans 15 min", icon: "clock", compact: true)
-        bIn15.onClick = { [weak self] _ in
-            guard let s = self else { return }
-            let t = s.quickField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            s.create(title: t.isEmpty ? "Rappel" : t, date: Date().addingTimeInterval(900), repeatMode: 0)
-        }
-        [bAdd, bIn15].forEach { addSubview($0) }
-
-        mkSection(self, H - 184, W, "À venir")
-        scroll.frame = NSRect(x: 0, y: 56, width: W, height: H - 250)
-        scroll.hasVerticalScroller = true
-        scroll.scrollerStyle = .overlay
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.autohidesScrollers = true
-        scroll.documentView = listHost
-        addSubview(scroll)
-
-        addSubview(mkLabel("Écrivez l'heure dans la phrase : BUD la comprend et garde le reste comme titre.",
-                           NSRect(x: 0, y: 12, width: W, height: 16), 11, .regular, alpha: 0.33, .center))
-    }
-
-    @objc private func addFromField() {
-        let raw = quickField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
-        if let p = ReminderParser.parse(raw) {
-            create(title: p.title, date: p.date, repeatMode: 0)
-        } else {
-            create(title: raw, date: Date().addingTimeInterval(3600), repeatMode: 0)
-            onStatus?("Heure non comprise : rappel posé dans une heure.")
-        }
-    }
-
-    private func create(title: String, date: Date, repeatMode: Int) {
-        let r = ReminderStore.shared.add(title: title, at: date, repeatMode: repeatMode)
-        quickField.stringValue = ""
-        refresh()
-        onChanged?()
-        onStatus?("Rappel « \(r.title) » \(r.whenLabel)")
-    }
-
-    func refresh() {
-        let items = ReminderStore.shared.items
-        countTile.set("\(items.count)", hint: items.isEmpty ? "aucun rappel" : "rappels actifs")
-        if let n = ReminderStore.shared.next() {
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "fr_FR")
-            f.dateFormat = "HH'h'mm"
-            nextTile.set(f.string(from: n.date), hint: n.title)
-            hero.set(subtitle: "Prochain : \(n.title), \(n.whenLabel).", trailing: "\(items.count)")
-        } else {
-            nextTile.set("—", hint: "rien de prévu")
-            hero.set(subtitle: "Aucun rappel programmé.", trailing: "")
-        }
-
-        rows.forEach { $0.removeFromSuperview() }
-        rows.removeAll()
-        ThemeRegistry.shared.prune()
-
-        let W = scroll.bounds.width - 6
-        let rowH: CGFloat = 56
-        let totalH = max(scroll.bounds.height, CGFloat(items.count) * rowH)
-        listHost.frame = NSRect(x: 0, y: 0, width: W, height: totalH)
-
-        let now = Date().timeIntervalSince1970
-        for (i, r) in items.enumerated() {
-            let y = totalH - CGFloat(i + 1) * rowH + 6
-            let row = mkCard(listHost, NSRect(x: 0, y: y, width: W, height: rowH - 10), radius: 12)
-            rows.append(row)
-            let rh = row.bounds.height
-            let late = r.fireAt <= now
-
-            let iv = mkIcon(row, late ? "bell.badge.fill" : "bell.fill", x: 14, y: rh / 2 - 8, size: 14, alpha: 0.55)
-            if late { iv.contentTintColor = warnColor }
-
-            row.addSubview(mkFitLabel(r.title, x: 40, y: rh - 28, 12.5, .semibold))
-            row.addSubview(mkFitLabel("\(r.whenLabel) · \(r.repeatLabel)", x: 40, y: 8, 10.5, .regular, alpha: 0.45))
-
-            let bDone = GlassButton(frame: NSRect(x: W - 176, y: rh / 2 - 16, width: 82, height: 32),
-                                    title: "Terminé", compact: true)
-            bDone.onClick = { [weak self] _ in
-                ReminderStore.shared.complete(id: r.id)
-                self?.refresh()
-                self?.onChanged?()
-            }
-            let bDel = GlassButton(frame: NSRect(x: W - 88, y: rh / 2 - 16, width: 80, height: 32),
-                                   title: "Supprimer", compact: true)
-            bDel.destructive = true
-            bDel.onClick = { [weak self] _ in
-                ReminderStore.shared.remove(id: r.id)
-                self?.refresh()
-                self?.onChanged?()
-            }
-            [bDone, bDel].forEach { row.addSubview($0) }
-        }
-    }
-}
