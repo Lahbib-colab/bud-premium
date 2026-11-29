@@ -118,7 +118,7 @@ final class BudSprite {
 
     /// L'ouverture de la bouche pendant que BUD parle, de 0 à 1. Contrairement
     /// à la musique, ici le signal est réel : la synthèse vocale annonce
-    /// chaque mot prononcé (BudSpeaker), et le niveau retombe entre deux.
+    /// chaque mot prononcé (VoiceSynthesizerManager), et le niveau retombe entre deux.
     static var speechLevel: CGFloat = 0
 
     /// Pendant la lecture, BUD danse. Honnêteté : macOS n'expose aucun

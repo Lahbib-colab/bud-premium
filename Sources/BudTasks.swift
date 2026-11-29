@@ -81,6 +81,7 @@ final class RemindersPanelView: NSView {
                           title: "Tâches & notes", subtitle: "Rappels, tâches et bloc-notes au même endroit.")
         let big: CGFloat = 1_000_000
         notesText = NSTextView(frame: NSRect(x: 0, y: 0, width: frame.width, height: 300))
+        notesText.allowsUndo = true   // ⌘Z / ⇧⌘Z
         notesText.minSize = NSSize(width: 0, height: 200)
         notesText.maxSize = NSSize(width: big, height: big)
         notesText.isVerticallyResizable = true
@@ -769,6 +770,7 @@ final class TaskEditorSheet: NSView {
         ns.wantsLayer = true
         ns.layer?.cornerRadius = 12
         noteView.frame = ns.bounds
+        noteView.allowsUndo = true
         noteView.isVerticallyResizable = true
         noteView.autoresizingMask = [.width]
         noteView.textContainer?.widthTracksTextView = true

@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.19 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.20 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -237,6 +237,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var skinSeg: SegmentedBar!
     private var swatches: [SwatchButton] = []
     private var toggleRows: [String: ToggleRow] = [:]
+    private weak var voiceSettingsBtn: GlassButton?
     private var monthRow: ToggleRow!
 
     private var statusItem: NSStatusItem!
@@ -277,6 +278,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     // ═══════════ Lancement ═══════════
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Le menu Édition, invisible mais consulté : c'est lui qui donne
+        // ⌘C ⌘V ⌘X ⌘A ⌘Z à tous les champs de texte de BUD.
+        StandardEditing.installMainMenu()
         refreshTheme()
         // Le splash en premier, avant la construction des vues : c'est
         // précisément ce temps-là qu'il couvre. Il ne retient rien — la
@@ -685,20 +689,25 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     // ═══════════════════════════════════════════════════════════
     //  La voix de BUD (26.19)
     //
-    //  Les réglages de la voix vivent dans BudSpeaker ; l'état les
+    //  Les réglages de la voix vivent dans VoiceSynthesizerManager ; l'état les
     //  garde d'un lancement à l'autre. La boucle de dialogue pilote
     //  le visage : attentif pendant l'écoute, songeur pendant la
     //  réflexion, la bouche qui suit les mots pendant la parole.
     // ═══════════════════════════════════════════════════════════
 
     private func wireSpeech() {
-        let sp = BudSpeaker.shared
+        let sp = VoiceSynthesizerManager.shared
         sp.mode = VoiceReplyMode(rawValue: state.voiceMode) ?? .auto
-        sp.rateStep = state.voiceRate
+        sp.voiceID = state.speechVoice
+        sp.rate = state.speechRate > 0 ? Float(state.speechRate)
+                                       : VoiceSynthesizerManager.defaultRate + Float(state.voiceRate) * 0.02
+        sp.pitch = state.speechPitch > 0 ? Float(state.speechPitch) : VoiceSynthesizerManager.defaultPitch
         NotificationCenter.default.addObserver(forName: .budVoiceSettingsChanged, object: nil, queue: nil) { [weak self] _ in
             guard let s = self else { return }
             s.state.voiceMode = sp.mode.rawValue
-            s.state.voiceRate = sp.rateStep
+            s.state.speechRate = Double(sp.rate)
+            s.state.speechPitch = Double(sp.pitch)
+            s.state.speechVoice = sp.voiceID
             BudStore.shared.save(s.state)
             s.toggleRows["voiceReplies"]?.setOn(sp.mode != .off)
         }
@@ -728,8 +737,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// Une phrase courte dite hors du chat (« Hey Bud » sur le courrier),
     /// si la voix n'est pas coupée.
     private func sayAloud(_ text: String) {
-        guard BudSpeaker.shared.shouldSpeak(voiceTurn: true) else { return }
-        BudSpeaker.shared.speak(text)
+        guard VoiceSynthesizerManager.shared.shouldSpeak(voiceTurn: true) else { return }
+        VoiceSynthesizerManager.shared.speak(text)
     }
 
     /// Les prévisions des trois jours qui suivent aujourd'hui.
@@ -994,6 +1003,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         cleanPanel.onStatus = { [weak self] msg in self?.setStatus(msg) }
         cleanPanel.onCleaned = { [weak self] in self?.storagePanel.refresh(animated: true) }
         chatPanel.onStatus = { [weak self] msg in self?.setStatus(msg) }
+        chatPanel.onOpenVoiceSettings = { [weak self] in self?.openVoiceSettings() }
         chatPanel.onSpoke = { [weak self] understood in
             // Parler quand il a compris, être perplexe sinon. C'est la
             // seule humeur qui soit déclenchée par une absence de
@@ -1301,6 +1311,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         let big: CGFloat = 1_000_000
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: W, height: H - 164))
+        tv.allowsUndo = true   // ⌘Z / ⇧⌘Z
         tv.minSize = NSSize(width: 0, height: H - 164)
         tv.maxSize = NSSize(width: big, height: big)
         tv.isVerticallyResizable = true
@@ -1495,11 +1506,28 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             toggleRows[o.0] = t
         }
 
-        let keysBtn = GlassButton(frame: NSRect(x: 0, y: 6, width: W, height: 42),
-                                  title: "Raccourcis clavier et pastilles de l'aperçu…",
+        // Deux boutons sur la dernière rangée : les raccourcis, et la voix.
+        let kw = (W - 10) * 0.60
+        let keysBtn = GlassButton(frame: NSRect(x: 0, y: 6, width: kw, height: 42),
+                                  title: "Raccourcis et pastilles…",
                                   icon: "keyboard", prominent: true)
         keysBtn.onClick = { [weak self] _ in self?.openShortcuts() }
         p.addSubview(keysBtn)
+        let voiceBtn = GlassButton(frame: NSRect(x: kw + 10, y: 6, width: W - kw - 10, height: 42),
+                                   title: "Voix de BUD…", icon: "waveform")
+        voiceBtn.onClick = { b in VoiceSettingsController.show(from: b) }
+        p.addSubview(voiceBtn)
+        voiceSettingsBtn = voiceBtn
+    }
+
+    /// Ouvre les réglages de la voix depuis ailleurs (pastille du chat).
+    private func openVoiceSettings() {
+        openPanel()
+        selectTab(tabSettings)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let b = self?.voiceSettingsBtn else { return }
+            VoiceSettingsController.show(from: b)
+        }
     }
 
     // ═══════════ Chat ═══════════
@@ -1964,7 +1992,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             return txt
         }
         a.voiceMode = { which in
-            let sp = BudSpeaker.shared
+            let sp = VoiceSynthesizerManager.shared
             if let w = which, let m = VoiceReplyMode(rawValue: w) {
                 sp.mode = m
                 switch m {
@@ -1976,10 +2004,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             return "Réponses vocales : \(sp.mode.title.lowercased()). Voix : \(sp.voiceLabel)."
         }
         a.voiceRate = { delta in
-            let sp = BudSpeaker.shared
-            let before = sp.rateStep
-            sp.rateStep += delta
-            if sp.rateStep == before { return delta > 0 ? "Je parle déjà au plus vite." : "Je parle déjà au plus lent." }
+            let sp = VoiceSynthesizerManager.shared
+            if !sp.nudgeRate(delta) { return delta > 0 ? "Je parle déjà au plus vite." : "Je parle déjà au plus lent." }
             return delta > 0 ? "Je parle un peu plus vite." : "Je parle un peu plus lentement."
         }
         a.openSettings = { [weak self] in
@@ -2567,6 +2593,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func notchClicked() {
         if notchState == .approval { return }   // les boutons de la carte gèrent le clic
+        // Toucher BUD pendant qu'il parle le fait taire.
+        if VoiceSynthesizerManager.shared.isSpeaking { VoiceSynthesizerManager.shared.stop(); return }
         openPanel()
     }
 
@@ -2669,6 +2697,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// Les raccourcis ne sont plus écrits en dur : on compare l'événement
     /// à ce que l'utilisateur a choisi, action par action.
     private func handleHotkey(_ e: NSEvent) -> Bool {
+        // ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z… appartiennent au champ qui a le focus.
+        if StandardEditing.isReserved(e) { return false }
         let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
         guard !mods.intersection([.command, .control, .option]).isEmpty,
               let ch = e.charactersIgnoringModifiers?.lowercased(), !ch.isEmpty else { return false }
@@ -2799,7 +2829,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         case "voiceReplies":
             // Allumé : la voix répond quand on lui parle (le mode « toujours »
             // se choisit depuis la pastille du chat). Éteint : texte seul.
-            let sp = BudSpeaker.shared
+            let sp = VoiceSynthesizerManager.shared
             sp.mode = sp.mode == .off ? .auto : .off
             state.voiceMode = sp.mode.rawValue
         case "login": toggleLogin(); return
@@ -3051,6 +3081,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     // ═══════════ Compagnon ═══════════
 
     private func cycleTip() {
+        if VoiceSynthesizerManager.shared.isSpeaking { VoiceSynthesizerManager.shared.stop(); return }
         let pool = tipsFor(state.personality)
         state.moodIndex = (state.moodIndex + 1) % pool.count
         BudStore.shared.save(state)
@@ -5290,6 +5321,8 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     /// l'aveu d'incompréhension : c'est ce qui permet au compagnon de
     /// prendre l'air perplexe plutôt que de sourire en disant non.
     var onSpoke: ((_ understood: Bool) -> Void)?
+    /// « Réglages de la voix… » dans la pastille haut-parleur.
+    var onOpenVoiceSettings: (() -> Void)?
 
     override init(frame: NSRect) {
         hero = HeroHeader(frame: NSRect(x: 0, y: frame.height - 92, width: frame.width, height: 92),
@@ -5348,7 +5381,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // (muet, auto, toujours) et ouvre ses réglages. Une icône seule
         // plutôt qu'un libellé : la rangée ne doit plus jamais déborder.
         voiceChip = GlassButton(frame: NSRect(x: W - 34, y: 62, width: 34, height: 32),
-                                title: "", icon: BudSpeaker.shared.mode.icon, compact: true)
+                                title: "", icon: VoiceSynthesizerManager.shared.mode.icon, compact: true)
         voiceChip.onClick = { [weak self] b in self?.showVoiceMenu(from: b) }
         addSubview(voiceChip)
         chips.append(voiceChip)
@@ -5419,7 +5452,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     private func toggleDictation() {
         // Reprendre la parole coupe BUD : on n'attend pas qu'il ait fini sa
         // phrase pour lui répondre, et le micro n'entend pas le haut-parleur.
-        if BudSpeaker.shared.speaking { BudSpeaker.shared.stop() }
+        if VoiceSynthesizerManager.shared.speaking { VoiceSynthesizerManager.shared.stop() }
         if !BudVoice.shared.listening { window?.makeFirstResponder(input) }
         BudVoice.shared.toggle()
     }
@@ -5429,14 +5462,14 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     /// L'icône et l'infobulle suivent le mode ; « toujours » s'allume.
     func refreshVoiceChip() {
         guard let c = voiceChip else { return }
-        let m = BudSpeaker.shared.mode
+        let m = VoiceSynthesizerManager.shared.mode
         c.iconName = m.icon
         c.selected = m == .always
-        c.toolTip = "Réponses vocales : \(m.title.lowercased()) · voix \(BudSpeaker.shared.voiceLabel)"
+        c.toolTip = "Réponses vocales : \(m.title.lowercased()) · voix \(VoiceSynthesizerManager.shared.voiceLabel)"
     }
 
     private func showVoiceMenu(from b: NSView) {
-        let sp = BudSpeaker.shared
+        let sp = VoiceSynthesizerManager.shared
         let menu = NSMenu()
         func item(_ title: String, _ icon: String?, on: Bool = false, _ act: @escaping () -> Void) {
             let t = MenuTarget(act)
@@ -5451,14 +5484,10 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             item(m.title, m.icon, on: sp.mode == m) { sp.mode = m }
         }
         menu.addItem(.separator())
-        item("Parler plus lentement", "tortoise.fill") { sp.rateStep -= 1 }
-        item("Parler plus vite", "hare.fill") { sp.rateStep += 1 }
-        item("Écouter un exemple", "play.circle.fill") {
-            let old = sp.mode
-            if old == .off { sp.mode = .auto }
-            sp.speak("Bonjour, je suis BUD. Voici ma voix, à ce débit.")
-            if old == .off { sp.mode = old }
-        }
+        item("Parler plus lentement", "tortoise.fill") { sp.nudgeRate(-1) }
+        item("Parler plus vite", "hare.fill") { sp.nudgeRate(1) }
+        item("Écouter un exemple", "play.circle.fill") { sp.preview() }
+        item("Réglages de la voix…", "slider.horizontal.3") { [weak self] in self?.onOpenVoiceSettings?() }
         menu.addItem(.separator())
         let info = NSMenuItem(title: "Voix : \(sp.voiceLabel)", action: nil, keyEquivalent: "")
         info.isEnabled = false
@@ -5483,9 +5512,9 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             }
         }
         append(m)
-        if let until = speakUntil, until > Date(), BudSpeaker.shared.mode != .off {
+        if let until = speakUntil, until > Date(), VoiceSynthesizerManager.shared.mode != .off {
             VoiceLoop.shared.confusedTone = lost
-            BudSpeaker.shared.speak(text, interrupt: !queued)
+            VoiceSynthesizerManager.shared.speak(text, interrupt: !queued)
         } else {
             VoiceLoop.shared.settle()
         }
@@ -5578,6 +5607,11 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         onStatus?("Terminal fermé")
     }
 
+    /// Commencer à taper coupe la parole de BUD : on lui répond, il se tait.
+    func controlTextDidChange(_ obj: Notification) {
+        if VoiceSynthesizerManager.shared.isSpeaking { VoiceSynthesizerManager.shared.stop() }
+    }
+
     /// Échap dans le champ : quitte le mode Terminal.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         if sel == #selector(NSResponder.cancelOperation(_:)), terminalMode {
@@ -5591,15 +5625,15 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // « terminal », « ouvre le terminal », « $ » seul : le mode Terminal.
         let norm = BudToolManager.normalize(text)
         // « Stop », « chut » pendant que BUD parle : il se tait, c'est tout.
-        if BudSpeaker.shared.speaking, Self.hush.contains(norm) {
-            BudSpeaker.shared.stop()
+        if VoiceSynthesizerManager.shared.speaking, Self.hush.contains(norm) {
+            VoiceSynthesizerManager.shared.stop()
             VoiceLoop.shared.settle()
             onStatus?("BUD se tait")
             return
         }
         // Une nouvelle demande coupe la lecture de la précédente.
-        BudSpeaker.shared.stop()
-        speakUntil = BudSpeaker.shared.shouldSpeak(voiceTurn: byVoice) ? Date().addingTimeInterval(45) : nil
+        VoiceSynthesizerManager.shared.stop()
+        speakUntil = VoiceSynthesizerManager.shared.shouldSpeak(voiceTurn: byVoice) ? Date().addingTimeInterval(45) : nil
         if ["terminal", "ouvre le terminal", "ouvrir le terminal", "lance le terminal", "mode terminal",
             "affiche le terminal", "/terminal", "/sh", "$", "shell", "console", "ouvre la console"].contains(norm)
             || text.trimmingCharacters(in: .whitespaces) == "$" || text.trimmingCharacters(in: .whitespaces) == "/terminal" {
@@ -7214,8 +7248,13 @@ struct BudState: Codable {
     /// Réponses vocales (26.19) : 0 texte seul · 1 voix quand on parle à
     /// BUD · 2 voix pour toutes les réponses.
     var voiceMode: Int = 1
-    /// Débit de la voix, en crans de −2 à +2.
+    /// Débit de la voix, en crans de −2 à +2 (26.19, relu pour la migration).
     var voiceRate: Int = 0
+    /// 26.20 : la voix choisie (vide = la meilleure installée), le débit
+    /// et la hauteur d'AVSpeechUtterance. 0 = jamais réglé.
+    var speechVoice: String = ""
+    var speechRate: Double = 0
+    var speechPitch: Double = 0
     /// Les quatre pastilles de l'aperçu, par clé. Vide = celles d'usine.
     var previewChips: [String] = []
 
@@ -7269,6 +7308,9 @@ struct BudState: Codable {
         voiceEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceEnabled) ?? z.voiceEnabled
         voiceMode = try c.decodeIfPresent(Int.self, forKey: .voiceMode) ?? z.voiceMode
         voiceRate = try c.decodeIfPresent(Int.self, forKey: .voiceRate) ?? z.voiceRate
+        speechVoice = try c.decodeIfPresent(String.self, forKey: .speechVoice) ?? z.speechVoice
+        speechRate = try c.decodeIfPresent(Double.self, forKey: .speechRate) ?? z.speechRate
+        speechPitch = try c.decodeIfPresent(Double.self, forKey: .speechPitch) ?? z.speechPitch
         previewChips = try c.decodeIfPresent([String].self, forKey: .previewChips) ?? z.previewChips
         sawLogoSkin = try c.decodeIfPresent(Bool.self, forKey: .sawLogoSkin) ?? false
         // L'écoute « Hey Bud » n'était jamais relue depuis la 24.5 :
@@ -7576,8 +7618,10 @@ enum Shortcuts {
     /// Un raccourci sans ⌘, ⌃ ni ⌥ intercepterait la frappe ordinaire
     /// dans toutes les applications : on refuse de l'enregistrer.
     static func isUsable(_ s: String) -> Bool {
-        guard let (m, _) = decode(s) else { return false }
-        return !m.intersection([.command, .control, .option]).isEmpty
+        guard let d = decode(s) else { return false }
+        // ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z… sont aux champs de texte, pas à BUD.
+        if StandardEditing.isReserved(d.0, d.1) { return false }
+        return !d.0.intersection([.command, .control, .option]).isEmpty
     }
 
     static let actions: [ShortcutAction] = [
@@ -7791,7 +7835,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.19"
+let budVersion = "26.20"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -8365,6 +8409,148 @@ final class DropTargetsView: NSView {
 }
 EOF_BUDDROP_SWIFT
 
+cat << 'EOF_BUDEDITMENU_SWIFT' > "$SRC_DIR/BudEditMenu.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  Copier, coller, couper, tout sélectionner, annuler
+//
+//  Pourquoi ⌘C ne marchait pas : dans AppKit, ces raccourcis ne
+//  sont pas câblés dans les champs de texte. Ce sont les
+//  équivalents clavier des éléments du menu Édition ; l'appui
+//  sur ⌘C cherche, dans NSApp.mainMenu, l'élément « Copier »,
+//  qui envoie `copy:` au premier répondeur. BUD est une
+//  application d'accessoire (LSUIElement, pas de barre de
+//  menus) et n'avait jamais posé de menu principal : aucun
+//  élément, aucun raccourci, dans aucun champ.
+//
+//  Le correctif tient en deux pièces :
+//
+//  1. Un menu principal complet, invisible (une application
+//     d'accessoire n'affiche pas de barre de menus) mais
+//     consulté pour chaque raccourci. Ses éléments visent le
+//     premier répondeur : un NSTextField, un NSTextView, un
+//     WKWebView (texte d'un mail) répondent chacun à leur façon,
+//     et l'élément se grise tout seul quand rien ne répond.
+//
+//  2. Un relais dans les panneaux sans titre de BUD (le notch,
+//     la capture rapide) : un NSPanel « nonactivating » peut
+//     être la fenêtre clé sans que BUD soit l'application
+//     active, et selon la version de macOS le menu principal
+//     n'est alors pas toujours consulté. Le panneau relaie donc
+//     lui-même les raccourcis d'édition, après avoir laissé ses
+//     vues répondre d'abord (⌘A dans la liste du Courrier
+//     sélectionne les messages, pas le texte).
+//
+//  Ces raccourcis sont réservés : un raccourci de BUD ne peut
+//  pas les prendre (voir Shortcuts.isUsable).
+// ═══════════════════════════════════════════════════════════
+
+enum StandardEditing {
+
+    /// Les raccourcis d'édition : touche, modificateurs, action.
+    private static let bindings: [(key: String, mods: NSEvent.ModifierFlags, action: Selector)] = [
+        ("x", [.command], #selector(NSText.cut(_:))),
+        ("c", [.command], #selector(NSText.copy(_:))),
+        ("v", [.command], #selector(NSText.paste(_:))),
+        ("v", [.command, .option, .shift], #selector(NSTextView.pasteAsPlainText(_:))),
+        ("a", [.command], #selector(NSText.selectAll(_:))),
+        ("z", [.command], Selector(("undo:"))),
+        ("z", [.command, .shift], Selector(("redo:")))
+    ]
+
+    /// Vrai pour ⌘X ⌘C ⌘V ⌘A ⌘Z ⇧⌘Z ⌥⇧⌘V : personne d'autre ne doit les prendre.
+    static func isReserved(_ mods: NSEvent.ModifierFlags, _ key: String) -> Bool {
+        let m = mods.intersection([.command, .option, .control, .shift])
+        let k = key.lowercased()
+        return bindings.contains { $0.key == k && $0.mods == m }
+    }
+
+    static func isReserved(_ e: NSEvent) -> Bool {
+        guard let ch = e.charactersIgnoringModifiers, !ch.isEmpty else { return false }
+        return isReserved(e.modifierFlags, ch)
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  Le menu principal
+    // ─────────────────────────────────────────────────────────
+
+    static func installMainMenu() {
+        let main = NSMenu(title: "Menu principal")
+
+        // ── BUD ──
+        let appItem = NSMenuItem()
+        let app = NSMenu(title: "BUD")
+        app.addItem(withTitle: "Fermer la fenêtre", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Quitter BUD", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = app
+        main.addItem(appItem)
+
+        // ── Édition ──
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "Édition")
+        add(edit, "Annuler", Selector(("undo:")), "z")
+        add(edit, "Rétablir", Selector(("redo:")), "z", [.command, .shift])
+        edit.addItem(.separator())
+        add(edit, "Couper", #selector(NSText.cut(_:)), "x")
+        add(edit, "Copier", #selector(NSText.copy(_:)), "c")
+        add(edit, "Coller", #selector(NSText.paste(_:)), "v")
+        add(edit, "Coller et adapter le style", #selector(NSTextView.pasteAsPlainText(_:)), "v",
+            [.command, .option, .shift])
+        add(edit, "Supprimer", #selector(NSText.delete(_:)), "")
+        add(edit, "Tout sélectionner", #selector(NSText.selectAll(_:)), "a")
+        edit.addItem(.separator())
+        let find = add(edit, "Rechercher…", #selector(NSResponder.performTextFinderAction(_:)), "f")
+        find.tag = NSTextFinder.Action.showFindInterface.rawValue
+        edit.addItem(.separator())
+        add(edit, "Émoji et symboles", #selector(NSApplication.orderFrontCharacterPalette(_:)), " ",
+            [.command, .control])
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        NSApp.mainMenu = main
+    }
+
+    @discardableResult
+    private static func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String,
+                            _ mods: NSEvent.ModifierFlags = [.command]) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        i.keyEquivalentModifierMask = mods
+        // Pas de cible : l'action part au premier répondeur, quel qu'il soit.
+        i.target = nil
+        menu.addItem(i)
+        return i
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  Le relais des panneaux sans titre
+    // ─────────────────────────────────────────────────────────
+
+    /// Envoie l'action d'édition correspondant à `e` au premier répondeur.
+    /// Faux si ce n'est pas un raccourci d'édition, ou si personne ne sait
+    /// le traiter (un bouton, par exemple, ne sait pas coller) : l'événement
+    /// suit alors son chemin.
+    static func perform(_ e: NSEvent, in window: NSWindow) -> Bool {
+        guard e.type == .keyDown, let ch = e.charactersIgnoringModifiers?.lowercased(), !ch.isEmpty else { return false }
+        let m = e.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard let b = bindings.first(where: { $0.key == ch && $0.mods == m }) else { return false }
+        // Le premier répondeur, ou à défaut la fenêtre (qui sait annuler).
+        guard let target = NSApp.target(forAction: b.action, to: nil, from: window) else { return false }
+        // Un élément grisé ne s'exécute pas : on respecte la même règle
+        // (« Annuler » sans rien à annuler, « Couper » sans sélection…).
+        if let v = target as? NSMenuItemValidation {
+            let probe = NSMenuItem(title: "", action: b.action, keyEquivalent: "")
+            if !v.validateMenuItem(probe) { return true }
+        } else if let v = target as? NSUserInterfaceValidations {
+            let probe = NSMenuItem(title: "", action: b.action, keyEquivalent: "")
+            if !v.validateUserInterfaceItem(probe) { return true }
+        }
+        return NSApp.sendAction(b.action, to: target, from: window)
+    }
+}
+EOF_BUDEDITMENU_SWIFT
+
 cat << 'EOF_BUDFACE_SWIFT' > "$SRC_DIR/BudFace.swift"
 import Cocoa
 
@@ -8486,7 +8672,7 @@ final class BudSprite {
 
     /// L'ouverture de la bouche pendant que BUD parle, de 0 à 1. Contrairement
     /// à la musique, ici le signal est réel : la synthèse vocale annonce
-    /// chaque mot prononcé (BudSpeaker), et le niveau retombe entre deux.
+    /// chaque mot prononcé (VoiceSynthesizerManager), et le niveau retombe entre deux.
     static var speechLevel: CGFloat = 0
 
     /// Pendant la lecture, BUD danse. Honnêteté : macOS n'expose aucun
@@ -18018,6 +18204,7 @@ final class MailPanelView: NSView {
         bodyScroll.layer?.masksToBounds = true
         let big: CGFloat = 1_000_000
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: W, height: 300))
+        tv.allowsUndo = true   // ⌘Z / ⇧⌘Z
         tv.minSize = NSSize(width: 0, height: 300)
         tv.maxSize = NSSize(width: big, height: big)
         tv.isVerticallyResizable = true
@@ -19657,6 +19844,7 @@ final class MailReaderWindow: NSWindowController {
         draftScroll.drawsBackground = false
         draftScroll.autoresizingMask = [.width, .height]
         draftText = NSTextView(frame: NSRect(x: 0, y: 0, width: w, height: D - 124))
+        draftText.allowsUndo = true   // ⌘Z / ⇧⌘Z
         draftText.isEditable = true
         draftText.isSelectable = true
         draftText.isRichText = false
@@ -27635,6 +27823,11 @@ final class CaptureWindow: NSPanel, NSTextViewDelegate {
 
     override var canBecomeKey: Bool { true }
 
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: e) { return true }
+        return StandardEditing.perform(e, in: self)
+    }
+
     private func build(_ size: NSSize) {
         let host = NSView(frame: NSRect(origin: .zero, size: size))
         host.wantsLayer = true
@@ -27676,6 +27869,7 @@ final class CaptureWindow: NSPanel, NSTextViewDelegate {
 
         let big: CGFloat = 1_000_000
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: size.width - 40, height: size.height - 108))
+        tv.allowsUndo = true   // ⌘Z / ⇧⌘Z
         tv.minSize = NSSize(width: 0, height: size.height - 108)
         tv.maxSize = NSSize(width: big, height: big)
         tv.isVerticallyResizable = true
@@ -27872,6 +28066,7 @@ final class SnippetsPanelView: NSView {
         sc.hasVerticalScroller = true
         sc.borderType = .bezelBorder
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 100))
+        tv.allowsUndo = true   // ⌘Z / ⇧⌘Z
         tv.isRichText = false
         tv.font = NSFont.systemFont(ofSize: 12.5)
         tv.string = existing?.body ?? ""
@@ -27923,8 +28118,9 @@ import AVFoundation
 // ═══════════════════════════════════════════════════════════
 
 extension Notification.Name {
-    /// Le mode ou le débit de la voix a changé : le chat met sa pilule à
-    /// jour, l'application enregistre le réglage.
+    /// Un réglage de la voix a changé (mode, voix, débit, hauteur, voix
+    /// installées) : le chat et les réglages se mettent à jour,
+    /// l'application enregistre.
     static let budVoiceSettingsChanged = Notification.Name("fr.lahbib.bud.voiceSettingsChanged")
 }
 
@@ -27954,35 +28150,123 @@ enum VoiceReplyMode: Int, CaseIterable {
 }
 
 // ═══════════════════════════════════════════════════════════
-//  Synthèse
+//  Synthèse — VoiceSynthesizerManager
+//
+//  Ce qui rend une voix de synthèse naturelle, par ordre
+//  d'importance :
+//
+//  1. La voix elle-même. macOS livre des voix « compactes »
+//     (robotiques) et propose de télécharger des voix
+//     « améliorées » et « premium » (neuronales, macOS 13+).
+//     BUD prend la meilleure installée, ou celle que vous
+//     choisissez dans Réglages → Voix.
+//  2. Le débit. 0,5 est la valeur « normale » d'Apple, perçue
+//     comme pressée en français informatif : BUD part de 0,49,
+//     réglable entre 0,42 et 0,58.
+//  3. Le découpage. Une réponse est confiée phrase par phrase,
+//     avec un court silence après chaque point et un plus
+//     court après deux-points : c'est là que l'oreille respire.
+//     Cela fait aussi entendre le premier mot plus tôt.
+//  4. Le texte. Rien de ce qui n'est pas fait pour être dit
+//     (Markdown, code, liens, symboles) n'arrive au moteur.
+//
+//  Les voix Siri ne sont pas accessibles aux applications par
+//  AVSpeechSynthesizer : on ne les promet donc pas.
 // ═══════════════════════════════════════════════════════════
 
-final class BudSpeaker: NSObject, AVSpeechSynthesizerDelegate {
+/// Une voix installée, telle que les réglages la proposent.
+struct VoiceOption {
+    let id: String
+    let name: String
+    let language: String
+    /// 1 standard (compacte) · 2 améliorée · 3 premium.
+    let quality: Int
 
-    static let shared = BudSpeaker()
+    var qualityLabel: String {
+        switch quality {
+        case 3:  return "premium"
+        case 2:  return "améliorée"
+        default: return "standard"
+        }
+    }
+    /// « Amélie — premium (France) »
+    var label: String {
+        let region: String
+        switch language {
+        case "fr-FR": region = "France"
+        case "fr-CA": region = "Canada"
+        case "fr-BE": region = "Belgique"
+        case "fr-CH": region = "Suisse"
+        default:      region = language
+        }
+        return "\(name) — \(qualityLabel) (\(region))"
+    }
+}
+
+final class VoiceSynthesizerManager: NSObject, AVSpeechSynthesizerDelegate {
+
+    static let shared = VoiceSynthesizerManager()
+
+    // ─────────────────────────────────────────────────────────
+    //  Réglages
+    // ─────────────────────────────────────────────────────────
 
     var mode: VoiceReplyMode = .auto {
         didSet {
             guard mode != oldValue else { return }
             if mode == .off { stop() }
-            NotificationCenter.default.post(name: .budVoiceSettingsChanged, object: nil)
+            changed()
         }
     }
 
-    /// Débit, en crans autour du débit naturel : de −2 (posé) à +2 (vif).
-    var rateStep: Int = 0 {
+    static let rateRange: ClosedRange<Float> = 0.42...0.58
+    static let pitchRange: ClosedRange<Float> = 0.85...1.15
+    static let defaultRate: Float = 0.49
+    static let defaultPitch: Float = 1.0
+
+    /// Débit d'AVSpeechUtterance (0,5 = « normal » d'Apple).
+    var rate: Float = VoiceSynthesizerManager.defaultRate {
         didSet {
-            rateStep = max(-2, min(2, rateStep))
-            if rateStep != oldValue {
-                NotificationCenter.default.post(name: .budVoiceSettingsChanged, object: nil)
-            }
+            rate = min(Self.rateRange.upperBound, max(Self.rateRange.lowerBound, rate))
+            if rate != oldValue { changed() }
         }
     }
+    /// Hauteur : 1 = la voix telle qu'enregistrée.
+    var pitch: Float = VoiceSynthesizerManager.defaultPitch {
+        didSet {
+            pitch = min(Self.pitchRange.upperBound, max(Self.pitchRange.lowerBound, pitch))
+            if pitch != oldValue { changed() }
+        }
+    }
+    /// Identifiant de la voix choisie ; vide = la meilleure installée.
+    var voiceID: String = "" {
+        didSet { if voiceID != oldValue { resolved = nil; changed() } }
+    }
+
+    /// Un cran de débit, pour la voix (« parle plus vite ») et le menu du
+    /// chat. Faux quand la borne est déjà atteinte.
+    @discardableResult
+    func nudgeRate(_ delta: Int) -> Bool {
+        let before = rate
+        rate += Float(delta) * 0.02
+        return rate != before
+    }
+
+    private func changed() {
+        NotificationCenter.default.post(name: .budVoiceSettingsChanged, object: nil)
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  État, pour l'interface
+    // ─────────────────────────────────────────────────────────
 
     /// BUD commence ou finit de parler.
     var onSpeaking: ((Bool) -> Void)?
 
     private(set) var speaking = false
+    var isSpeaking: Bool { speaking }
+    /// Ouverture de la bouche, 0…1 — réelle : chaque mot prononcé la relève.
+    var level: CGFloat { BudSprite.speechLevel }
 
     private var synth: AVSpeechSynthesizer?
     private var releaseTimer: Timer?
@@ -27992,7 +28276,18 @@ final class BudSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     /// l'annulation de celles qui attendaient leur tour.
     private var pending = Set<ObjectIdentifier>()
 
-    private override init() { super.init() }
+    private override init() {
+        super.init()
+        // Une voix téléchargée pendant que BUD tourne apparaît sans
+        // relancer l'application (macOS 14+ le signale ; avant, la liste
+        // est relue à chaque ouverture des réglages).
+        if #available(macOS 14.0, *) {
+            NotificationCenter.default.addObserver(forName: AVSpeechSynthesizer.availableVoicesDidChangeNotification,
+                                                   object: nil, queue: .main) { [weak self] _ in
+                self?.reloadVoices()
+            }
+        }
+    }
 
     /// Faut-il lire cette réponse ? `voiceTurn` : la demande a été dite.
     func shouldSpeak(voiceTurn: Bool) -> Bool {
@@ -28004,73 +28299,78 @@ final class BudSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     // ─────────────────────────────────────────────────────────
-    //  La voix française la plus naturelle installée
-    //
-    //  macOS range ses voix en trois qualités : par défaut,
-    //  améliorée, premium (la dernière depuis macOS 13). On prend
-    //  la meilleure en français de France, à défaut n'importe quel
-    //  français, et jamais une voix « fantaisie » (Bubbles,
-    //  Bad News…) que macOS 14 sait signaler.
+    //  Les voix
     // ─────────────────────────────────────────────────────────
 
-    private static var chosenVoice: AVSpeechSynthesisVoice?
-    private static var looked = false
-
-    static var voice: AVSpeechSynthesisVoice? {
-        if looked { return chosenVoice }
-        looked = true
-        let french = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("fr") && !isNovelty($0) }
-        func rank(_ v: AVSpeechSynthesisVoice) -> Int {
-            // La qualité pèse plus que la région : une voix premium du
-            // Canada se comprend mieux qu'une voix de base de France.
-            v.quality.rawValue * 10 + (v.language == "fr-FR" ? 3 : 0)
-        }
-        chosenVoice = french.max { rank($0) < rank($1) } ?? AVSpeechSynthesisVoice(language: "fr-FR")
-        return chosenVoice
-    }
+    private var cachedOptions: [VoiceOption]?
+    private var resolved: AVSpeechSynthesisVoice?
 
     private static func isNovelty(_ v: AVSpeechSynthesisVoice) -> Bool {
-        if #available(macOS 14.0, *) { return v.voiceTraits.contains(.isNoveltyVoice) }
+        if #available(macOS 14.0, *) {
+            return v.voiceTraits.contains(.isNoveltyVoice) || v.voiceTraits.contains(.isPersonalVoice)
+        }
         return false
     }
 
-    /// « Amélie (améliorée) », pour les réglages.
+    /// Relit les voix installées (après un téléchargement).
+    func reloadVoices() {
+        cachedOptions = nil
+        resolved = nil
+        changed()
+    }
+
+    /// Les voix françaises installées, les meilleures d'abord. Les voix
+    /// « fantaisie » (Bulles, Mauvaise nouvelle…) et la voix personnelle
+    /// sont écartées : la première n'est pas faite pour informer, la
+    /// seconde demande une autorisation à part.
+    var voices: [VoiceOption] {
+        if let c = cachedOptions { return c }
+        let list = AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.hasPrefix("fr") && !Self.isNovelty($0) }
+            .map { VoiceOption(id: $0.identifier, name: $0.name, language: $0.language, quality: $0.quality.rawValue) }
+            .sorted { a, b in
+                if a.quality != b.quality { return a.quality > b.quality }
+                if (a.language == "fr-FR") != (b.language == "fr-FR") { return a.language == "fr-FR" }
+                return a.name.localizedCompare(b.name) == .orderedAscending
+            }
+        cachedOptions = list
+        return list
+    }
+
+    /// La voix utilisée : celle choisie si elle est toujours installée,
+    /// sinon la meilleure en français.
+    var voice: AVSpeechSynthesisVoice? {
+        if let r = resolved { return r }
+        var v: AVSpeechSynthesisVoice?
+        if !voiceID.isEmpty { v = AVSpeechSynthesisVoice(identifier: voiceID) }
+        if v == nil, let best = voices.first { v = AVSpeechSynthesisVoice(identifier: best.id) }
+        resolved = v ?? AVSpeechSynthesisVoice(language: "fr-FR")
+        return resolved
+    }
+
+    /// « Amélie — premium (France) », pour les réglages et le chat.
     var voiceLabel: String {
-        guard let v = Self.voice else { return "aucune voix française installée" }
-        let q: String
-        switch v.quality.rawValue {
-        case 3:  q = "premium"
-        case 2:  q = "améliorée"
-        default: q = "standard"
-        }
-        return "\(v.name) (\(q))"
+        guard let v = voice else { return "aucune voix française installée" }
+        return VoiceOption(id: v.identifier, name: v.name, language: v.language, quality: v.quality.rawValue).label
     }
 
-    /// Vrai quand seule une voix de base est installée : on suggère alors
-    /// d'en télécharger une meilleure, sans l'imposer.
-    var voiceIsBasic: Bool { (Self.voice?.quality.rawValue ?? 1) < 2 }
-
-    /// Le débit d'AVSpeechUtterance va de 0 à 1, et 0,5 est le débit
-    /// « normal » d'Apple — un peu rapide en français pour des phrases
-    /// d'information. On part juste en dessous et on avance par crans.
-    private func rate() -> Float {
-        let base = AVSpeechUtteranceDefaultSpeechRate * 0.96
-        let step: Float = 0.045
-        return max(AVSpeechUtteranceMinimumSpeechRate,
-                   min(AVSpeechUtteranceMaximumSpeechRate, base + Float(rateStep) * step))
-    }
+    /// Vrai quand aucune voix améliorée ni premium n'est installée : les
+    /// réglages proposent alors d'en télécharger une.
+    var voiceIsBasic: Bool { (voices.first?.quality ?? 1) < 2 }
 
     // ─────────────────────────────────────────────────────────
     //  Parler, se taire
     // ─────────────────────────────────────────────────────────
 
     /// Lit `text` à voix haute. `interrupt` : coupe ce qui était en cours
-    /// (une nouvelle réponse) ; sinon la phrase attend son tour (la suite
-    /// d'une réponse : « je regarde le ciel… » puis le relevé).
-    func speak(_ text: String, interrupt: Bool = true) {
-        guard mode != .off else { return }
+    /// (une nouvelle réponse) ; sinon la suite attend son tour (« je
+    /// regarde le ciel… » puis le relevé). `force` : même en texte seul
+    /// (l'aperçu des réglages).
+    func speak(_ text: String, interrupt: Bool = true, force: Bool = false) {
+        guard force || mode != .off else { return }
         let line = SpeechText.speakable(text)
-        guard !line.isEmpty else { return }
+        let parts = SpeechText.chunks(line)
+        guard !parts.isEmpty else { return }
 
         releaseTimer?.invalidate(); releaseTimer = nil
         let s: AVSpeechSynthesizer
@@ -28086,15 +28386,25 @@ final class BudSpeaker: NSObject, AVSpeechSynthesizerDelegate {
             s.stopSpeaking(at: .immediate)
         }
 
-        let u = AVSpeechUtterance(string: line)
-        u.voice = Self.voice
-        u.rate = rate()
-        u.pitchMultiplier = 1.04
-        u.volume = 0.92
-        u.preUtteranceDelay = 0.04
-        u.postUtteranceDelay = 0.08
-        pending.insert(ObjectIdentifier(u))
-        s.speak(u)
+        let v = voice
+        for (i, part) in parts.enumerated() {
+            let u = AVSpeechUtterance(string: part.text)
+            u.voice = v
+            u.rate = rate
+            u.pitchMultiplier = pitch
+            u.volume = 0.92
+            u.preUtteranceDelay = i == 0 ? 0.03 : 0
+            u.postUtteranceDelay = part.pause
+            pending.insert(ObjectIdentifier(u))
+            s.speak(u)
+        }
+    }
+
+    /// L'aperçu des réglages : une phrase qui fait entendre la voix, le
+    /// débit et la hauteur, ponctuation comprise.
+    func preview() {
+        speak("Bonjour, je suis BUD. Voici ma voix, à ce débit : il fait quatorze degrés à Paris, "
+              + "et vous avez trois messages non lus. On continue ?", force: true)
     }
 
     /// Se tait tout de suite, et oublie ce qui attendait.
@@ -28127,8 +28437,8 @@ final class BudSpeaker: NSObject, AVSpeechSynthesizerDelegate {
         DispatchQueue.main.async { [weak self] in self?.done(utterance) }
     }
 
-    /// Chaque mot prononcé ouvre la bouche : c'est le signal qui anime le
-    /// visage au rythme réel de la phrase, et non sur une boucle.
+    /// Chaque mot prononcé ouvre la bouche : le visage suit le rythme réel
+    /// de la phrase, et non une boucle. Un mot long l'ouvre davantage.
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                            willSpeakRangeOfSpeechString characterRange: NSRange,
                            utterance: AVSpeechUtterance) {
@@ -28148,9 +28458,8 @@ final class BudSpeaker: NSObject, AVSpeechSynthesizerDelegate {
             speaking = false
             onSpeaking?(false)
         }
-        // Le synthétiseur est libéré après un court délai : assez pour
-        // enchaîner une réponse sans latence, pas assez pour rester en
-        // mémoire toute la journée.
+        // Libéré après un court délai : assez pour enchaîner une réponse
+        // sans latence, pas assez pour rester en mémoire toute la journée.
         releaseTimer?.invalidate()
         releaseTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
             guard let s = self, !s.speaking, s.pending.isEmpty else { return }
@@ -28177,12 +28486,43 @@ final class BudSpeaker: NSObject, AVSpeechSynthesizerDelegate {
 
 enum SpeechText {
 
-    /// La version à lire d'une réponse : sans symboles ni puces, sans
-    /// adresses, les abréviations dites en toutes lettres, et pas plus de
-    /// quelques phrases — le reste est à l'écran.
-    static func speakable(_ raw: String, maxChars: Int = 330) -> String {
+    private static func re(_ s: String, _ pattern: String, _ template: String) -> String {
+        s.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
+    }
+
+    /// Le Markdown et le code, réduits à ce qui se dit.
+    static func stripMarkdown(_ raw: String) -> String {
+        var t = raw
+        // Un bloc de code ne se lit pas : on le signale, il est à l'écran.
+        let codeNote = "\nVoici le bloc de code demandé, il est à l'écran.\n"
+        t = re(t, "```[\\s\\S]*?```", codeNote)
+        t = re(t, "```[\\s\\S]*$", codeNote)              // bloc non refermé
+        t = re(t, "(?m)^(?: {4}|\\t)\\S.*$", "")           // code indenté
+        t = re(t, "`([^`\\n]+)`", "$1")                    // `code` en ligne : le mot reste
+        t = re(t, "!\\[([^\\]]*)\\]\\([^)]*\\)", "$1")     // images
+        t = re(t, "\\[([^\\]]+)\\]\\([^)]*\\)", "$1")      // [texte](lien) → texte
+        t = re(t, "<https?://[^>]+>", "")
+        t = re(t, "(\\*\\*|__)(.+?)\\1", "$2")             // gras
+        t = re(t, "~~(.+?)~~", "$1")                       // barré
+        t = re(t, "(?<![\\w*])\\*(?!\\s)([^*\\n]+?)\\*(?!\\w)", "$1")   // italique *x*
+        t = re(t, "(?<![\\w_])_(?!\\s)([^_\\n]+?)_(?!\\w)", "$1")       // italique _x_
+        t = re(t, "(?m)^\\s{0,3}#{1,6}\\s*(.+?)\\s*#*\\s*$", "$1.")    // titres
+        t = re(t, "(?m)^\\s*>\\s?", "")                    // citations
+        t = re(t, "(?m)^\\s*([-*_]\\s*){3,}$", "")          // filets
+        t = re(t, "(?m)^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$", "")  // séparateurs de tableau
+        t = re(t, "(?m)^\\s*\\|\\s*", "")
+        t = re(t, "\\s*\\|\\s*$", "")
+        t = t.replacingOccurrences(of: " | ", with: ", ")
+        t = re(t, "(?m)^\\s*(?:[-*+]|\\d{1,2}[.)])\\s+", "• ")         // listes
+        return t
+    }
+
+    /// La version à lire d'une réponse : sans Markdown, symboles ni puces,
+    /// sans adresses, les abréviations dites en toutes lettres, et pas plus
+    /// de quelques phrases — le reste est à l'écran.
+    static func speakable(_ raw: String, maxChars: Int = 360) -> String {
         var lines: [String] = []
-        for l in raw.components(separatedBy: .newlines) {
+        for l in stripMarkdown(raw).components(separatedBy: .newlines) {
             var s = l.trimmingCharacters(in: .whitespaces)
             if s.isEmpty { continue }
             // Une commande ou une sortie de terminal ne se lit pas.
@@ -28196,17 +28536,21 @@ enum SpeechText {
         var t = lines.joined(separator: " ")
 
         // Adresses web et chemins : illisibles à voix haute.
-        t = t.replacingOccurrences(of: "https?://\\S+", with: "le lien affiché", options: .regularExpression)
-        t = t.replacingOccurrences(of: "(~|/)[A-Za-z0-9._/-]{6,}", with: "", options: .regularExpression)
+        t = re(t, "https?://\\S+", "le lien affiché")
+        t = re(t, "(~|/)[A-Za-z0-9._/-]{6,}", "")
         // « 1 message(s) » → « 1 message » ; « 3 message(s) » → « 3 messages ».
-        t = t.replacingOccurrences(of: "\\b1 ([\\p{L}-]+)\\((s|e|es)\\)", with: "1 $1", options: .regularExpression)
-        t = t.replacingOccurrences(of: "\\((s|e|es)\\)", with: "$1", options: .regularExpression)
+        t = re(t, "\\b1 ([\\p{L}-]+)\\((s|e|es)\\)", "1 $1")
+        t = re(t, "\\((s|e|es)\\)", "$1")
+        // Les heures : « 17h30 » → « 17 heures 30 », « 9h » → « 9 heures ».
+        t = re(t, "\\b(\\d{1,2}) ?h ?(\\d{2})\\b", "$1 heures $2")
+        t = re(t, "\\b(\\d{1,2}) ?h\\b", "$1 heures")
 
         let subs: [(String, String)] = [
             (" — ", ", "), (" – ", ", "), (" · ", ". "), ("→", ", "), ("«", ""), ("»", ""),
             ("°C", " degrés"), ("°", " degrés"), (" %", " pour cent"), ("%", " pour cent"),
             ("km/h", " kilomètres heure"), (" Go ", " gigaoctets "), (" Mo ", " mégaoctets "),
-            ("⌘", "commande "), ("⌥", "option "), (" & ", " et "), ("…", ".")
+            (" Ko ", " kilooctets "), ("⌘", "commande "), ("⌥", "option "), ("⇧", "majuscule "),
+            (" & ", " et "), ("…", "."), (" / ", " sur "), ("*", "")
         ]
         for (a, b) in subs { t = t.replacingOccurrences(of: a, with: b) }
 
@@ -28220,10 +28564,12 @@ enum SpeechText {
             }
         }
         t = String(kept)
-        t = t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        t = t.replacingOccurrences(of: " ([.,:!?])", with: "$1", options: .regularExpression)
-        t = t.replacingOccurrences(of: "([.:]){2,}", with: ".", options: .regularExpression)
+        t = re(t, "\\s+", " ")
+        t = re(t, " ([.,:!?])", "$1")
+        t = re(t, "([.:]){2,}", ".")
+        t = re(t, "\\.\\s*\\.", ".")
         t = t.trimmingCharacters(in: .whitespaces)
+        if t == "." { return "" }
 
         guard t.count > maxChars else { return t }
         // Trop long pour une réponse parlée : on s'arrête à la dernière
@@ -28233,6 +28579,44 @@ enum SpeechText {
             ?? head.range(of: " ", options: .backwards).map { String(head[..<$0.lowerBound]) + "." }
             ?? head
         return cut.trimmingCharacters(in: .whitespaces) + " Le détail est à l'écran."
+    }
+
+    /// Le texte en phrases, chacune suivie de son silence : un peu plus
+    /// long après un point, plus court après deux-points ou point-virgule.
+    /// Une phrase très courte (« Bonjour. ») est rattachée à la suivante :
+    /// trop de coupures hachent la diction autant que pas assez.
+    static func chunks(_ text: String) -> [(text: String, pause: TimeInterval)] {
+        var out: [(text: String, pause: TimeInterval)] = []
+        var cur = ""
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            cur.append(c)
+            let next: Character? = i + 1 < chars.count ? chars[i + 1] : nil
+            let atBreak = next == nil || next == " "
+            // Seule une ponctuation suivie d'un espace coupe : « 3.5 » et
+            // « 17:30 » restent entiers.
+            if atBreak, ".!?:;".contains(c) {
+                let pause: TimeInterval = (c == ":" || c == ";") ? 0.07 : 0.16
+                let piece = cur.trimmingCharacters(in: .whitespaces)
+                if !piece.isEmpty {
+                    if let last = out.last, last.text.count < 14 {
+                        out[out.count - 1] = (last.text + " " + piece, pause)
+                    } else {
+                        out.append((piece, pause))
+                    }
+                }
+                cur = ""
+            }
+            i += 1
+        }
+        let rest = cur.trimmingCharacters(in: .whitespaces)
+        if !rest.isEmpty {
+            if let last = out.last, last.text.count < 14 { out[out.count - 1] = (last.text + " " + rest, 0) }
+            else { out.append((rest, 0)) }
+        }
+        return out
     }
 }
 
@@ -28265,7 +28649,7 @@ final class VoiceLoop {
     private var watchdog: Timer?
 
     private init() {
-        BudSpeaker.shared.onSpeaking = { [weak self] on in
+        VoiceSynthesizerManager.shared.onSpeaking = { [weak self] on in
             guard let s = self else { return }
             s.set(on ? .speaking(confused: s.confusedTone) : .idle)
         }
@@ -28679,6 +29063,7 @@ final class RemindersPanelView: NSView {
                           title: "Tâches & notes", subtitle: "Rappels, tâches et bloc-notes au même endroit.")
         let big: CGFloat = 1_000_000
         notesText = NSTextView(frame: NSRect(x: 0, y: 0, width: frame.width, height: 300))
+        notesText.allowsUndo = true   // ⌘Z / ⇧⌘Z
         notesText.minSize = NSSize(width: 0, height: 200)
         notesText.maxSize = NSSize(width: big, height: big)
         notesText.isVerticallyResizable = true
@@ -29367,6 +29752,7 @@ final class TaskEditorSheet: NSView {
         ns.wantsLayer = true
         ns.layer?.cornerRadius = 12
         noteView.frame = ns.bounds
+        noteView.allowsUndo = true
         noteView.isVerticallyResizable = true
         noteView.autoresizingMask = [.width]
         noteView.textContainer?.widthTracksTextView = true
@@ -30810,6 +31196,11 @@ final class KeyRecorder: NSView {
                 return nil
             }
             let candidate = Shortcuts.encode(ev.modifierFlags, String(first))
+            if StandardEditing.isReserved(ev.modifierFlags, String(first)) {
+                s.onRefuse?("\(Shortcuts.display(candidate)) est réservé à l'édition (copier, coller, couper, "
+                    + "tout sélectionner, annuler) : il doit continuer de marcher dans les champs de texte.")
+                return nil
+            }
             guard Shortcuts.isUsable(candidate) else {
                 s.onRefuse?("Il faut au moins ⌘, ⌥ ou ⌃ — sans quoi le raccourci "
                     + "intercepterait votre frappe dans toutes les applications.")
@@ -31862,6 +32253,13 @@ final class DropHost: NSView {
 final class NotchPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// Les vues d'abord (⌘A dans la liste du Courrier), puis le relais
+    /// des raccourcis d'édition vers le champ qui a le focus.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: e) { return true }
+        return StandardEditing.perform(e, in: self)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -34421,6 +34819,263 @@ final class MicButton: NSView {
     }
 }
 EOF_BUDVOICE_SWIFT
+
+cat << 'EOF_BUDVOICESETTINGS_SWIFT' > "$SRC_DIR/BudVoiceSettings.swift"
+import Cocoa
+import AVFoundation
+
+// ═══════════════════════════════════════════════════════════
+//  Réglages → Voix de BUD
+//
+//  Un popover vitré, ouvert depuis l'onglet Réglages ou depuis
+//  la pastille haut-parleur du chat :
+//
+//    • quand BUD parle (texte seul, quand je lui parle, toujours)
+//    • quelle voix : « Automatique » (la meilleure installée),
+//      ou une voix précise, premium et améliorées d'abord
+//    • débit (0,42 – 0,58 ; 0,49 par défaut) et hauteur
+//    • Tester la voix, Valeurs par défaut
+//    • si seules des voix compactes sont installées, le
+//      chemin pour en télécharger une meilleure — macOS ne
+//      permet pas à une application de le faire à votre place.
+//
+//  Chaque changement s'applique et s'enregistre aussitôt ; il
+//  n'y a pas de bouton « OK ».
+// ═══════════════════════════════════════════════════════════
+
+final class VoiceSettingsController: NSViewController {
+
+    private static var popover: NSPopover?
+
+    /// Ouvre le popover sous `anchor`.
+    static func show(from anchor: NSView) {
+        popover?.close()
+        let vc = VoiceSettingsController()
+        let p = NSPopover()
+        p.contentViewController = vc
+        p.behavior = .transient
+        p.appearance = NSAppearance(named: TH.dark ? .darkAqua : .aqua)
+        p.animates = true
+        p.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        popover = p
+    }
+
+    private let W: CGFloat = 380
+    private var modeBar: SegmentedBar!
+    private var voicePop: NSPopUpButton!
+    private var rateSlider: NSSlider!
+    private var pitchSlider: NSSlider!
+    private var rateValue: NSTextField!
+    private var pitchValue: NSTextField!
+    private var testBtn: GlassButton!
+    private var observer: Any?
+
+    private var sp: VoiceSynthesizerManager { .shared }
+
+    override func loadView() {
+        // La liste est relue à chaque ouverture : une voix téléchargée
+        // depuis Réglages Système apparaît sans relancer BUD.
+        sp.reloadVoices()
+        let basic = sp.voiceIsBasic
+        let H: CGFloat = basic ? 404 : 344
+        let v = FlippedView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        var y: CGFloat = 16
+
+        v.addSubview(mkLabel("Voix de BUD", NSRect(x: 18, y: y, width: W - 36, height: 22), 15, .semibold))
+        y += 24
+        v.addSubview(mkLabel("La réponse s'écrit toujours dans le chat ; la voix la double.",
+                             NSRect(x: 18, y: y, width: W - 36, height: 16), 11.5, alpha: 0.55))
+        y += 28
+
+        // ── Quand ──
+        modeBar = SegmentedBar(frame: NSRect(x: 18, y: y, width: W - 36, height: 32),
+                               items: [.init(title: "Texte seul", icon: "speaker.slash.fill"),
+                                       .init(title: "Quand je parle", icon: "mic.fill"),
+                                       .init(title: "Toujours", icon: "speaker.wave.2.fill")],
+                               selected: sp.mode.rawValue)
+        modeBar.onSelect = { [weak self] i in self?.sp.mode = VoiceReplyMode(rawValue: i) ?? .auto }
+        v.addSubview(modeBar)
+        y += 46
+
+        // ── Quelle voix ──
+        v.addSubview(mkLabel("Voix", NSRect(x: 18, y: y + 4, width: 70, height: 18), 12.5, .medium))
+        voicePop = NSPopUpButton(frame: NSRect(x: 92, y: y, width: W - 110, height: 26), pullsDown: false)
+        voicePop.target = self
+        voicePop.action = #selector(voiceChosen)
+        v.addSubview(voicePop)
+        fillVoices()
+        y += 40
+
+        // ── Débit ──
+        v.addSubview(mkLabel("Débit", NSRect(x: 18, y: y + 2, width: 70, height: 18), 12.5, .medium))
+        rateSlider = NSSlider(value: Double(sp.rate),
+                              minValue: Double(VoiceSynthesizerManager.rateRange.lowerBound),
+                              maxValue: Double(VoiceSynthesizerManager.rateRange.upperBound),
+                              target: self, action: #selector(rateMoved))
+        rateSlider.frame = NSRect(x: 92, y: y, width: W - 170, height: 22)
+        rateSlider.isContinuous = true
+        v.addSubview(rateSlider)
+        rateValue = mkLabel("", NSRect(x: W - 72, y: y + 2, width: 56, height: 18), 12, .medium, .right, mono: true)
+        v.addSubview(rateValue)
+        y += 34
+
+        // ── Hauteur ──
+        v.addSubview(mkLabel("Hauteur", NSRect(x: 18, y: y + 2, width: 70, height: 18), 12.5, .medium))
+        pitchSlider = NSSlider(value: Double(sp.pitch),
+                               minValue: Double(VoiceSynthesizerManager.pitchRange.lowerBound),
+                               maxValue: Double(VoiceSynthesizerManager.pitchRange.upperBound),
+                               target: self, action: #selector(pitchMoved))
+        pitchSlider.frame = NSRect(x: 92, y: y, width: W - 170, height: 22)
+        pitchSlider.isContinuous = true
+        v.addSubview(pitchSlider)
+        pitchValue = mkLabel("", NSRect(x: W - 72, y: y + 2, width: 56, height: 18), 12, .medium, .right, mono: true)
+        v.addSubview(pitchValue)
+        y += 44
+
+        // ── Tester, défaut ──
+        testBtn = GlassButton(frame: NSRect(x: 18, y: y, width: (W - 46) * 0.58, height: 36),
+                              title: "Tester la voix", icon: "play.fill", prominent: true)
+        testBtn.onClick = { [weak self] _ in self?.test() }
+        v.addSubview(testBtn)
+        let reset = GlassButton(frame: NSRect(x: testBtn.frame.maxX + 10, y: y, width: W - 36 - testBtn.frame.width - 10, height: 36),
+                                title: "Par défaut", icon: "arrow.counterclockwise")
+        reset.onClick = { [weak self] _ in self?.resetDefaults() }
+        v.addSubview(reset)
+        y += 50
+
+        // ── Une meilleure voix ──
+        if basic {
+            let hint = mkLabel("Seules des voix compactes sont installées. Pour une voix bien plus naturelle : "
+                               + "Accessibilité → Contenu énoncé → Voix du système → Gérer les voix… → Français, "
+                               + "et téléchargez une voix « Premium » ou « Améliorée ».",
+                               NSRect(x: 18, y: y, width: W - 36, height: 46), 11, alpha: 0.6)
+            hint.cell?.usesSingleLineMode = false
+            hint.lineBreakMode = .byWordWrapping
+            hint.maximumNumberOfLines = 3
+            v.addSubview(hint)
+            y += 50
+            let open = GlassButton(frame: NSRect(x: 18, y: y, width: W - 36, height: 32),
+                                   title: "Ouvrir les réglages d'accessibilité", icon: "arrow.down.circle", compact: true)
+            open.onClick = { _ in
+                if let u = URL(string: "x-apple.systempreferences:com.apple.preference.universalaccess") {
+                    NSWorkspace.shared.open(u)
+                }
+            }
+            v.addSubview(open)
+            y += 40
+        } else {
+            v.addSubview(mkLabel("Voix en service : \(sp.voiceLabel)",
+                                 NSRect(x: 18, y: y, width: W - 36, height: 16), 11, alpha: 0.5))
+        }
+
+        view = v
+        preferredContentSize = v.frame.size
+        refreshValues()
+
+        observer = NotificationCenter.default.addObserver(forName: .budVoiceSettingsChanged, object: nil,
+                                                          queue: .main) { [weak self] _ in self?.refreshValues() }
+    }
+
+    deinit {
+        testTimer?.invalidate()
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
+    }
+
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        // Un aperçu qui continue après la fermeture serait une voix sans visage.
+        if sp.isSpeaking { sp.stop() }
+    }
+
+    // ─────────────────────────────────────────────────────────
+
+    private func fillVoices() {
+        voicePop.removeAllItems()
+        let menu = voicePop.menu ?? NSMenu()
+        let auto = NSMenuItem(title: "Automatique — la meilleure installée", action: nil, keyEquivalent: "")
+        auto.representedObject = ""
+        menu.addItem(auto)
+        let list = sp.voices
+        if list.isEmpty {
+            let none = NSMenuItem(title: "Aucune voix française installée", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
+        } else {
+            menu.addItem(.separator())
+            var lastQuality = -1
+            for o in list {
+                if o.quality != lastQuality && lastQuality != -1 { menu.addItem(.separator()) }
+                lastQuality = o.quality
+                let i = NSMenuItem(title: o.label, action: nil, keyEquivalent: "")
+                i.representedObject = o.id
+                menu.addItem(i)
+            }
+        }
+        voicePop.menu = menu
+        let current = sp.voiceID
+        if let idx = menu.items.firstIndex(where: { ($0.representedObject as? String) == current }) {
+            voicePop.selectItem(at: idx)
+        } else {
+            voicePop.selectItem(at: 0)
+        }
+    }
+
+    private func refreshValues() {
+        modeBar?.selected = sp.mode.rawValue
+        rateSlider?.doubleValue = Double(sp.rate)
+        pitchSlider?.doubleValue = Double(sp.pitch)
+        rateValue?.stringValue = String(format: "%.2f", sp.rate).replacingOccurrences(of: ".", with: ",")
+        pitchValue?.stringValue = String(format: "%.2f", sp.pitch).replacingOccurrences(of: ".", with: ",")
+        testBtn?.title = sp.isSpeaking ? "Arrêter" : "Tester la voix"
+        testBtn?.iconName = sp.isSpeaking ? "stop.fill" : "play.fill"
+    }
+
+    @objc private func voiceChosen() {
+        sp.voiceID = (voicePop.selectedItem?.representedObject as? String) ?? ""
+        sp.preview()
+        watchTest()
+    }
+
+    @objc private func rateMoved() {
+        sp.rate = Float(rateSlider.doubleValue)
+        // L'aperçu se lance au relâchement du curseur, pas à chaque cran.
+        if NSApp.currentEvent?.type == .leftMouseUp { sp.preview(); watchTest() }
+    }
+
+    @objc private func pitchMoved() {
+        sp.pitch = Float(pitchSlider.doubleValue)
+        if NSApp.currentEvent?.type == .leftMouseUp { sp.preview(); watchTest() }
+    }
+
+    private func test() {
+        if sp.isSpeaking { sp.stop() } else { sp.preview(); watchTest() }
+        refreshValues()
+    }
+
+    private func resetDefaults() {
+        sp.voiceID = ""
+        sp.rate = VoiceSynthesizerManager.defaultRate
+        sp.pitch = VoiceSynthesizerManager.defaultPitch
+        fillVoices()
+        refreshValues()
+    }
+
+    /// Le bouton passe à « Arrêter » pendant l'aperçu, puis revient. On
+    /// laisse au synthétiseur une seconde pour démarrer avant de conclure
+    /// que la lecture est finie.
+    private func watchTest() {
+        testTimer?.invalidate()
+        let started = Date()
+        refreshValues()
+        testTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] t in
+            guard let s = self else { t.invalidate(); return }
+            s.refreshValues()
+            if !s.sp.isSpeaking && Date().timeIntervalSince(started) > 1.2 { t.invalidate() }
+        }
+    }
+    private var testTimer: Timer?
+}
+EOF_BUDVOICESETTINGS_SWIFT
 
 cat << 'EOF_BUDWEATHER_SWIFT' > "$SRC_DIR/BudWeather.swift"
 import Cocoa

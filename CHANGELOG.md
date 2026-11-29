@@ -2,6 +2,16 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.20 — Copier-coller partout, et une voix plus naturelle
+
+**⌘C ⌘V ⌘X ⌘A ⌘Z fonctionnent dans tous les champs.** BUD est une application sans barre de menus, et n'avait jamais posé de menu principal : or dans AppKit ces raccourcis sont les équivalents clavier du menu Édition, pas une fonction des champs de texte. BUD installe désormais un menu principal invisible (Annuler, Rétablir ⇧⌘Z, Couper, Copier, Coller, Coller et adapter le style ⌥⇧⌘V, Tout sélectionner, Rechercher, Émoji et symboles, Fermer ⌘W, Quitter ⌘Q) dont les éléments visent le champ qui a le focus — chat, terminal, recherche, notes, courrier, texte d'un mail affiché. Le panneau du notch et la capture rapide relaient en plus ces raccourcis eux-mêmes, après avoir laissé leurs vues répondre (⌘A dans la liste du Courrier sélectionne toujours les messages). L'annulation est activée dans toutes les zones de texte longues. Ces raccourcis sont **réservés** : un raccourci de BUD ne peut plus les prendre, et l'écouteur des raccourcis globaux les laisse passer.
+
+**Voix.** *Réglages → Voix de BUD…* (ou *Réglages de la voix…* dans la pastille haut-parleur du chat) : quand BUD parle, **choix de la voix** parmi les voix françaises installées, premium et améliorées en tête (ou *Automatique* : la meilleure), **débit** (0,42 – 0,58, 0,49 par défaut, plus posé que le 0,5 d'Apple) et **hauteur**, **Tester la voix**, *Par défaut*. Si seules des voix compactes sont installées, le popover indique où télécharger une voix premium. Les voix téléchargées apparaissent sans relancer BUD.
+
+**Diction.** La réponse est confiée phrase par phrase, avec un court silence après chaque point et un plus court après deux-points : la voix respire, et le premier mot arrive plus tôt. Avant lecture, le **Markdown** est nettoyé (gras, italique, titres, citations, tableaux, listes, liens → leur texte), les **blocs de code** sont remplacés par « Voici le bloc de code demandé, il est à l'écran », les heures se disent (« 17 h 30 »).
+
+**Interruption.** Toucher BUD, commencer à taper dans le chat, reprendre le micro, ou dire « stop » coupe la parole immédiatement.
+
 ## 26.19 — BUD vous répond à voix haute
 
 **Synthèse vocale.** BUD lit désormais ses réponses avec la meilleure voix française installée (premium, puis améliorée, puis standard ; jamais une voix « fantaisie »). La réponse reste **toujours écrite** dans le fil ; la voix en lit une version faite pour l'oreille — sans puces, symboles, adresses ni chemins, « ° » et « % » dits en toutes lettres — et s'arrête après quelques phrases quand le détail est une liste (« le détail est à l'écran »). Trois modes, depuis la nouvelle pastille haut-parleur du chat ou l'interrupteur *Réponses vocales* des réglages : **Texte seul**, **Voix quand je vous parle** (par défaut : dictée ou « Hey Bud ») et **Voix pour toutes les réponses**. Débit réglable, exemple à écouter. « Stop », « chut » ou un clic sur le micro coupent la parole aussitôt.

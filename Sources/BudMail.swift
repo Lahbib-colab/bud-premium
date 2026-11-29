@@ -1131,6 +1131,7 @@ final class MailPanelView: NSView {
         bodyScroll.layer?.masksToBounds = true
         let big: CGFloat = 1_000_000
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: W, height: 300))
+        tv.allowsUndo = true   // ⌘Z / ⇧⌘Z
         tv.minSize = NSSize(width: 0, height: 300)
         tv.maxSize = NSSize(width: big, height: big)
         tv.isVerticallyResizable = true

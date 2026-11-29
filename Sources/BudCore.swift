@@ -93,8 +93,13 @@ struct BudState: Codable {
     /// Réponses vocales (26.19) : 0 texte seul · 1 voix quand on parle à
     /// BUD · 2 voix pour toutes les réponses.
     var voiceMode: Int = 1
-    /// Débit de la voix, en crans de −2 à +2.
+    /// Débit de la voix, en crans de −2 à +2 (26.19, relu pour la migration).
     var voiceRate: Int = 0
+    /// 26.20 : la voix choisie (vide = la meilleure installée), le débit
+    /// et la hauteur d'AVSpeechUtterance. 0 = jamais réglé.
+    var speechVoice: String = ""
+    var speechRate: Double = 0
+    var speechPitch: Double = 0
     /// Les quatre pastilles de l'aperçu, par clé. Vide = celles d'usine.
     var previewChips: [String] = []
 
@@ -148,6 +153,9 @@ struct BudState: Codable {
         voiceEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceEnabled) ?? z.voiceEnabled
         voiceMode = try c.decodeIfPresent(Int.self, forKey: .voiceMode) ?? z.voiceMode
         voiceRate = try c.decodeIfPresent(Int.self, forKey: .voiceRate) ?? z.voiceRate
+        speechVoice = try c.decodeIfPresent(String.self, forKey: .speechVoice) ?? z.speechVoice
+        speechRate = try c.decodeIfPresent(Double.self, forKey: .speechRate) ?? z.speechRate
+        speechPitch = try c.decodeIfPresent(Double.self, forKey: .speechPitch) ?? z.speechPitch
         previewChips = try c.decodeIfPresent([String].self, forKey: .previewChips) ?? z.previewChips
         sawLogoSkin = try c.decodeIfPresent(Bool.self, forKey: .sawLogoSkin) ?? false
         // L'écoute « Hey Bud » n'était jamais relue depuis la 24.5 :
@@ -455,8 +463,10 @@ enum Shortcuts {
     /// Un raccourci sans ⌘, ⌃ ni ⌥ intercepterait la frappe ordinaire
     /// dans toutes les applications : on refuse de l'enregistrer.
     static func isUsable(_ s: String) -> Bool {
-        guard let (m, _) = decode(s) else { return false }
-        return !m.intersection([.command, .control, .option]).isEmpty
+        guard let d = decode(s) else { return false }
+        // ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z… sont aux champs de texte, pas à BUD.
+        if StandardEditing.isReserved(d.0, d.1) { return false }
+        return !d.0.intersection([.command, .control, .option]).isEmpty
     }
 
     static let actions: [ShortcutAction] = [
@@ -670,7 +680,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.19"
+let budVersion = "26.20"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult

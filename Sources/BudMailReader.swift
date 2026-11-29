@@ -219,6 +219,7 @@ final class MailReaderWindow: NSWindowController {
         draftScroll.drawsBackground = false
         draftScroll.autoresizingMask = [.width, .height]
         draftText = NSTextView(frame: NSRect(x: 0, y: 0, width: w, height: D - 124))
+        draftText.allowsUndo = true   // ⌘Z / ⇧⌘Z
         draftText.isEditable = true
         draftText.isSelectable = true
         draftText.isRichText = false

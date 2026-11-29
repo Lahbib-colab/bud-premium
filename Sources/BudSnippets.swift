@@ -134,6 +134,11 @@ final class CaptureWindow: NSPanel, NSTextViewDelegate {
 
     override var canBecomeKey: Bool { true }
 
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: e) { return true }
+        return StandardEditing.perform(e, in: self)
+    }
+
     private func build(_ size: NSSize) {
         let host = NSView(frame: NSRect(origin: .zero, size: size))
         host.wantsLayer = true
@@ -175,6 +180,7 @@ final class CaptureWindow: NSPanel, NSTextViewDelegate {
 
         let big: CGFloat = 1_000_000
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: size.width - 40, height: size.height - 108))
+        tv.allowsUndo = true   // ⌘Z / ⇧⌘Z
         tv.minSize = NSSize(width: 0, height: size.height - 108)
         tv.maxSize = NSSize(width: big, height: big)
         tv.isVerticallyResizable = true
@@ -371,6 +377,7 @@ final class SnippetsPanelView: NSView {
         sc.hasVerticalScroller = true
         sc.borderType = .bezelBorder
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 100))
+        tv.allowsUndo = true   // ⌘Z / ⇧⌘Z
         tv.isRichText = false
         tv.font = NSFont.systemFont(ofSize: 12.5)
         tv.string = existing?.body ?? ""

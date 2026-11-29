@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.20** | **⌘C ⌘V ⌘X ⌘A ⌘Z partout** (menu Édition invisible + relais dans le notch). **Voix** : choix de la voix (premium / améliorée), débit et hauteur, aperçu ; Markdown et code nettoyés avant lecture, pauses naturelles, interruption au toucher ou à la frappe. |
 | **26.17 – 26.19** | **Voix** : BUD répond à voix haute (meilleure voix française installée ; texte seul, voix quand vous lui parlez, ou toujours), visage synchronisé écoute → réflexion → parole, micro barré proprement s'il est absent ou refusé. **Routeur d'intentions** par domaine (météo et prévisions, tâches, courrier, musique, maison, stockage, réglages, focus). Pilule *Actions rapides* et bouton *Terminal* dans le chat. |
 | **26.15 – 26.16** | **Musique** redessinée (volumes en pilules, rangée de lecture unique). **Terminal dans le chat** : `$ commande` — lecture seule exécutée, le reste sur carte *Approuver / Rejeter* avec les risques relevés, `sudo` par la fenêtre d'authentification de macOS, destructions massives refusées ; sortie en direct, confinée et journalisée. |
 | **26.12 – 26.14** | Courrier : **Tout sélectionner** (⌘A). Cybersécurité : cartes **cliquables** (popover vitré : risque, expéditeurs, domaines). **Une seule file d'approbations** : toutes les demandes (agents du Flux, désinstallations, bud-ask) arrivent dans la section **Agents**, où l'on valide ou refuse — la vraie opération s'exécute sous le nœud concerné. |

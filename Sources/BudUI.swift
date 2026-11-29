@@ -327,6 +327,11 @@ final class KeyRecorder: NSView {
                 return nil
             }
             let candidate = Shortcuts.encode(ev.modifierFlags, String(first))
+            if StandardEditing.isReserved(ev.modifierFlags, String(first)) {
+                s.onRefuse?("\(Shortcuts.display(candidate)) est réservé à l'édition (copier, coller, couper, "
+                    + "tout sélectionner, annuler) : il doit continuer de marcher dans les champs de texte.")
+                return nil
+            }
             guard Shortcuts.isUsable(candidate) else {
                 s.onRefuse?("Il faut au moins ⌘, ⌥ ou ⌃ — sans quoi le raccourci "
                     + "intercepterait votre frappe dans toutes les applications.")
@@ -1379,6 +1384,13 @@ final class DropHost: NSView {
 final class NotchPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// Les vues d'abord (⌘A dans la liste du Courrier), puis le relais
+    /// des raccourcis d'édition vers le champ qui a le focus.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: e) { return true }
+        return StandardEditing.perform(e, in: self)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════

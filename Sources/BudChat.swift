@@ -703,6 +703,8 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     /// l'aveu d'incompréhension : c'est ce qui permet au compagnon de
     /// prendre l'air perplexe plutôt que de sourire en disant non.
     var onSpoke: ((_ understood: Bool) -> Void)?
+    /// « Réglages de la voix… » dans la pastille haut-parleur.
+    var onOpenVoiceSettings: (() -> Void)?
 
     override init(frame: NSRect) {
         hero = HeroHeader(frame: NSRect(x: 0, y: frame.height - 92, width: frame.width, height: 92),
@@ -761,7 +763,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // (muet, auto, toujours) et ouvre ses réglages. Une icône seule
         // plutôt qu'un libellé : la rangée ne doit plus jamais déborder.
         voiceChip = GlassButton(frame: NSRect(x: W - 34, y: 62, width: 34, height: 32),
-                                title: "", icon: BudSpeaker.shared.mode.icon, compact: true)
+                                title: "", icon: VoiceSynthesizerManager.shared.mode.icon, compact: true)
         voiceChip.onClick = { [weak self] b in self?.showVoiceMenu(from: b) }
         addSubview(voiceChip)
         chips.append(voiceChip)
@@ -832,7 +834,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     private func toggleDictation() {
         // Reprendre la parole coupe BUD : on n'attend pas qu'il ait fini sa
         // phrase pour lui répondre, et le micro n'entend pas le haut-parleur.
-        if BudSpeaker.shared.speaking { BudSpeaker.shared.stop() }
+        if VoiceSynthesizerManager.shared.speaking { VoiceSynthesizerManager.shared.stop() }
         if !BudVoice.shared.listening { window?.makeFirstResponder(input) }
         BudVoice.shared.toggle()
     }
@@ -842,14 +844,14 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     /// L'icône et l'infobulle suivent le mode ; « toujours » s'allume.
     func refreshVoiceChip() {
         guard let c = voiceChip else { return }
-        let m = BudSpeaker.shared.mode
+        let m = VoiceSynthesizerManager.shared.mode
         c.iconName = m.icon
         c.selected = m == .always
-        c.toolTip = "Réponses vocales : \(m.title.lowercased()) · voix \(BudSpeaker.shared.voiceLabel)"
+        c.toolTip = "Réponses vocales : \(m.title.lowercased()) · voix \(VoiceSynthesizerManager.shared.voiceLabel)"
     }
 
     private func showVoiceMenu(from b: NSView) {
-        let sp = BudSpeaker.shared
+        let sp = VoiceSynthesizerManager.shared
         let menu = NSMenu()
         func item(_ title: String, _ icon: String?, on: Bool = false, _ act: @escaping () -> Void) {
             let t = MenuTarget(act)
@@ -864,14 +866,10 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             item(m.title, m.icon, on: sp.mode == m) { sp.mode = m }
         }
         menu.addItem(.separator())
-        item("Parler plus lentement", "tortoise.fill") { sp.rateStep -= 1 }
-        item("Parler plus vite", "hare.fill") { sp.rateStep += 1 }
-        item("Écouter un exemple", "play.circle.fill") {
-            let old = sp.mode
-            if old == .off { sp.mode = .auto }
-            sp.speak("Bonjour, je suis BUD. Voici ma voix, à ce débit.")
-            if old == .off { sp.mode = old }
-        }
+        item("Parler plus lentement", "tortoise.fill") { sp.nudgeRate(-1) }
+        item("Parler plus vite", "hare.fill") { sp.nudgeRate(1) }
+        item("Écouter un exemple", "play.circle.fill") { sp.preview() }
+        item("Réglages de la voix…", "slider.horizontal.3") { [weak self] in self?.onOpenVoiceSettings?() }
         menu.addItem(.separator())
         let info = NSMenuItem(title: "Voix : \(sp.voiceLabel)", action: nil, keyEquivalent: "")
         info.isEnabled = false
@@ -896,9 +894,9 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             }
         }
         append(m)
-        if let until = speakUntil, until > Date(), BudSpeaker.shared.mode != .off {
+        if let until = speakUntil, until > Date(), VoiceSynthesizerManager.shared.mode != .off {
             VoiceLoop.shared.confusedTone = lost
-            BudSpeaker.shared.speak(text, interrupt: !queued)
+            VoiceSynthesizerManager.shared.speak(text, interrupt: !queued)
         } else {
             VoiceLoop.shared.settle()
         }
@@ -991,6 +989,11 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         onStatus?("Terminal fermé")
     }
 
+    /// Commencer à taper coupe la parole de BUD : on lui répond, il se tait.
+    func controlTextDidChange(_ obj: Notification) {
+        if VoiceSynthesizerManager.shared.isSpeaking { VoiceSynthesizerManager.shared.stop() }
+    }
+
     /// Échap dans le champ : quitte le mode Terminal.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         if sel == #selector(NSResponder.cancelOperation(_:)), terminalMode {
@@ -1004,15 +1007,15 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // « terminal », « ouvre le terminal », « $ » seul : le mode Terminal.
         let norm = BudToolManager.normalize(text)
         // « Stop », « chut » pendant que BUD parle : il se tait, c'est tout.
-        if BudSpeaker.shared.speaking, Self.hush.contains(norm) {
-            BudSpeaker.shared.stop()
+        if VoiceSynthesizerManager.shared.speaking, Self.hush.contains(norm) {
+            VoiceSynthesizerManager.shared.stop()
             VoiceLoop.shared.settle()
             onStatus?("BUD se tait")
             return
         }
         // Une nouvelle demande coupe la lecture de la précédente.
-        BudSpeaker.shared.stop()
-        speakUntil = BudSpeaker.shared.shouldSpeak(voiceTurn: byVoice) ? Date().addingTimeInterval(45) : nil
+        VoiceSynthesizerManager.shared.stop()
+        speakUntil = VoiceSynthesizerManager.shared.shouldSpeak(voiceTurn: byVoice) ? Date().addingTimeInterval(45) : nil
         if ["terminal", "ouvre le terminal", "ouvrir le terminal", "lance le terminal", "mode terminal",
             "affiche le terminal", "/terminal", "/sh", "$", "shell", "console", "ouvre la console"].contains(norm)
             || text.trimmingCharacters(in: .whitespaces) == "$" || text.trimmingCharacters(in: .whitespaces) == "/terminal" {
