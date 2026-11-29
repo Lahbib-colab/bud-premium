@@ -359,6 +359,10 @@ final class BridgeSheet: NSView {
     private var regionPop: NSPopUpButton?
     private var bid: String
     var onClose: (() -> Void)?
+    /// Les annonces trouvées sur le réseau, et le panneau qui les montre.
+    private var found: [HomeAnnounce] = []
+    private var foundPanel: NSView?
+    private var scanning = false
 
     init(frame: NSRect, editing: BridgeConfig? = nil) {
         existing = editing
@@ -398,6 +402,13 @@ final class BridgeSheet: NSView {
                                    selected: BridgeKind.allCases.firstIndex(of: kind) ?? 0)
             seg.onSelect = { [weak self] i in self?.kind = BridgeKind.allCases[i]; self?.build() }
             card.addSubview(seg)
+            let detect = GlassButton(frame: NSRect(x: W - 210, y: H - 44, width: 190, height: 28),
+                                     title: scanning ? "Recherche…" : "Détecter sur le réseau",
+                                     icon: "dot.radiowaves.left.and.right", compact: true)
+            detect.toolTip = "Écoute les annonces HomeKit (_hap._tcp) et TaHoma du réseau local, pour proposer le bon pont."
+            detect.enabledFlag = !scanning
+            detect.onClick = { [weak self] _ in self?.detect() }
+            card.addSubview(detect)
         }
         var y = H - 112
         func note(_ t: String) {
@@ -498,7 +509,115 @@ final class BridgeSheet: NSView {
         save.onClick = { [weak self] _ in self?.saveBridge(); self?.close() }
         card.addSubview(cancel)
         card.addSubview(save)
+        if foundPanel != nil { showFound() }
         ThemeRegistry.shared.prune()
+    }
+
+    // ── Détection réseau ──
+
+    private func detect() {
+        scanning = true
+        build()
+        say("Écoute des annonces HomeKit et TaHoma sur le réseau local…", ok: nil)
+        HomeNetworkScan.runWithFlux { [weak self] r in
+            guard let s = self else { return }
+            s.scanning = false
+            switch r {
+            case .failure(let e):
+                s.foundPanel?.removeFromSuperview(); s.foundPanel = nil
+                s.build()
+                s.say("✕ Échec : \(e.message)", ok: false)
+            case .success(let list):
+                s.found = list
+                s.foundPanel = NSView()
+                s.build()
+                if list.isEmpty {
+                    s.say("Rien d'annoncé sur ce réseau. Même Wi-Fi que vos ponts ? « Réseau local » autorisé pour BUD ?", ok: nil)
+                }
+            }
+        }
+    }
+
+    /// La liste des annonces, par-dessus le formulaire.
+    private func showFound() {
+        foundPanel?.removeFromSuperview()
+        let W = card.bounds.width, H = card.bounds.height
+        let panel = NSView(frame: NSRect(x: 12, y: 50, width: W - 24, height: H - 148))
+        panel.wantsLayer = true
+        panel.layer?.cornerRadius = 14
+        panel.layer?.backgroundColor = (TH.dark ? NSColor(calibratedWhite: 0.14, alpha: 1) : NSColor(calibratedWhite: 0.94, alpha: 1)).cgColor
+        card.addSubview(panel)
+        foundPanel = panel
+        let pw = panel.bounds.width, ph = panel.bounds.height
+
+        let head = mkLabel("Annonces du réseau local — HomeKit et TaHoma", NSRect(x: 12, y: ph - 26, width: pw - 130, height: 16), 12, .bold)
+        panel.addSubview(head)
+        let back = GlassButton(frame: NSRect(x: pw - 112, y: ph - 32, width: 100, height: 26), title: "Formulaire", icon: "chevron.left", compact: true)
+        back.onClick = { [weak self] _ in self?.foundPanel?.removeFromSuperview(); self?.foundPanel = nil }
+        panel.addSubview(back)
+        let why = mkLabel("BUD ne lit pas l'app Maison : Apple réserve HomeKit aux apps qu'il signe. Il lit ce que vos appareils annoncent eux-mêmes ; les clés et jetons restent à saisir.",
+                          NSRect(x: 12, y: ph - 62, width: pw - 24, height: 30), 10, .medium, alpha: 0.55)
+        why.cell?.wraps = true
+        why.maximumNumberOfLines = 2
+        panel.addSubview(why)
+
+        let scroll = NSScrollView(frame: NSRect(x: 6, y: 6, width: pw - 12, height: ph - 72))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let rowH: CGFloat = 46
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: pw - 14, height: max(scroll.bounds.height, CGFloat(found.count) * rowH)))
+        if found.isEmpty {
+            doc.addSubview(mkLabel("Aucune annonce reçue.", NSRect(x: 0, y: 20, width: doc.bounds.width, height: 18), 12, .medium, alpha: 0.5, .center))
+        }
+        for (i, a) in found.enumerated() {
+            let y = CGFloat(i) * rowH
+            doc.addSubview(mkLabel(a.name, NSRect(x: 8, y: y + 6, width: doc.bounds.width - 170, height: 17), 12.5, .semibold))
+            var line = [a.categoryLabel]
+            if !a.model.isEmpty { line.append(a.model) }
+            if let h = a.host { line.append(h) }
+            if let p = a.paired { line.append(p ? "appairé" : "non appairé") }
+            doc.addSubview(mkLabel(line.joined(separator: " · "), NSRect(x: 8, y: y + 24, width: doc.bounds.width - 170, height: 15), 10.5, .medium, alpha: 0.55))
+            if let k = a.suggested {
+                let b = GlassButton(frame: NSRect(x: doc.bounds.width - 156, y: y + 8, width: 150, height: 28),
+                                    title: "Utiliser · \(k.title)", icon: k.safeIcon, prominent: true, compact: true)
+                b.onClick = { [weak self] _ in self?.use(a) }
+                doc.addSubview(b)
+            } else {
+                doc.addSubview(mkLabel("pas de pont BUD", NSRect(x: doc.bounds.width - 156, y: y + 14, width: 150, height: 15),
+                                       10.5, .medium, alpha: 0.4, .right))
+            }
+        }
+        scroll.documentView = doc
+        panel.addSubview(scroll)
+    }
+
+    /// Choisit le pont de l'appareil annoncé et pré-remplit ce que l'annonce
+    /// donne vraiment : nom, PIN et adresse pour TaHoma ; pour les autres,
+    /// le nom — leurs clés ne s'annoncent pas.
+    private func use(_ a: HomeAnnounce) {
+        guard let k = a.suggested else { return }
+        kind = k
+        foundPanel = nil
+        build()
+        fields["name"]?.stringValue = a.name
+        let at = a.host.map { " (\($0))" } ?? ""
+        switch k {
+        case .tahoma:
+            if let p = a.pin { fields["pin"]?.stringValue = p }
+            if let h = a.host { fields["host"]?.stringValue = h }
+            say(a.pin != nil ? "PIN et adresse repris de l'annonce\(at). Collez le jeton local généré dans l'app TaHoma."
+                             : "Box Somfy trouvée\(at), mais sans mode développeur : activez-le pour obtenir PIN et jeton.", ok: a.pin != nil ? true : nil)
+        case .aqaraG3:
+            if let h = a.host {
+                fields["rtsp"]?.placeholderString = "rtsp://…@\(h):8554/… — copiez l'adresse exacte d'Aqara Home"
+            }
+            say("Caméra trouvée\(at). L'adresse RTSP complète, avec ses identifiants, ne s'annonce pas : copiez-la depuis Aqara Home.", ok: nil)
+        case .aqara:
+            say("Hub Aqara trouvé\(at). La connexion passe par le cloud Aqara de votre région : Appid, Keyid et AppKey restent à saisir.", ok: nil)
+        case .netatmo:
+            say("Équipement Netatmo trouvé\(at). La connexion passe par OAuth Netatmo : Client ID et secret restent à saisir.", ok: nil)
+        }
     }
 
     private func v(_ k: String) -> String { fields[k]?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }

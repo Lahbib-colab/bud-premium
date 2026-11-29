@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.9** | **Détecter sur le réseau** dans *Ajouter un pont* : BUD lit les annonces HomeKit (`_hap._tcp`) et TaHoma de votre réseau, propose le bon pont et pré-remplit ce qui s'annonce vraiment. L'app Maison elle-même reste fermée aux apps non signées par Apple (entitlement HomeKit). |
 | **26.8** | **Un seul dépôt, cinq actions** : glisser des fichiers sur BUD affiche Ranger, Texte (OCR), Fusionner, Compresser, Vers le Flux ; on lâche sur l'action voulue, ailleurs l'action par défaut s'applique. BUD ne se replie plus quand on saisit un fichier dans le Finder. Chaque traitement tourne sous son nœud dans le Flux, avec le vrai résultat. |
 | **26.5 – 26.7** | **Courrier sur place** : lecture intégrée à l'onglet (repliable, Échap ferme), suppression instantanée qui revient à sa place si le serveur refuse, champs et boutons en pilules selon le mode, BUDs au travail puis content ou déçu selon la réponse réelle. **Mise à jour** qui retrouve son archive, **autorisations** (trousseau, enregistrement de l'écran) gardées d'une version à l'autre. |
 | **26.4** | **Courrier tel qu'il a été écrit** : message complet décodé selon sa structure MIME et son jeu de caractères (fini les « Ã© »), version HTML dans une vue web sans JavaScript ni cookies, images intégrées et jointes affichées (distantes bloquées pour un message signalé), panneau au thème de BUD et à la taille de l'écran, premiers messages préparés d'avance. **Flux** sans texte tronqué. |

@@ -351,6 +351,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSBonjourServices</key>
   <array>
     <string>_kizboxdev._tcp</string>
+    <string>_hap._tcp</string>
   </array>
 </dict>
 </plist>

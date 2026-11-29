@@ -2,6 +2,22 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.9 — Ce que la maison annonce
+
+### Pourquoi BUD ne lit pas l'app Maison
+Sur macOS, l'accès aux domiciles, pièces et accessoires de l'app Maison (`HMHomeManager`) n'existe que pour une app **Mac Catalyst** portant l'**entitlement HomeKit**, délivré avec un profil de provisionnement Apple (programme développeur). BUD est une app AppKit signée ad hoc : l'API lui est fermée, et aucun contournement ne serait honnête. Même ouverte, elle ne donnerait **ni** le jeton local TaHoma, **ni** l'AppKey Aqara, **ni** l'adresse RTSP de la G3, **ni** l'accès Netatmo : HomeKit expose des noms, des pièces et des états, jamais les secrets des ponts tiers.
+
+### Ce que BUD lit à la place, pour de vrai
+« **Détecter sur le réseau** », dans la feuille *Ajouter un pont* : BUD écoute pendant cinq secondes les annonces Bonjour que chaque accessoire HomeKit publie lui-même (`_hap._tcp` : nom, modèle, catégorie, appairé ou non) et celles des box TaHoma en mode développeur (`_kizboxdev._tcp` : PIN), puis résout leur adresse IP. La liste propose, pour chaque appareil reconnu, le pont BUD qui le pilote :
+- **TaHoma** : nom, PIN et adresse pré-remplis depuis l'annonce ; reste le jeton local.
+- **Caméra G3** : l'adresse IP est rappelée dans le champ RTSP ; l'adresse complète, avec ses identifiants, ne s'annonce pas — elle se copie depuis Aqara Home.
+- **Hub Aqara**, **Netatmo** : le nom ; leurs clés passent par leurs portails, et la feuille le dit.
+
+Rien n'est deviné : un appareil qui n'est pas reconnu est marqué « pas de pont BUD ». Un refus « Réseau local » de macOS 15 s'affiche en « ✕ Échec » avec le chemin du réglage ; un réseau muet le dit aussi, sans faux succès.
+
+### BUDs et le Flux
+La recherche tourne sous le nœud **Météo & Maison** du Flux : BUDs au travail, puis content (annonces trouvées, cartes « Annonces » et « Ponts BUD »), neutre (rien d'annoncé) ou déçu (erreur réelle). `_hap._tcp` rejoint les services Bonjour déclarés par BUD.
+
 ## 26.8 — Un seul dépôt, cinq actions
 
 ### BUD ne se replie plus quand on saisit un fichier

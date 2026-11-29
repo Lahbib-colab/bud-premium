@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.8 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.9 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -6807,7 +6807,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.8"
+let budVersion = "26.9"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -13114,6 +13114,223 @@ enum MailGuard {
 }
 EOF_BUDGUARD_SWIFT
 
+cat << 'EOF_BUDHOMEDISCOVERY_SWIFT' > "$SRC_DIR/BudHomeDiscovery.swift"
+import Cocoa
+import Network
+
+// ═══════════════════════════════════════════════════════════
+//  Ce que la maison annonce sur le réseau
+//
+//  BUD ne lit pas l'app Maison d'Apple, et ce n'est pas un
+//  choix : sur macOS, HMHomeManager n'existe que pour une app
+//  Mac Catalyst portant l'entitlement HomeKit, qui exige un
+//  profil de provisionnement Apple. BUD est une app AppKit
+//  signée ad hoc — l'API lui est fermée. Et même ouverte, elle
+//  ne donnerait ni le jeton TaHoma, ni la clé Aqara, ni
+//  l'adresse RTSP de la G3, ni l'accès Netatmo : HomeKit expose
+//  des noms, des pièces et des caractéristiques, jamais les
+//  secrets des ponts tiers.
+//
+//  Ce qui est réel et accessible : chaque accessoire HomeKit
+//  s'annonce en Bonjour (`_hap._tcp`) avec son nom, son modèle,
+//  sa catégorie et son état d'appairage ; une box TaHoma en
+//  mode développeur s'annonce en `_kizboxdev._tcp` avec son
+//  PIN. BUD écoute ces annonces, résout leur adresse, et
+//  propose le pont qui va avec — en pré-remplissant ce qui
+//  peut l'être sans rien deviner.
+// ═══════════════════════════════════════════════════════════
+
+struct HomeAnnounce {
+    var name: String
+    var model: String
+    var category: Int          // catégorie HAP, 0 si inconnue
+    var paired: Bool?          // nil : non annoncé
+    var host: String?          // adresse résolue
+    var service: String        // _hap._tcp ou _kizboxdev._tcp
+    var pin: String?           // TaHoma
+
+    var categoryLabel: String {
+        switch category {
+        case 2: return "Pont"
+        case 5: return "Éclairage"
+        case 7: return "Prise"
+        case 8: return "Interrupteur"
+        case 9: return "Thermostat"
+        case 10: return "Capteur"
+        case 11: return "Alarme"
+        case 12: return "Porte"
+        case 13: return "Fenêtre"
+        case 14: return "Volet"
+        case 15: return "Bouton"
+        case 17: return "Caméra"
+        case 18: return "Sonnette vidéo"
+        case 20: return "Chauffage"
+        case 32: return "Téléviseur"
+        default: return service == "_kizboxdev._tcp" ? "Box TaHoma" : "Accessoire"
+        }
+    }
+
+    /// Le pont de BUD qui pilote cet appareil, d'après ce qu'il annonce.
+    var suggested: BridgeKind? {
+        if service == "_kizboxdev._tcp" { return .tahoma }
+        let t = (name + " " + model).lowercased()
+        if t.contains("somfy") || t.contains("tahoma") || t.contains("kizbox") { return .tahoma }
+        if t.contains("netatmo") { return .netatmo }
+        if t.contains("aqara") || t.contains("lumi") {
+            return (category == 17 || t.contains("g3") || t.contains("camera")) ? .aqaraG3 : .aqara
+        }
+        return nil
+    }
+}
+
+enum HomeNetworkScan {
+
+    /// Écoute les annonces pendant `seconds`, puis résout l'adresse de
+    /// chacune. `done` est appelé sur le fil principal, avec la liste ou
+    /// l'erreur réelle du réseau.
+    static func run(seconds: TimeInterval = 5,
+                    done: @escaping (Result<[HomeAnnounce], HubError>) -> Void) {
+        var found: [String: (NWEndpoint, HomeAnnounce)] = [:]
+        var failure: String?
+        var browsers: [NWBrowser] = []
+
+        for type in ["_hap._tcp", "_kizboxdev._tcp"] {
+            let b = NWBrowser(for: .bonjourWithTXTRecord(type: type, domain: nil), using: .tcp)
+            b.stateUpdateHandler = { st in
+                switch st {
+                case .failed(let e): failure = explain(e)
+                case .waiting(let e): failure = explain(e)
+                default: break
+                }
+            }
+            b.browseResultsChangedHandler = { results, _ in
+                for r in results {
+                    guard case .service(let name, _, _, _) = r.endpoint else { continue }
+                    var txt: [String: String] = [:]
+                    if case .bonjour(let t) = r.metadata { txt = t.dictionary }
+                    let sf = txt["sf"].flatMap { Int($0) }
+                    let a = HomeAnnounce(name: name, model: txt["md"] ?? "", category: Int(txt["ci"] ?? "") ?? 0,
+                                         paired: sf.map { $0 & 1 == 0 }, host: nil, service: type,
+                                         pin: txt["gateway_pin"])
+                    found[type + "/" + name] = (r.endpoint, a)
+                }
+            }
+            b.start(queue: .main)
+            browsers.append(b)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+            browsers.forEach { $0.cancel() }
+            if found.isEmpty, let f = failure { return done(.failure(HubError(message: f))) }
+            resolve(Array(found.values)) { list in
+                done(.success(list.sorted {
+                    ($0.suggested == nil ? 1 : 0, $0.name) < ($1.suggested == nil ? 1 : 0, $1.name)
+                }))
+            }
+        }
+    }
+
+    /// L'adresse d'un service Bonjour : on ouvre une connexion, on lit le
+    /// point d'arrivée une fois prête, on la ferme aussitôt. Rien n'est
+    /// envoyé à l'appareil.
+    private static func resolve(_ items: [(NWEndpoint, HomeAnnounce)], done: @escaping ([HomeAnnounce]) -> Void) {
+        guard !items.isEmpty else { return done([]) }
+        var out: [HomeAnnounce] = []
+        let group = DispatchGroup()
+        for (ep, a) in items {
+            group.enter()
+            var item = a
+            var left = true
+            let c = NWConnection(to: ep, using: .tcp)
+            let finish = {
+                guard left else { return }
+                left = false
+                c.cancel()
+                out.append(item)
+                group.leave()
+            }
+            c.stateUpdateHandler = { st in
+                switch st {
+                case .ready:
+                    if case .hostPort(let h, _)? = c.currentPath?.remoteEndpoint {
+                        var s = "\(h)"
+                        if let pct = s.firstIndex(of: "%") { s = String(s[s.startIndex..<pct]) }
+                        item.host = s
+                    }
+                    finish()
+                case .failed, .cancelled: finish()
+                default: break
+                }
+            }
+            c.start(queue: .main)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish() }
+        }
+        group.notify(queue: .main) { done(out) }
+    }
+
+    /// L'erreur du réseau, dite pour quelqu'un : le refus « Réseau local »
+    /// de macOS 15 arrive comme une erreur DNS-SD.
+    private static func explain(_ e: NWError) -> String {
+        if case .dns(let code) = e, code == -65570 || code == -65555 {
+            return "Accès au réseau local refusé : Réglages Système → Confidentialité et sécurité → Réseau local → activez BUD."
+        }
+        return "Recherche réseau impossible : \(e.localizedDescription)"
+    }
+
+    /// La recherche, sous le nœud « Météo & Maison » du Flux : BUDs au
+    /// travail pendant, puis content (quelque chose trouvé), neutre (rien
+    /// d'annoncé) ou déçu (erreur réelle).
+    static func runWithFlux(done: @escaping (Result<[HomeAnnounce], HubError>) -> Void) {
+        let m = BudAgentManager.shared
+        let id = "weatherhome"
+        var outcome: Result<[HomeAnnounce], HubError> = .success([])
+        let work: (AgentContext, @escaping (AgentResult) -> Void) -> Void = { ctx, finish in
+            ctx.progress("Écoute des annonces HomeKit et TaHoma…")
+            run { r in
+                outcome = r
+                finish(result(r))
+            }
+        }
+        if m.agent(id) != nil && m.state(id).status != .running {
+            m.runTask(id, title: "Découverte Maison", then: { _ in done(outcome) }, work)
+        } else {
+            // L'agent tourne déjà (relevé météo) : on cherche quand même,
+            // l'expression de BUDs suit sans toucher au nœud.
+            m.onExpression?(.working, 20)
+            run { r in
+                let res = result(r)
+                m.onExpression?(res.expression, res.hold)
+                done(r)
+            }
+        }
+    }
+
+    private static func result(_ r: Result<[HomeAnnounce], HubError>) -> AgentResult {
+        switch r {
+        case .failure(let e):
+            return AgentResult(status: .failure, expression: .sad, headline: "✕ Échec : \(e.message)", hold: 5)
+        case .success(let list):
+            let ours = list.filter { $0.suggested != nil }
+            guard !list.isEmpty else {
+                return AgentResult(status: .idle, expression: .neutral,
+                                   headline: "Aucun appareil HomeKit ni box TaHoma annoncé sur ce réseau.", hold: 3)
+            }
+            let cards = [
+                BudCard(icon: "homekit", title: "ANNONCES", value: "\(list.count)",
+                        detail: "accessoires et ponts sur le réseau",
+                        tint: NSColor(calibratedRed: 0.42, green: 0.70, blue: 1.00, alpha: 1)),
+                BudCard(icon: "link", title: "PONTS BUD", value: "\(ours.count)",
+                        detail: ours.isEmpty ? "aucun TaHoma, Aqara ou Netatmo" : ours.prefix(3).map { $0.name }.joined(separator: ", "),
+                        tint: NSColor(calibratedRed: 0.36, green: 0.82, blue: 0.62, alpha: 1))
+            ]
+            return AgentResult(status: .success, expression: .happy,
+                               headline: "✓ \(list.count) annonce\(list.count > 1 ? "s" : "") · \(ours.count) pont\(ours.count > 1 ? "s" : "") pour BUD",
+                               cards: cards, hold: 3)
+        }
+    }
+}
+EOF_BUDHOMEDISCOVERY_SWIFT
+
 cat << 'EOF_BUDHOMEHUBVIEW_SWIFT' > "$SRC_DIR/BudHomeHubView.swift"
 import Cocoa
 
@@ -13476,6 +13693,10 @@ final class BridgeSheet: NSView {
     private var regionPop: NSPopUpButton?
     private var bid: String
     var onClose: (() -> Void)?
+    /// Les annonces trouvées sur le réseau, et le panneau qui les montre.
+    private var found: [HomeAnnounce] = []
+    private var foundPanel: NSView?
+    private var scanning = false
 
     init(frame: NSRect, editing: BridgeConfig? = nil) {
         existing = editing
@@ -13515,6 +13736,13 @@ final class BridgeSheet: NSView {
                                    selected: BridgeKind.allCases.firstIndex(of: kind) ?? 0)
             seg.onSelect = { [weak self] i in self?.kind = BridgeKind.allCases[i]; self?.build() }
             card.addSubview(seg)
+            let detect = GlassButton(frame: NSRect(x: W - 210, y: H - 44, width: 190, height: 28),
+                                     title: scanning ? "Recherche…" : "Détecter sur le réseau",
+                                     icon: "dot.radiowaves.left.and.right", compact: true)
+            detect.toolTip = "Écoute les annonces HomeKit (_hap._tcp) et TaHoma du réseau local, pour proposer le bon pont."
+            detect.enabledFlag = !scanning
+            detect.onClick = { [weak self] _ in self?.detect() }
+            card.addSubview(detect)
         }
         var y = H - 112
         func note(_ t: String) {
@@ -13615,7 +13843,115 @@ final class BridgeSheet: NSView {
         save.onClick = { [weak self] _ in self?.saveBridge(); self?.close() }
         card.addSubview(cancel)
         card.addSubview(save)
+        if foundPanel != nil { showFound() }
         ThemeRegistry.shared.prune()
+    }
+
+    // ── Détection réseau ──
+
+    private func detect() {
+        scanning = true
+        build()
+        say("Écoute des annonces HomeKit et TaHoma sur le réseau local…", ok: nil)
+        HomeNetworkScan.runWithFlux { [weak self] r in
+            guard let s = self else { return }
+            s.scanning = false
+            switch r {
+            case .failure(let e):
+                s.foundPanel?.removeFromSuperview(); s.foundPanel = nil
+                s.build()
+                s.say("✕ Échec : \(e.message)", ok: false)
+            case .success(let list):
+                s.found = list
+                s.foundPanel = NSView()
+                s.build()
+                if list.isEmpty {
+                    s.say("Rien d'annoncé sur ce réseau. Même Wi-Fi que vos ponts ? « Réseau local » autorisé pour BUD ?", ok: nil)
+                }
+            }
+        }
+    }
+
+    /// La liste des annonces, par-dessus le formulaire.
+    private func showFound() {
+        foundPanel?.removeFromSuperview()
+        let W = card.bounds.width, H = card.bounds.height
+        let panel = NSView(frame: NSRect(x: 12, y: 50, width: W - 24, height: H - 148))
+        panel.wantsLayer = true
+        panel.layer?.cornerRadius = 14
+        panel.layer?.backgroundColor = (TH.dark ? NSColor(calibratedWhite: 0.14, alpha: 1) : NSColor(calibratedWhite: 0.94, alpha: 1)).cgColor
+        card.addSubview(panel)
+        foundPanel = panel
+        let pw = panel.bounds.width, ph = panel.bounds.height
+
+        let head = mkLabel("Annonces du réseau local — HomeKit et TaHoma", NSRect(x: 12, y: ph - 26, width: pw - 130, height: 16), 12, .bold)
+        panel.addSubview(head)
+        let back = GlassButton(frame: NSRect(x: pw - 112, y: ph - 32, width: 100, height: 26), title: "Formulaire", icon: "chevron.left", compact: true)
+        back.onClick = { [weak self] _ in self?.foundPanel?.removeFromSuperview(); self?.foundPanel = nil }
+        panel.addSubview(back)
+        let why = mkLabel("BUD ne lit pas l'app Maison : Apple réserve HomeKit aux apps qu'il signe. Il lit ce que vos appareils annoncent eux-mêmes ; les clés et jetons restent à saisir.",
+                          NSRect(x: 12, y: ph - 62, width: pw - 24, height: 30), 10, .medium, alpha: 0.55)
+        why.cell?.wraps = true
+        why.maximumNumberOfLines = 2
+        panel.addSubview(why)
+
+        let scroll = NSScrollView(frame: NSRect(x: 6, y: 6, width: pw - 12, height: ph - 72))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let rowH: CGFloat = 46
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: pw - 14, height: max(scroll.bounds.height, CGFloat(found.count) * rowH)))
+        if found.isEmpty {
+            doc.addSubview(mkLabel("Aucune annonce reçue.", NSRect(x: 0, y: 20, width: doc.bounds.width, height: 18), 12, .medium, alpha: 0.5, .center))
+        }
+        for (i, a) in found.enumerated() {
+            let y = CGFloat(i) * rowH
+            doc.addSubview(mkLabel(a.name, NSRect(x: 8, y: y + 6, width: doc.bounds.width - 170, height: 17), 12.5, .semibold))
+            var line = [a.categoryLabel]
+            if !a.model.isEmpty { line.append(a.model) }
+            if let h = a.host { line.append(h) }
+            if let p = a.paired { line.append(p ? "appairé" : "non appairé") }
+            doc.addSubview(mkLabel(line.joined(separator: " · "), NSRect(x: 8, y: y + 24, width: doc.bounds.width - 170, height: 15), 10.5, .medium, alpha: 0.55))
+            if let k = a.suggested {
+                let b = GlassButton(frame: NSRect(x: doc.bounds.width - 156, y: y + 8, width: 150, height: 28),
+                                    title: "Utiliser · \(k.title)", icon: k.safeIcon, prominent: true, compact: true)
+                b.onClick = { [weak self] _ in self?.use(a) }
+                doc.addSubview(b)
+            } else {
+                doc.addSubview(mkLabel("pas de pont BUD", NSRect(x: doc.bounds.width - 156, y: y + 14, width: 150, height: 15),
+                                       10.5, .medium, alpha: 0.4, .right))
+            }
+        }
+        scroll.documentView = doc
+        panel.addSubview(scroll)
+    }
+
+    /// Choisit le pont de l'appareil annoncé et pré-remplit ce que l'annonce
+    /// donne vraiment : nom, PIN et adresse pour TaHoma ; pour les autres,
+    /// le nom — leurs clés ne s'annoncent pas.
+    private func use(_ a: HomeAnnounce) {
+        guard let k = a.suggested else { return }
+        kind = k
+        foundPanel = nil
+        build()
+        fields["name"]?.stringValue = a.name
+        let at = a.host.map { " (\($0))" } ?? ""
+        switch k {
+        case .tahoma:
+            if let p = a.pin { fields["pin"]?.stringValue = p }
+            if let h = a.host { fields["host"]?.stringValue = h }
+            say(a.pin != nil ? "PIN et adresse repris de l'annonce\(at). Collez le jeton local généré dans l'app TaHoma."
+                             : "Box Somfy trouvée\(at), mais sans mode développeur : activez-le pour obtenir PIN et jeton.", ok: a.pin != nil ? true : nil)
+        case .aqaraG3:
+            if let h = a.host {
+                fields["rtsp"]?.placeholderString = "rtsp://…@\(h):8554/… — copiez l'adresse exacte d'Aqara Home"
+            }
+            say("Caméra trouvée\(at). L'adresse RTSP complète, avec ses identifiants, ne s'annonce pas : copiez-la depuis Aqara Home.", ok: nil)
+        case .aqara:
+            say("Hub Aqara trouvé\(at). La connexion passe par le cloud Aqara de votre région : Appid, Keyid et AppKey restent à saisir.", ok: nil)
+        case .netatmo:
+            say("Équipement Netatmo trouvé\(at). La connexion passe par OAuth Netatmo : Client ID et secret restent à saisir.", ok: nil)
+        }
     }
 
     private func v(_ k: String) -> String { fields[k]?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
@@ -30666,6 +31002,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSBonjourServices</key>
   <array>
     <string>_kizboxdev._tcp</string>
+    <string>_hap._tcp</string>
   </array>
 </dict>
 </plist>
