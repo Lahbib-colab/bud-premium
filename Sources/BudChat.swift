@@ -117,6 +117,22 @@ enum BudBrain {
                               "Capture la fenêtre",
                               "Que sais-tu faire ?"]
 
+    /// Le menu « Actions rapides » du chat : la phrase envoyée, son icône.
+    /// Une entrée vide est un séparateur.
+    static let quickActions: [(String, String)] = [
+        ("Mes mails", "envelope.fill"),
+        ("Météo", "cloud.sun.fill"),
+        ("Batterie", "battery.75"),
+        ("Combien d'espace reste-t-il ?", "internaldrive.fill"),
+        ("", ""),
+        ("Capture la fenêtre", "camera.viewfinder"),
+        ("Lance un focus de 25 minutes", "timer"),
+        ("Mes rappels", "checklist"),
+        ("", ""),
+        ("20 % de 480", "percent"),
+        ("Que sais-tu faire ?", "questionmark.circle")
+    ]
+
     /// Renvoie la réponse de BUD. `async` : certaines actions répondent plus tard.
     static func reply(to raw: String, actions: ChatActions,
                       late: @escaping (String) -> Void) -> String {
@@ -782,17 +798,16 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
         addSubview(terminalChip)
 
-        // Suggestions rapides
-        var x: CGFloat = terminalChip.frame.maxX + 8
-        for s in BudBrain.suggestions {
-            let w = min(W - x, textWidth(s, size: 11.5, weight: .semibold) + 28)
-            if x + w > W { break }
-            let b = GlassButton(frame: NSRect(x: x, y: 62, width: w, height: 32), title: s, compact: true)
-            b.onClick = { [weak self] _ in self?.send(s) }
-            addSubview(b)
-            chips.append(b)
-            x += w + 8
-        }
+        // Les actions rapides, regroupées dans une seule pilule : une rangée
+        // de suggestions finissait coupée au bord (« Q… »). Le menu, lui,
+        // tient toujours, et peut grandir sans rien pousser.
+        let quick = GlassButton(frame: NSRect(x: terminalChip.frame.maxX + 8, y: 62, width: 150, height: 32),
+                                title: "Actions rapides", icon: "bolt.fill", compact: true)
+        quick.frame.size.width = min(quick.idealWidth(), W - quick.frame.minX)
+        quick.toolTip = "Les demandes les plus courantes, en un clic"
+        quick.onClick = { [weak self] b in self?.showQuickActions(from: b) }
+        addSubview(quick)
+        chips.append(quick)
 
         input = NSTextField(frame: NSRect(x: 0, y: 6, width: W - 158, height: 44))
         input.placeholderString = "Écrivez à BUD, ou dictez…"
@@ -862,6 +877,24 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             return
         }
         send(t)
+    }
+
+    // ═══════════ Actions rapides ═══════════
+
+    /// Le menu des actions rapides : chacune envoie sa phrase, comme si on
+    /// l'avait tapée — même chemin, mêmes confirmations.
+    private func showQuickActions(from b: NSView) {
+        let menu = NSMenu()
+        for (title, icon) in BudBrain.quickActions {
+            if title.isEmpty { menu.addItem(.separator()); continue }
+            let t = MenuTarget { [weak self] in self?.send(title) }
+            let i = NSMenuItem(title: title, action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+            i.target = t
+            i.representedObject = t
+            i.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+            menu.addItem(i)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
     }
 
     // ═══════════ Mode Terminal ═══════════

@@ -2,6 +2,10 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.18 — Actions rapides
+
+La rangée de suggestions du chat débordait : la dernière pastille finissait coupée au bord (« Q… »). Elle est remplacée par une seule pilule **Actions rapides** (éclair), à côté d'*Outils* et de *Terminal* : un clic ouvre la liste — Mes mails, Météo, Batterie, Espace disque, Capture la fenêtre, Focus de 25 minutes, Mes rappels, un calcul, Que sais-tu faire ? —, chaque entrée avec son icône. Choisir une action envoie sa phrase comme si on l'avait tapée : même chemin, mêmes confirmations. La rangée ne compte plus que trois pilules, qui tiennent à toutes les largeurs, et la liste peut s'allonger sans rien pousser.
+
 ## 26.17 — Le terminal s'ouvre
 
 Le terminal de la 26.16 ne s'utilisait qu'en commençant un message par `$` : rien, dans le chat, ne permettait de l'**ouvrir**, et « terminal » tombait sur l'aide générale.
