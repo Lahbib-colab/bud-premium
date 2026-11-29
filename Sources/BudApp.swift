@@ -166,8 +166,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         capture = CaptureWindow()
         capture.onSubmit = { [weak self] text, target in self?.handleCapture(text, target) }
 
-        AgentCenter.shared.onChange = { [weak self] list, newOne in self?.agentsChanged(list, newOne) }
+        // Une seule file d'approbations : les fichiers des agents IA externes
+        // y entrent, comme les demandes des agents du Flux et les
+        // désinstallations. La section Agents, les badges et le notch la
+        // suivent.
+        AgentCenter.shared.onChange = { _, _ in ApprovalManager.shared.rebuild() }
         AgentCenter.shared.start()
+        ApprovalManager.shared.observe { [weak self] list, fresh in self?.approvalsChanged(list, fresh) }
+        ApprovalManager.shared.start()
 
         updateFocusUI()
         storagePanel.refresh(animated: true)
@@ -772,6 +778,11 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         storagePanel.onEject = { [weak self] msg in self?.setStatus(msg) }
         storagePanel.lowThreshold = state.lowDiskThreshold
+        agentsPanel.onShowInFlow = { [weak self] node in
+            guard let s = self else { return }
+            s.selectTab(s.tabFlow)
+            s.flowPanel.focus(agent: node)
+        }
         agentsPanel.onAnswered = { [weak self] msg in
             self?.refreshAgentBadges()
             self?.setStatus(msg)
@@ -1445,7 +1456,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         a.agentsReport = { [weak self] in
             guard let s = self else { return "" }
             if s.pendingAgents == 0 { return "Aucune demande d'agent en attente, tout est calme." }
-            let list = AgentCenter.shared.requests.suffix(3)
+            let list = ApprovalManager.shared.pending.suffix(3)
                 .map { "• \($0.title) (\($0.source))" }.joined(separator: "\n")
             return "\(s.pendingAgents) demande(s) attendent :\n\(list)"
         }
@@ -1806,17 +1817,30 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     // ═══════════ Agents ═══════════
 
-    private func agentsChanged(_ list: [AgentRequest], _ newOne: AgentRequest?) {
+    /// La file a changé. Une demande externe nouvelle s'affiche dans le
+    /// notch (Autoriser / Refuser) comme avant ; une demande d'un agent du
+    /// Flux est annoncée, et se tranche dans la section Agents ou le Flux.
+    private func approvalsChanged(_ list: [PendingApproval], _ fresh: PendingApproval?) {
         pendingAgents = list.count
         refreshAgentBadges()
         agentsPanel.refresh()
-        if pendingAgents == 0 {
+        let externals = list.filter { if case .external = $0.origin { return true }; return false }
+        if externals.isEmpty {
             frontRequest = nil
             approvalBar.isHidden = true
-            if notchState == .approval { setState(.collapsed) }
+            if notchState == .approval && firingReminder == nil { setState(.collapsed) }
         }
-        guard state.agentAlerts, let r = newOne else { return }
-        showApproval(r)
+        guard state.agentAlerts, let p = fresh else { return }
+        switch p.origin {
+        case .external(let r):
+            showApproval(r)
+        case .flux, .standalone:
+            let n = p.request?.items.count ?? 0
+            coucou("Validation demandée · \(p.source)",
+                   "\(p.title) — \(n) élément\(n > 1 ? "s" : "") à examiner dans Agents", hold: 6,
+                   sound: state.soundEnabled && state.agentSound)
+            if state.notifyEnabled { notify("Validation demandée · \(p.source)", p.title) }
+        }
     }
 
     private func showApproval(_ r: AgentRequest) {
@@ -1839,7 +1863,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     private func refreshAgentBadges() {
-        pendingAgents = AgentCenter.shared.requests.count
+        pendingAgents = ApprovalManager.shared.pending.count
         avatar?.alertCount = pendingAgents
         chrome.alertCount = pendingAgents
         if sidebarItems.indices.contains(tabAgents) { sidebarItems[tabAgents].badgeCount = pendingAgents }

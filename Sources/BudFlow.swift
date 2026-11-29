@@ -405,7 +405,9 @@ final class BudAgentManager {
                 // On garde les cartes du relevé si l'exécution n'en rend pas.
                 var merged = r
                 if merged.cards.isEmpty { merged.cards = st.result?.cards ?? [] }
-                merged.approval = nil
+                // L'approbation est tranchée ; si l'exécution en rend une
+                // nouvelle (il reste des éléments à décider), elle la garde,
+                // et la file des approbations la reprend.
                 st.result = merged
                 s.states[id] = st
                 s.changed(id)

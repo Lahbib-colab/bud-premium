@@ -2,6 +2,23 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.14 — Une seule file d'approbations
+
+Les demandes de validation ne restent plus enfermées dans le nœud qui les a émises : **ApprovalManager** les centralise, et la section **Agents** les montre toutes, avec de quoi trancher.
+
+### La file
+- **Agents du Flux** — dès qu'un nœud attend une approbation, sa demande entre dans la file avec ses éléments réels à cocher : *Nettoyage & Rangement* (fichiers, Bureau, applications dormantes) et désormais *Cybersécurité*, dont les messages signalés deviennent une demande « Mettre en indésirables » (seuls les dangereux d'expéditeurs inconnus sont pré-cochés ; un proche ne l'est jamais). La demande quitte la file dès qu'elle est tranchée, ici ou dans le Flux.
+- **Désinstallations** — une application analysée dans l'onglet Nettoyage entre dans la file avec ses éléments, cochés comme dans sa fiche. Validée depuis Agents, la fiche se ferme ; *Refuser* dans la fiche la retire de la file.
+- **Agents IA externes** — les demandes `bud-ask` y sont toujours, avec leur affichage dans le notch.
+
+La file ne fabrique rien : elle reflète l'état réel des agents et des fichiers déposés. Aucune demande sans éléments réellement relevés n'y entre.
+
+### La section Agents
+Chaque demande montre sa source et son heure, son message, ses éléments (case, nom, détail, taille), et **Valider** (avec une dernière confirmation qui nomme ce qui part), **Refuser**, **Tout cocher**, **Voir dans le Flux**. Valider exécute la vraie opération sous le nœud concerné : BUDs au travail, puis le résultat réel sur le nœud et dans BUDs. Une exécution partielle peut laisser une demande ouverte (des messages restent à décider) : elle reste dans la file, mise à jour. *Tout refuser* ne touche à rien.
+
+### Notifications
+Une nouvelle demande d'un agent du Flux est annoncée (coucou dans le notch, notification si activée) et compte dans les badges de la section Agents, du notch et du menu ; une demande externe s'affiche comme avant dans le notch, Autoriser / Refuser.
+
 ## 26.13 — Le détail derrière les cartes
 
 ### Cybersécurité : trois cartes, cliquables

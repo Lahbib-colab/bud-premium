@@ -871,7 +871,7 @@ final class SecurityAgent: BudAgent {
             let n = f.mails.count
             return AgentResult(status: .needsApproval, expression: worst == .dangerous ? .annoyed : .reflection,
                                headline: lead + "\(n) message\(n > 1 ? "s" : "") signalé\(n > 1 ? "s" : "") attend\(n > 1 ? "ent" : "") votre décision — rien n'est bloqué ni supprimé sans vous.",
-                               cards: cards, hold: 5)
+                               cards: cards, approval: approval(f), hold: 5)
         }
         switch worst {
         case .dangerous:
@@ -885,6 +885,64 @@ final class SecurityAgent: BudAgent {
                                headline: lead + "Rien de suspect dans \(f.scannedLinks + f.scannedMails) élément\(f.scannedLinks + f.scannedMails > 1 ? "s" : "").",
                                cards: cards)
         }
+    }
+
+    /// La demande transmise à la file des approbations (section Agents) et à
+    /// la fiche du Flux : les messages réellement signalés, un par élément.
+    /// Sont pré-cochés seulement les dangereux d'expéditeurs inconnus — un
+    /// proche n'est jamais coché d'office. Rien ne part sans « Valider ».
+    static func approval(_ f: SecurityFindings) -> ApprovalRequest? {
+        guard MailRouter.gmailReady else { return nil }
+        let items: [ApprovalItem] = f.mails.sorted { $0.threat.score > $1.threat.score }.compactMap { x in
+            let m = x.message
+            guard !m.uid.isEmpty else { return nil }
+            let k = f.knowledge[m.uid]
+            let who = k?.labels.first ?? "expéditeur inconnu"
+            return ApprovalItem(id: m.uid,
+                                label: "\(x.threat.level.label) · \(m.shortSender) <\(m.address)>",
+                                detail: "« \(m.subject) » — \(who) — \(x.threat.reasons.first ?? "")",
+                                icon: x.threat.level.icon,
+                                selected: x.threat.level == .dangerous && !(k?.isKnown ?? false))
+        }
+        guard !items.isEmpty else { return nil }
+        return ApprovalRequest(
+            title: "Mettre en indésirables les messages cochés ?",
+            message: "Ils partent dans les indésirables de votre compte, d'où vous pouvez les reprendre. "
+                + "Pour bloquer un expéditeur, lui faire confiance ou supprimer un message, ouvrez le détail des cartes ou la fiche du Courrier.",
+            items: items, confirmLabel: "Mettre en indésirables", destructive: true,
+            perform: { chosen, finish in
+                let uids = chosen.map { $0.id }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let err = MailRouter.quarantine(uids)
+                    DispatchQueue.main.async {
+                        if err == nil { MailDecisions.onRemoved?(Set(uids)) }
+                        let n = uids.count
+                        let note = err.map { "✕ Échec : \($0)." }
+                            ?? "✓ \(n) message\(n > 1 ? "s" : "") en indésirables."
+                        if let r = SecurityAgent.current?.consume(err == nil ? Set(uids) : [], note: note, failed: err != nil) {
+                            finish(r)
+                        } else {
+                            finish(AgentResult(status: err == nil ? .success : .failure, expression: err == nil ? .happy : .sad,
+                                               headline: note))
+                        }
+                    }
+                }
+            })
+    }
+
+    /// Après une exécution validée : retire les messages traités et rend le
+    /// résultat recalculé (avec la demande restante, s'il en reste).
+    func consume(_ uids: Set<String>, note: String, failed: Bool) -> AgentResult {
+        guard var f = findings else {
+            return AgentResult(status: failed ? .failure : .success, expression: failed ? .sad : .happy, headline: note)
+        }
+        f.mails.removeAll { uids.contains($0.message.uid) }
+        findings = f
+        pendingReview = f.mails.count
+        var r = Self.compose(f, note: note)
+        r.expression = failed ? .sad : .happy
+        r.hold = 3
+        return r
     }
 
     /// Après une décision : les messages traités quittent les constats, la

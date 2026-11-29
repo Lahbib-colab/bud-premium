@@ -178,6 +178,60 @@ enum AppUninstaller {
         var failures: [String] = []
     }
 
+    /// Le bilan réel, en résultat d'agent (nœud Nettoyage & Rangement).
+    static func result(_ name: String, _ o: Outcome) -> AgentResult {
+        let ok = o.trashed.count
+        var cards = [BudCard(icon: "trash.fill", title: "LIBÉRÉ", value: formatBytes(o.freed),
+                             detail: "\(ok) élément\(ok > 1 ? "s" : "") à la Corbeille", tint: ThreatLevel.clean.color)]
+        if let f = o.failures.first {
+            cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS", value: "\(o.failures.count)",
+                                 detail: f, tint: dangerColor))
+        }
+        if ok == 0 {
+            return AgentResult(status: .failure, expression: .sad,
+                               headline: "✕ Échec de la désinstallation de \(name) : \(o.failures.first ?? "rien n'a pu être déplacé")",
+                               cards: cards, hold: 5)
+        }
+        if !o.failures.isEmpty {
+            return AgentResult(status: .warning, expression: .annoyed,
+                               headline: "\(name) : \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille (\(formatBytes(o.freed))), \(o.failures.count) en échec",
+                               cards: cards, hold: 5)
+        }
+        return AgentResult(status: .success, expression: .happy,
+                           headline: "✓ \(name) désinstallée : \(formatBytes(o.freed)) libérés, \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille",
+                           cards: cards, hold: 4)
+    }
+
+    /// La demande transmise à la file des approbations : les éléments
+    /// réellement trouvés, cochés comme dans la fiche.
+    static func approval(_ plan: UninstallPlan) -> ApprovalRequest {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let items = plan.items.map { it -> ApprovalItem in
+            let shown = it.url.path.hasPrefix(home) ? "~" + it.url.path.dropFirst(home.count) : Substring(it.url.path)
+            return ApprovalItem(id: it.url.path, label: it.match == .bundle ? plan.app.lastPathComponent : it.url.lastPathComponent,
+                                detail: "\(shown) · \(it.matchLabel)" + (it.needsAdmin ? " · mot de passe" : ""),
+                                icon: it.match == .bundle ? "app.fill" : "folder.fill", bytes: it.bytes,
+                                selected: it.selected, url: it.url)
+        }
+        return ApprovalRequest(
+            title: "Désinstaller \(plan.name) ?",
+            message: "\(plan.bundleID) · \(formatBytes(plan.total)) trouvés. Les éléments cochés partent à la Corbeille par le Finder.",
+            items: items, confirmLabel: "Mettre à la Corbeille", destructive: true,
+            perform: { chosen, finish in
+                // Rouverte entre-temps ? Rien ne part tant qu'elle tourne.
+                if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == plan.bundleID }) {
+                    return finish(AgentResult(status: .failure, expression: .sad,
+                                              headline: "✕ Échec : \(plan.name) est ouverte — quittez-la d'abord, puis relancez la désinstallation.", hold: 5))
+                }
+                let paths = Set(chosen.map { $0.id })
+                let picked = plan.items.filter { paths.contains($0.url.path) }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let o = AppUninstaller.recycle(picked) { _ in }
+                    finish(AppUninstaller.result(plan.name, o))
+                }
+            })
+    }
+
     /// Met les éléments choisis à la Corbeille, un par un, par le Finder.
     /// Bloquant : hors du fil principal.
     static func recycle(_ items: [UninstallItem], progress: (String) -> Void) -> Outcome {
@@ -226,12 +280,24 @@ final class UninstallSheet: NSView {
     private var runningBar: NSView?
     private var busy = false
     private var resultText: (String, Bool)?
+    /// L'identifiant de cette demande dans la file des approbations.
+    var queueID: String { "uninstall:" + plan.bundleID }
 
     init(frame: NSRect, plan: UninstallPlan) {
         self.plan = plan
         super.init(frame: frame)
         wantsLayer = true
         build()
+        // Tranchée depuis la section Agents : la fiche n'a plus d'objet.
+        NotificationCenter.default.addObserver(self, selector: #selector(resolvedElsewhere(_:)),
+                                               name: .budApprovalResolved, object: nil)
+    }
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    @objc private func resolvedElsewhere(_ n: Notification) {
+        guard (n.object as? String) == queueID, !busy, resultText == nil else { return }
+        onStatus?("Désinstallation de \(plan.name) tranchée depuis la section Agents.")
+        onClose?()
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -295,8 +361,13 @@ final class UninstallSheet: NSView {
 
         totalLabel = mkLabel("", NSRect(x: 18, y: 22, width: W - 300, height: 17), 12, .semibold)
         card.addSubview(totalLabel)
-        let cancel = GlassButton(frame: NSRect(x: W - 280, y: 14, width: 100, height: 34), title: "Annuler")
-        cancel.onClick = { [weak self] _ in self?.onClose?() }
+        let cancel = GlassButton(frame: NSRect(x: W - 280, y: 14, width: 100, height: 34), title: "Refuser")
+        cancel.toolTip = "Ne rien désinstaller, et retirer la demande de la section Agents."
+        cancel.onClick = { [weak self] _ in
+            guard let s = self else { return }
+            ApprovalManager.shared.withdraw(s.queueID)
+            s.onClose?()
+        }
         goBtn = GlassButton(frame: NSRect(x: W - 172, y: 14, width: 156, height: 34), title: "Mettre à la corbeille", icon: "trash", prominent: true)
         goBtn.destructive = true
         goBtn.onClick = { [weak self] _ in self?.confirm() }
@@ -404,33 +475,15 @@ final class UninstallSheet: NSView {
             return
         }
         busy = true
+        // Tranchée ici : elle quitte la file.
+        ApprovalManager.shared.withdraw(queueID)
         rebuildRows()
         updateTotal()
         let name = plan.name
         let work: (AgentContext, @escaping (AgentResult) -> Void) -> Void = { ctx, finish in
             DispatchQueue.global(qos: .userInitiated).async {
                 let o = AppUninstaller.recycle(chosen) { ctx.progress($0) }
-                let ok = o.trashed.count
-                var cards = [BudCard(icon: "trash.fill", title: "LIBÉRÉ", value: formatBytes(o.freed),
-                                     detail: "\(ok) élément\(ok > 1 ? "s" : "") à la Corbeille", tint: ThreatLevel.clean.color)]
-                if let f = o.failures.first {
-                    cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS", value: "\(o.failures.count)",
-                                         detail: f, tint: dangerColor))
-                }
-                let r: AgentResult
-                if ok == 0 {
-                    r = AgentResult(status: .failure, expression: .sad,
-                                    headline: "✕ Échec de la désinstallation de \(name) : \(o.failures.first ?? "rien n'a pu être déplacé")",
-                                    cards: cards, hold: 5)
-                } else if !o.failures.isEmpty {
-                    r = AgentResult(status: .warning, expression: .annoyed,
-                                    headline: "\(name) : \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille (\(formatBytes(o.freed))), \(o.failures.count) en échec",
-                                    cards: cards, hold: 5)
-                } else {
-                    r = AgentResult(status: .success, expression: .happy,
-                                    headline: "✓ \(name) désinstallée : \(formatBytes(o.freed)) libérés, \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille",
-                                    cards: cards, hold: 4)
-                }
+                let r = AppUninstaller.result(name, o)
                 finish(r)
             }
         }
@@ -481,6 +534,15 @@ enum UninstallFlow {
                 case .success(let plan):
                     BudAgentManager.shared.onExpression?(.reflection, 2)
                     onStatus("\(plan.items.count) élément\(plan.items.count > 1 ? "s" : "") trouvé\(plan.items.count > 1 ? "s" : "") pour \(plan.name) · \(formatBytes(plan.total)). Rien n'est touché sans votre validation.")
+                    // La demande entre dans la file (section Agents) ; la fiche
+                    // et la file restent liées.
+                    ApprovalManager.shared.submit(id: "uninstall:" + plan.bundleID, node: "cleanup",
+                                                  source: "Nettoyage & Rangement",
+                                                  title: "Désinstaller \(plan.name)",
+                                                  message: "\(plan.items.count) élément\(plan.items.count > 1 ? "s" : "") trouvé\(plan.items.count > 1 ? "s" : "") · \(formatBytes(plan.total))",
+                                                  icon: "trash.square.fill",
+                                                  tint: NSColor(calibratedRed: 0.36, green: 0.82, blue: 0.62, alpha: 1),
+                                                  request: AppUninstaller.approval(plan))
                     let sheet = UninstallSheet(frame: host.bounds, plan: plan)
                     sheet.autoresizingMask = [.width, .height]
                     sheet.onStatus = onStatus

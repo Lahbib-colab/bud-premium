@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.13 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.14 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -121,145 +121,8 @@ final class AgentCenter {
 
 }
 
-final class AgentsPanelView: NSView {
-    private let hero: HeroHeader
-    private var cards: [NSView] = []
-    private var emptyIcon: NSImageView!
-    private var emptyLabel: NSTextField!
-    private var emptyHint: NSTextField!
-    private let listHost = NSView(frame: .zero)
-    private let scroll = NSScrollView(frame: .zero)
-
-    var onAnswered: ((String) -> Void)?
-
-    override init(frame: NSRect) {
-        hero = HeroHeader(frame: NSRect(x: 0, y: frame.height - 92, width: frame.width, height: 92),
-                          title: "Agents", subtitle: "Les validations que vos agents IA attendent de vous.")
-        super.init(frame: frame)
-        build()
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    private func build() {
-        let W = bounds.width, H = bounds.height
-        addSubview(hero)
-
-        mkSection(self, H - 116, W, "Demandes en attente")
-
-        scroll.frame = NSRect(x: 0, y: 56, width: W, height: H - 180)
-        scroll.hasVerticalScroller = true
-        scroll.scrollerStyle = .overlay
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.autohidesScrollers = true
-        scroll.documentView = listHost
-        addSubview(scroll)
-
-        let cy = scroll.frame.midY
-        emptyIcon = mkIcon(self, "checkmark.circle.fill", x: W / 2 - 14, y: cy + 24, size: 26, alpha: 0.25)
-        emptyLabel = mkLabel("Tout est calme", NSRect(x: 0, y: cy - 4, width: W, height: 22),
-                             14, .semibold, alpha: 0.5, .center)
-        addSubview(emptyLabel)
-        emptyHint = mkLabel("Vos agents peuvent demander une validation avec bud-ask.",
-                            NSRect(x: 0, y: cy - 26, width: W, height: 18), 11.5, .regular, alpha: 0.32, .center)
-        addSubview(emptyHint)
-
-        let bw = (W - 36) / 4
-        let items: [(String, String, () -> Void)] = [
-            ("Relire", "arrow.clockwise", { AgentCenter.shared.reload(announce: false) }),
-            ("Tout ignorer", "xmark.circle", { [weak self] in
-                AgentCenter.shared.clearAll()
-                self?.onAnswered?("Demandes ignorées")
-            }),
-            ("Copier bud-ask", "doc.on.doc.fill", { [weak self] in
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("\"\(budSupportDir.path)/bud-ask\" \"Titre\" \"Détail\" \"$PWD\"",
-                                               forType: .string)
-                self?.onAnswered?("Commande copiée")
-            }),
-            ("Dossier", "folder.fill", { NSWorkspace.shared.open(AgentCenter.shared.dir) })
-        ]
-        for (i, it) in items.enumerated() {
-            let b = GlassButton(frame: NSRect(x: CGFloat(i) * (bw + 12), y: 0, width: bw, height: 40),
-                                title: it.0, icon: it.1, compact: true)
-            b.onClick = { _ in it.2() }
-            addSubview(b)
-        }
-    }
-
-    func refresh() {
-        let reqs = AgentCenter.shared.requests
-        cards.forEach { $0.removeFromSuperview() }
-        cards.removeAll()
-        ThemeRegistry.shared.prune()
-
-        let empty = reqs.isEmpty
-        emptyIcon.isHidden = !empty
-        emptyLabel.isHidden = !empty
-        emptyHint.isHidden = !empty
-        hero.set(subtitle: empty ? "Aucune validation en attente."
-                                 : "\(reqs.count) demande(s) attendent votre réponse.",
-                 trailing: empty ? "" : "\(reqs.count) en attente")
-
-        let W = scroll.bounds.width - 6
-        let cardH: CGFloat = 112
-        let totalH = max(scroll.bounds.height, CGFloat(reqs.count) * (cardH + 12))
-        listHost.frame = NSRect(x: 0, y: 0, width: W, height: totalH)
-
-        let hm = DateFormatter(); hm.dateFormat = "HH:mm"
-
-        for (i, r) in reqs.enumerated() {
-            let y = totalH - CGFloat(i + 1) * (cardH + 12) + 12
-            let card = mkCard(listHost, NSRect(x: 0, y: y, width: W, height: cardH), radius: 16)
-            card.layer?.borderWidth = 1
-            card.layer?.borderColor = warnColor.withAlphaComponent(0.28).cgColor
-            cards.append(card)
-
-            mkIcon(card, r.icon, x: 16, y: cardH - 32, size: 15, alpha: 0.9).contentTintColor = warnColor
-
-            card.addSubview(mkFitLabel(r.title, x: 40, y: cardH - 33, 13.5, .bold))
-
-            let meta = "\(r.source) · \(hm.string(from: r.createdDate))"
-            let mw = textWidth(meta, size: 10.5, weight: .medium) + 6
-            card.addSubview(mkLabel(meta, NSRect(x: W - mw - 16, y: cardH - 31, width: mw, height: 16),
-                                    10.5, .medium, alpha: 0.45, .right))
-
-            let detail = mkLabel(r.detail, NSRect(x: 40, y: cardH - 62, width: W - 56, height: 24),
-                                 11.5, .regular, alpha: 0.62)
-            card.addSubview(detail)
-
-            if let p = r.path, !p.isEmpty {
-                let short = p.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path,
-                                                   with: "~")
-                let l = mkLabel(short, NSRect(x: 40, y: cardH - 80, width: W - 56, height: 15),
-                                10, .regular, alpha: 0.32)
-                l.lineBreakMode = .byTruncatingMiddle
-                card.addSubview(l)
-            }
-
-            let bw = (W - 44) / 3
-            let ok = GlassButton(frame: NSRect(x: 16, y: 12, width: bw, height: 34),
-                                 title: "Valider", icon: "checkmark", prominent: true, compact: true)
-            ok.onClick = { [weak self] _ in
-                AgentCenter.shared.answer(r, reply: "approved")
-                self?.onAnswered?("Validé · \(r.title)")
-            }
-            let no = GlassButton(frame: NSRect(x: 22 + bw, y: 12, width: bw, height: 34),
-                                 title: "Refuser", icon: "xmark", compact: true)
-            no.destructive = true
-            no.onClick = { [weak self] _ in
-                AgentCenter.shared.answer(r, reply: "dismissed")
-                self?.onAnswered?("Refusé · \(r.title)")
-            }
-            let open = GlassButton(frame: NSRect(x: 28 + bw * 2, y: 12, width: bw, height: 34),
-                                   title: "Ouvrir", icon: "arrow.up.forward.square", compact: true)
-            open.enabledFlag = !(r.path ?? "").isEmpty
-            open.onClick = { _ in AgentCenter.shared.reveal(r) }
-            [ok, no, open].forEach { card.addSubview($0) }
-        }
-        listHost.scroll(NSPoint(x: 0, y: totalH))
-    }
-}
+// La section Agents (AgentsPanelView) vit dans BudApprovals.swift : elle
+// affiche la file unique d'ApprovalManager, dont ces demandes font partie.
 EOF_BUDAGENTS_SWIFT
 
 cat << 'EOF_BUDAPP_SWIFT' > "$SRC_DIR/BudApp.swift"
@@ -431,8 +294,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         capture = CaptureWindow()
         capture.onSubmit = { [weak self] text, target in self?.handleCapture(text, target) }
 
-        AgentCenter.shared.onChange = { [weak self] list, newOne in self?.agentsChanged(list, newOne) }
+        // Une seule file d'approbations : les fichiers des agents IA externes
+        // y entrent, comme les demandes des agents du Flux et les
+        // désinstallations. La section Agents, les badges et le notch la
+        // suivent.
+        AgentCenter.shared.onChange = { _, _ in ApprovalManager.shared.rebuild() }
         AgentCenter.shared.start()
+        ApprovalManager.shared.observe { [weak self] list, fresh in self?.approvalsChanged(list, fresh) }
+        ApprovalManager.shared.start()
 
         updateFocusUI()
         storagePanel.refresh(animated: true)
@@ -1037,6 +906,11 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         storagePanel.onEject = { [weak self] msg in self?.setStatus(msg) }
         storagePanel.lowThreshold = state.lowDiskThreshold
+        agentsPanel.onShowInFlow = { [weak self] node in
+            guard let s = self else { return }
+            s.selectTab(s.tabFlow)
+            s.flowPanel.focus(agent: node)
+        }
         agentsPanel.onAnswered = { [weak self] msg in
             self?.refreshAgentBadges()
             self?.setStatus(msg)
@@ -1710,7 +1584,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         a.agentsReport = { [weak self] in
             guard let s = self else { return "" }
             if s.pendingAgents == 0 { return "Aucune demande d'agent en attente, tout est calme." }
-            let list = AgentCenter.shared.requests.suffix(3)
+            let list = ApprovalManager.shared.pending.suffix(3)
                 .map { "• \($0.title) (\($0.source))" }.joined(separator: "\n")
             return "\(s.pendingAgents) demande(s) attendent :\n\(list)"
         }
@@ -2071,17 +1945,30 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     // ═══════════ Agents ═══════════
 
-    private func agentsChanged(_ list: [AgentRequest], _ newOne: AgentRequest?) {
+    /// La file a changé. Une demande externe nouvelle s'affiche dans le
+    /// notch (Autoriser / Refuser) comme avant ; une demande d'un agent du
+    /// Flux est annoncée, et se tranche dans la section Agents ou le Flux.
+    private func approvalsChanged(_ list: [PendingApproval], _ fresh: PendingApproval?) {
         pendingAgents = list.count
         refreshAgentBadges()
         agentsPanel.refresh()
-        if pendingAgents == 0 {
+        let externals = list.filter { if case .external = $0.origin { return true }; return false }
+        if externals.isEmpty {
             frontRequest = nil
             approvalBar.isHidden = true
-            if notchState == .approval { setState(.collapsed) }
+            if notchState == .approval && firingReminder == nil { setState(.collapsed) }
         }
-        guard state.agentAlerts, let r = newOne else { return }
-        showApproval(r)
+        guard state.agentAlerts, let p = fresh else { return }
+        switch p.origin {
+        case .external(let r):
+            showApproval(r)
+        case .flux, .standalone:
+            let n = p.request?.items.count ?? 0
+            coucou("Validation demandée · \(p.source)",
+                   "\(p.title) — \(n) élément\(n > 1 ? "s" : "") à examiner dans Agents", hold: 6,
+                   sound: state.soundEnabled && state.agentSound)
+            if state.notifyEnabled { notify("Validation demandée · \(p.source)", p.title) }
+        }
     }
 
     private func showApproval(_ r: AgentRequest) {
@@ -2104,7 +1991,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     private func refreshAgentBadges() {
-        pendingAgents = AgentCenter.shared.requests.count
+        pendingAgents = ApprovalManager.shared.pending.count
         avatar?.alertCount = pendingAgents
         chrome.alertCount = pendingAgents
         if sidebarItems.indices.contains(tabAgents) { sidebarItems[tabAgents].badgeCount = pendingAgents }
@@ -3211,6 +3098,448 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 }
 EOF_BUDAPP_SWIFT
+
+cat << 'EOF_BUDAPPROVALS_SWIFT' > "$SRC_DIR/BudApprovals.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  La file des approbations
+//
+//  Toute demande de validation humaine passe par une seule
+//  file, que la section Agents affiche et où l'on valide ou
+//  refuse :
+//
+//    • les agents du Flux — dès qu'un nœud attend une
+//      approbation (Nettoyage & Rangement, Cybersécurité…),
+//      sa demande y entre, avec ses éléments à cocher ; elle en
+//      sort dès qu'elle est tranchée, ici ou dans le Flux ;
+//    • les demandes autonomes — une désinstallation analysée
+//      dans l'onglet Nettoyage, par exemple ;
+//    • les agents IA externes — les fichiers déposés par
+//      bud-ask, comme avant.
+//
+//  La file ne fabrique rien : elle reflète l'état réel des
+//  agents (BudAgentManager) et des fichiers d'AgentCenter, et
+//  chaque validation exécute la vraie opération sous le nœud
+//  concerné du Flux.
+// ═══════════════════════════════════════════════════════════
+
+struct PendingApproval {
+    enum Origin {
+        /// L'approbation d'un nœud du Flux.
+        case flux(String)
+        /// Une demande autonome, exécutée sous ce nœud du Flux.
+        case standalone(node: String)
+        /// Un agent IA externe (bud-ask).
+        case external(AgentRequest)
+    }
+    let id: String
+    var origin: Origin
+    var source: String
+    var title: String
+    var message: String
+    var icon: String
+    var tint: NSColor
+    var created: Date
+    /// Les éléments et l'exécution ; nil pour une demande externe.
+    var request: ApprovalRequest?
+
+    var nodeID: String? {
+        switch origin {
+        case .flux(let id): return id
+        case .standalone(let n): return n
+        case .external: return nil
+        }
+    }
+}
+
+extension Notification.Name {
+    /// Une demande a quitté la file (validée, refusée ou retirée) ; l'objet
+    /// est son identifiant.
+    static let budApprovalResolved = Notification.Name("BUDApprovalResolved")
+}
+
+final class ApprovalManager {
+    static let shared = ApprovalManager()
+
+    private(set) var pending: [PendingApproval] = []
+    private var standalone: [String: PendingApproval] = [:]
+    private var createdAt: [String: Date] = [:]
+    private var observers: [([PendingApproval], PendingApproval?) -> Void] = []
+    private var started = false
+
+    /// `f(file, nouvelle demande éventuelle)`, sur le fil principal.
+    func observe(_ f: @escaping ([PendingApproval], PendingApproval?) -> Void) { observers.append(f) }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        // Chaque changement d'état d'un agent du Flux relit la file.
+        BudAgentManager.shared.observe { [weak self] _ in self?.rebuild() }
+        rebuild()
+    }
+
+    // ── Production ──
+
+    /// Ajoute (ou remplace) une demande autonome.
+    func submit(id: String, node: String, source: String, title: String, message: String,
+                icon: String, tint: NSColor, request: ApprovalRequest) {
+        standalone[id] = PendingApproval(id: id, origin: .standalone(node: node), source: source, title: title,
+                                         message: message, icon: icon, tint: tint,
+                                         created: createdAt[id] ?? Date(), request: request)
+        rebuild()
+    }
+
+    /// Retire une demande autonome sans l'exécuter.
+    func withdraw(_ id: String) {
+        guard standalone.removeValue(forKey: id) != nil else { return }
+        rebuild()
+    }
+
+    /// Relit l'état réel : nœuds du Flux en attente, demandes autonomes,
+    /// fichiers des agents externes.
+    func rebuild() {
+        let m = BudAgentManager.shared
+        var list: [PendingApproval] = []
+        for a in m.agents {
+            let st = m.state(a.id)
+            guard st.status == .needsApproval, let req = st.result?.approval, !req.items.isEmpty else { continue }
+            let id = "flux:" + a.id
+            list.append(PendingApproval(id: id, origin: .flux(a.id), source: a.name, title: req.title,
+                                        message: st.line.isEmpty ? req.message : st.line + "\n" + req.message,
+                                        icon: a.icon, tint: a.tint, created: createdAt[id] ?? Date(), request: req))
+        }
+        list += standalone.values
+        for r in AgentCenter.shared.requests {
+            let id = "ext:" + r.id
+            list.append(PendingApproval(id: id, origin: .external(r), source: r.source, title: r.title,
+                                        message: r.detail, icon: r.icon, tint: warnColor,
+                                        created: r.createdDate, request: nil))
+        }
+        list.sort { $0.created < $1.created }
+
+        let before = Set(pending.map { $0.id })
+        let after = Set(list.map { $0.id })
+        for p in list where createdAt[p.id] == nil { createdAt[p.id] = p.created }
+        for gone in before.subtracting(after) {
+            createdAt[gone] = nil
+            NotificationCenter.default.post(name: .budApprovalResolved, object: gone)
+        }
+        let fresh = list.filter { !before.contains($0.id) }.last
+        // On notifie aussi quand le contenu change (éléments, message).
+        let same = before == after && fresh == nil
+            && zip(pending, list).allSatisfy { $0.message == $1.message && $0.request?.items.count == $1.request?.items.count }
+        pending = list
+        if !same { observers.forEach { $0(list, fresh) } }
+    }
+
+    // ── Décision ──
+
+    /// Valide avec les éléments cochés : la vraie opération, sous le nœud
+    /// du Flux concerné.
+    func approve(_ id: String, items: [ApprovalItem]) {
+        guard let p = pending.first(where: { $0.id == id }) else { return }
+        switch p.origin {
+        case .flux(let agent):
+            BudAgentManager.shared.approve(agent, items: items)
+        case .standalone(let node):
+            guard let req = p.request else { return }
+            let chosen = items.filter { $0.selected }
+            guard !chosen.isEmpty else { return reject(id) }
+            standalone[id] = nil
+            rebuild()
+            let m = BudAgentManager.shared
+            if m.agent(node) != nil, m.state(node).status != .running {
+                m.runTask(node, title: p.title) { _, finish in req.perform(chosen, finish) }
+            } else {
+                m.onExpression?(.working, 60)
+                req.perform(chosen) { r in
+                    DispatchQueue.main.async {
+                        m.onExpression?(r.expression, r.hold)
+                        m.onStatus?(r.headline)
+                    }
+                }
+            }
+        case .external(let r):
+            AgentCenter.shared.answer(r, reply: "approved")
+        }
+    }
+
+    func reject(_ id: String) {
+        guard let p = pending.first(where: { $0.id == id }) else { return }
+        switch p.origin {
+        case .flux(let agent): BudAgentManager.shared.decline(agent)
+        case .standalone:
+            standalone[id] = nil
+            BudAgentManager.shared.onExpression?(.neutral, 2)
+            BudAgentManager.shared.onStatus?("Refusé : rien n'a été touché.")
+            rebuild()
+        case .external(let r): AgentCenter.shared.answer(r, reply: "dismissed")
+        }
+    }
+
+    func rejectAll() { pending.map { $0.id }.forEach { reject($0) } }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  La section Agents
+// ═══════════════════════════════════════════════════════════
+
+final class AgentsPanelView: NSView {
+    private let hero: HeroHeader
+    private var emptyIcon: NSImageView!
+    private var emptyLabel: NSTextField!
+    private var emptyHint: NSTextField!
+    private let scroll = NSScrollView(frame: .zero)
+    /// Les coches de chaque demande, gardées entre deux rafraîchissements.
+    private var selections: [String: [ApprovalItem]] = [:]
+
+    var onAnswered: ((String) -> Void)?
+    /// Montrer un nœud dans le Flux (branché par l'application).
+    var onShowInFlow: ((String) -> Void)?
+
+    override init(frame: NSRect) {
+        hero = HeroHeader(frame: NSRect(x: 0, y: frame.height - 92, width: frame.width, height: 92),
+                          title: "Agents", subtitle: "Toutes les validations qui attendent votre décision.")
+        super.init(frame: frame)
+        build()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func build() {
+        let W = bounds.width, H = bounds.height
+        addSubview(hero)
+        mkSection(self, H - 116, W, "Demandes en attente")
+
+        scroll.frame = NSRect(x: 0, y: 56, width: W, height: H - 180)
+        scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.autohidesScrollers = true
+        addSubview(scroll)
+
+        let cy = scroll.frame.midY
+        emptyIcon = mkIcon(self, "checkmark.circle.fill", x: W / 2 - 14, y: cy + 24, size: 26, alpha: 0.25)
+        emptyLabel = mkLabel("Tout est calme", NSRect(x: 0, y: cy - 4, width: W, height: 22), 14, .semibold, alpha: 0.5, .center)
+        addSubview(emptyLabel)
+        emptyHint = mkLabel("Les demandes des agents du Flux et de vos agents IA (bud-ask) arrivent ici.",
+                            NSRect(x: 0, y: cy - 26, width: W, height: 18), 11.5, .regular, alpha: 0.32, .center)
+        addSubview(emptyHint)
+
+        let bw = (W - 36) / 4
+        let items: [(String, String, () -> Void)] = [
+            ("Relire", "arrow.clockwise", {
+                AgentCenter.shared.reload(announce: false)
+                ApprovalManager.shared.rebuild()
+            }),
+            ("Tout refuser", "xmark.circle", { [weak self] in
+                ApprovalManager.shared.rejectAll()
+                self?.onAnswered?("Demandes refusées : rien n'a été touché")
+            }),
+            ("Copier bud-ask", "doc.on.doc.fill", { [weak self] in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("\"\(budSupportDir.path)/bud-ask\" \"Titre\" \"Détail\" \"$PWD\"", forType: .string)
+                self?.onAnswered?("Commande copiée")
+            }),
+            ("Dossier", "folder.fill", { NSWorkspace.shared.open(AgentCenter.shared.dir) })
+        ]
+        for (i, it) in items.enumerated() {
+            let b = GlassButton(frame: NSRect(x: CGFloat(i) * (bw + 12), y: 0, width: bw, height: 40),
+                                title: it.0, icon: it.1, compact: true)
+            b.onClick = { _ in it.2() }
+            addSubview(b)
+        }
+    }
+
+    /// Les coches d'une demande : reprises si ses éléments n'ont pas changé.
+    private func items(for p: PendingApproval) -> [ApprovalItem] {
+        let fresh = p.request?.items ?? []
+        if let old = selections[p.id], old.map({ $0.id }) == fresh.map({ $0.id }) { return old }
+        selections[p.id] = fresh
+        return fresh
+    }
+
+    func refresh() {
+        let reqs = ApprovalManager.shared.pending
+        selections = selections.filter { k, _ in reqs.contains { $0.id == k } }
+        ThemeRegistry.shared.prune()
+
+        let empty = reqs.isEmpty
+        emptyIcon.isHidden = !empty
+        emptyLabel.isHidden = !empty
+        emptyHint.isHidden = !empty
+        hero.set(subtitle: empty ? "Aucune validation en attente."
+                                 : "\(reqs.count) demande\(reqs.count > 1 ? "s" : "") attend\(reqs.count > 1 ? "ent" : "") votre décision.",
+                 trailing: empty ? "" : "\(reqs.count) en attente")
+
+        let W = scroll.bounds.width - 6
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: W, height: 10))
+        var y: CGFloat = 0
+        let hm = DateFormatter(); hm.dateFormat = "HH:mm"
+        for p in reqs.reversed() {
+            y = card(p, doc, y, W, hm) + 12
+        }
+        doc.frame.size.height = max(scroll.bounds.height, y)
+        scroll.documentView = doc
+    }
+
+    private func wrap(_ s: String, _ v: NSView, x: CGFloat, y: CGFloat, w: CGFloat, size: CGFloat,
+                      weight: NSFont.Weight = .regular, alpha: CGFloat = 1, maxLines: Int = 0) -> CGFloat {
+        let l = NSTextField(wrappingLabelWithString: s)
+        l.font = NSFont.systemFont(ofSize: size, weight: weight)
+        l.textColor = TH.text.withAlphaComponent(alpha)
+        l.maximumNumberOfLines = maxLines
+        l.preferredMaxLayoutWidth = w
+        let h = l.fittingSize.height
+        l.frame = NSRect(x: x, y: y, width: w, height: h)
+        v.addSubview(l)
+        return y + h
+    }
+
+    /// Une demande : en-tête, message, éléments à cocher, décisions.
+    private func card(_ p: PendingApproval, _ doc: NSView, _ y0: CGFloat, _ W: CGFloat, _ hm: DateFormatter) -> CGFloat {
+        let host = FlippedView(frame: NSRect(x: 0, y: y0, width: W, height: 10))
+        var y: CGFloat = 14
+        // En-tête : le nœud, la source, l'heure.
+        let disc = NSView(frame: NSRect(x: 14, y: y, width: 26, height: 26))
+        disc.wantsLayer = true
+        disc.layer?.cornerRadius = 13
+        disc.layer?.backgroundColor = p.tint.cgColor
+        let ic = NSImageView(frame: NSRect(x: 5, y: 5, width: 16, height: 16))
+        ic.image = NSImage(systemSymbolName: p.icon, accessibilityDescription: nil)
+        ic.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        ic.contentTintColor = .white
+        disc.addSubview(ic)
+        host.addSubview(disc)
+        let meta = "\(p.source) · \(hm.string(from: p.created))"
+        let mw = textWidth(meta, size: 10.5, weight: .medium) + 8
+        host.addSubview(mkLabel(meta, NSRect(x: W - mw - 14, y: y + 5, width: mw, height: 16), 10.5, .medium, alpha: 0.45, .right))
+        y = wrap(p.title, host, x: 48, y: y + 3, w: W - 48 - mw - 22, size: 13.5, weight: .bold) + 6
+        if !p.message.isEmpty {
+            y = wrap(p.message, host, x: 48, y: y, w: W - 62, size: 11.5, alpha: 0.65, maxLines: 4) + 8
+        }
+
+        // Les éléments réels à examiner.
+        let list = items(for: p)
+        if !list.isEmpty {
+            let shown = list.prefix(12)
+            for (i, it) in shown.enumerated() {
+                let cb = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggled(_:)))
+                cb.frame = NSRect(x: 46, y: y + 1, width: 20, height: 20)
+                cb.state = it.selected ? .on : .off
+                cb.identifier = NSUserInterfaceItemIdentifier(p.id + "\u{1F}" + String(i))
+                host.addSubview(cb)
+                let size = it.bytes > 0 ? formatBytes(it.bytes) : ""
+                let sw = size.isEmpty ? 0 : textWidth(size, size: 11, weight: .semibold) + 10
+                host.addSubview(mkLabel(it.label, NSRect(x: 70, y: y + 2, width: (W - 84 - sw) * 0.45, height: 16), 11.5, .semibold))
+                let d = mkLabel(it.detail, NSRect(x: 70 + (W - 84 - sw) * 0.45 + 6, y: y + 3, width: (W - 84 - sw) * 0.55 - 6, height: 15),
+                                10.5, .medium, alpha: 0.5)
+                d.lineBreakMode = .byTruncatingMiddle
+                d.toolTip = it.detail
+                host.addSubview(d)
+                if !size.isEmpty {
+                    host.addSubview(mkLabel(size, NSRect(x: W - 14 - sw, y: y + 2, width: sw, height: 16), 11, .semibold, alpha: 0.8, .right))
+                }
+                y += 24
+            }
+            if list.count > shown.count {
+                let more = list.count - shown.count
+                let on = list.dropFirst(12).filter { $0.selected }.count
+                y = wrap("… et \(more) autre\(more > 1 ? "s" : "") (\(on) coché\(on > 1 ? "s" : "")) — détail complet dans le Flux.",
+                         host, x: 70, y: y, w: W - 84, size: 10.5, alpha: 0.5) + 4
+            }
+            y += 4
+        }
+
+        // Les décisions.
+        let chosen = list.filter { $0.selected }
+        let req = p.request
+        var x: CGFloat = 14
+        func button(_ t: String, _ icon: String, prominent: Bool = false, destructive: Bool = false,
+                    enabled: Bool = true, _ f: @escaping () -> Void) {
+            let b = GlassButton(frame: NSRect(x: x, y: y, width: 100, height: 32), title: t, icon: icon,
+                                prominent: prominent, compact: true)
+            b.frame.size.width = min(b.idealWidth(), W - 28 - x)
+            b.destructive = destructive
+            b.enabledFlag = enabled
+            b.onClick = { _ in f() }
+            host.addSubview(b)
+            x += b.frame.width + 8
+        }
+        if let r = req {
+            button(r.confirmLabel + (chosen.isEmpty ? "" : " · \(chosen.count)"), "checkmark", prominent: true,
+                   destructive: r.destructive, enabled: !chosen.isEmpty) { [weak self] in self?.confirm(p, chosen) }
+        } else {
+            button("Valider", "checkmark", prominent: true) { [weak self] in
+                ApprovalManager.shared.approve(p.id, items: [])
+                self?.onAnswered?("Validé · \(p.title)")
+            }
+        }
+        button("Refuser", "xmark") { [weak self] in
+            ApprovalManager.shared.reject(p.id)
+            self?.onAnswered?("Refusé · \(p.title) — rien n'a été touché")
+        }
+        if !list.isEmpty {
+            let all = chosen.count == list.count
+            button(all ? "Tout décocher" : "Tout cocher", all ? "circle" : "checkmark.circle") { [weak self] in
+                guard let s = self else { return }
+                s.selections[p.id] = list.map { var i = $0; i.selected = !all; return i }
+                s.refresh()
+            }
+        }
+        if let node = p.nodeID {
+            button("Voir dans le Flux", "point.3.connected.trianglepath.dotted") { [weak self] in self?.onShowInFlow?(node) }
+        } else if case .external(let r) = p.origin, !(r.path ?? "").isEmpty {
+            button("Ouvrir", "arrow.up.forward.square") { AgentCenter.shared.reveal(r) }
+        }
+        y += 32 + 14
+
+        host.frame.size.height = y
+        host.wantsLayer = true
+        host.layer?.cornerRadius = 16
+        host.layer?.backgroundColor = TH.fill(0.06).cgColor
+        host.layer?.borderWidth = 1
+        host.layer?.borderColor = p.tint.withAlphaComponent(0.35).cgColor
+        doc.addSubview(host)
+        return y0 + y
+    }
+
+    @objc private func toggled(_ b: NSButton) {
+        guard let raw = b.identifier?.rawValue, let sep = raw.lastIndex(of: "\u{1F}"),
+              let i = Int(raw[raw.index(after: sep)...]) else { return }
+        let id = String(raw[raw.startIndex..<sep])
+        guard var list = selections[id], list.indices.contains(i) else { return }
+        list[i].selected = b.state == .on
+        selections[id] = list
+        refresh()
+    }
+
+    /// Une opération destructive demande une dernière confirmation, qui
+    /// nomme ce qui va partir.
+    private func confirm(_ p: PendingApproval, _ chosen: [ApprovalItem]) {
+        guard let r = p.request else { return }
+        if r.destructive {
+            let a = NSAlert()
+            a.messageText = r.title
+            let names = chosen.prefix(8).map { "• " + $0.label }.joined(separator: "\n")
+            a.informativeText = "\(p.source)\n\n\(names)" + (chosen.count > 8 ? "\n… et \(chosen.count - 8) autre(s)" : "")
+            a.alertStyle = .warning
+            a.addButton(withTitle: "Annuler")
+            let ok = a.addButton(withTitle: r.confirmLabel)
+            ok.hasDestructiveAction = true
+            NSApp.activate(ignoringOtherApps: true)
+            guard a.runModal() == .alertSecondButtonReturn else { return }
+        }
+        // Les coches de la file, appliquées à la liste complète.
+        var all = items(for: p)
+        let ids = Set(chosen.map { $0.id })
+        for i in all.indices { all[i].selected = ids.contains(all[i].id) }
+        ApprovalManager.shared.approve(p.id, items: all)
+        onAnswered?("Validé · \(p.title)")
+    }
+}
+EOF_BUDAPPROVALS_SWIFT
 
 cat << 'EOF_BUDART_SWIFT' > "$SRC_DIR/BudArt.swift"
 import Cocoa
@@ -6868,7 +7197,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.13"
+let budVersion = "26.14"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -9643,7 +9972,9 @@ final class BudAgentManager {
                 // On garde les cartes du relevé si l'exécution n'en rend pas.
                 var merged = r
                 if merged.cards.isEmpty { merged.cards = st.result?.cards ?? [] }
-                merged.approval = nil
+                // L'approbation est tranchée ; si l'exécution en rend une
+                // nouvelle (il reste des éléments à décider), elle la garde,
+                // et la file des approbations la reprend.
                 st.result = merged
                 s.states[id] = st
                 s.changed(id)
@@ -10566,7 +10897,7 @@ final class SecurityAgent: BudAgent {
             let n = f.mails.count
             return AgentResult(status: .needsApproval, expression: worst == .dangerous ? .annoyed : .reflection,
                                headline: lead + "\(n) message\(n > 1 ? "s" : "") signalé\(n > 1 ? "s" : "") attend\(n > 1 ? "ent" : "") votre décision — rien n'est bloqué ni supprimé sans vous.",
-                               cards: cards, hold: 5)
+                               cards: cards, approval: approval(f), hold: 5)
         }
         switch worst {
         case .dangerous:
@@ -10580,6 +10911,64 @@ final class SecurityAgent: BudAgent {
                                headline: lead + "Rien de suspect dans \(f.scannedLinks + f.scannedMails) élément\(f.scannedLinks + f.scannedMails > 1 ? "s" : "").",
                                cards: cards)
         }
+    }
+
+    /// La demande transmise à la file des approbations (section Agents) et à
+    /// la fiche du Flux : les messages réellement signalés, un par élément.
+    /// Sont pré-cochés seulement les dangereux d'expéditeurs inconnus — un
+    /// proche n'est jamais coché d'office. Rien ne part sans « Valider ».
+    static func approval(_ f: SecurityFindings) -> ApprovalRequest? {
+        guard MailRouter.gmailReady else { return nil }
+        let items: [ApprovalItem] = f.mails.sorted { $0.threat.score > $1.threat.score }.compactMap { x in
+            let m = x.message
+            guard !m.uid.isEmpty else { return nil }
+            let k = f.knowledge[m.uid]
+            let who = k?.labels.first ?? "expéditeur inconnu"
+            return ApprovalItem(id: m.uid,
+                                label: "\(x.threat.level.label) · \(m.shortSender) <\(m.address)>",
+                                detail: "« \(m.subject) » — \(who) — \(x.threat.reasons.first ?? "")",
+                                icon: x.threat.level.icon,
+                                selected: x.threat.level == .dangerous && !(k?.isKnown ?? false))
+        }
+        guard !items.isEmpty else { return nil }
+        return ApprovalRequest(
+            title: "Mettre en indésirables les messages cochés ?",
+            message: "Ils partent dans les indésirables de votre compte, d'où vous pouvez les reprendre. "
+                + "Pour bloquer un expéditeur, lui faire confiance ou supprimer un message, ouvrez le détail des cartes ou la fiche du Courrier.",
+            items: items, confirmLabel: "Mettre en indésirables", destructive: true,
+            perform: { chosen, finish in
+                let uids = chosen.map { $0.id }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let err = MailRouter.quarantine(uids)
+                    DispatchQueue.main.async {
+                        if err == nil { MailDecisions.onRemoved?(Set(uids)) }
+                        let n = uids.count
+                        let note = err.map { "✕ Échec : \($0)." }
+                            ?? "✓ \(n) message\(n > 1 ? "s" : "") en indésirables."
+                        if let r = SecurityAgent.current?.consume(err == nil ? Set(uids) : [], note: note, failed: err != nil) {
+                            finish(r)
+                        } else {
+                            finish(AgentResult(status: err == nil ? .success : .failure, expression: err == nil ? .happy : .sad,
+                                               headline: note))
+                        }
+                    }
+                }
+            })
+    }
+
+    /// Après une exécution validée : retire les messages traités et rend le
+    /// résultat recalculé (avec la demande restante, s'il en reste).
+    func consume(_ uids: Set<String>, note: String, failed: Bool) -> AgentResult {
+        guard var f = findings else {
+            return AgentResult(status: failed ? .failure : .success, expression: failed ? .sad : .happy, headline: note)
+        }
+        f.mails.removeAll { uids.contains($0.message.uid) }
+        findings = f
+        pendingReview = f.mails.count
+        var r = Self.compose(f, note: note)
+        r.expression = failed ? .sad : .happy
+        r.hold = 3
+        return r
     }
 
     /// Après une décision : les messages traités quittent les constats, la
@@ -29943,6 +30332,60 @@ enum AppUninstaller {
         var failures: [String] = []
     }
 
+    /// Le bilan réel, en résultat d'agent (nœud Nettoyage & Rangement).
+    static func result(_ name: String, _ o: Outcome) -> AgentResult {
+        let ok = o.trashed.count
+        var cards = [BudCard(icon: "trash.fill", title: "LIBÉRÉ", value: formatBytes(o.freed),
+                             detail: "\(ok) élément\(ok > 1 ? "s" : "") à la Corbeille", tint: ThreatLevel.clean.color)]
+        if let f = o.failures.first {
+            cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS", value: "\(o.failures.count)",
+                                 detail: f, tint: dangerColor))
+        }
+        if ok == 0 {
+            return AgentResult(status: .failure, expression: .sad,
+                               headline: "✕ Échec de la désinstallation de \(name) : \(o.failures.first ?? "rien n'a pu être déplacé")",
+                               cards: cards, hold: 5)
+        }
+        if !o.failures.isEmpty {
+            return AgentResult(status: .warning, expression: .annoyed,
+                               headline: "\(name) : \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille (\(formatBytes(o.freed))), \(o.failures.count) en échec",
+                               cards: cards, hold: 5)
+        }
+        return AgentResult(status: .success, expression: .happy,
+                           headline: "✓ \(name) désinstallée : \(formatBytes(o.freed)) libérés, \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille",
+                           cards: cards, hold: 4)
+    }
+
+    /// La demande transmise à la file des approbations : les éléments
+    /// réellement trouvés, cochés comme dans la fiche.
+    static func approval(_ plan: UninstallPlan) -> ApprovalRequest {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let items = plan.items.map { it -> ApprovalItem in
+            let shown = it.url.path.hasPrefix(home) ? "~" + it.url.path.dropFirst(home.count) : Substring(it.url.path)
+            return ApprovalItem(id: it.url.path, label: it.match == .bundle ? plan.app.lastPathComponent : it.url.lastPathComponent,
+                                detail: "\(shown) · \(it.matchLabel)" + (it.needsAdmin ? " · mot de passe" : ""),
+                                icon: it.match == .bundle ? "app.fill" : "folder.fill", bytes: it.bytes,
+                                selected: it.selected, url: it.url)
+        }
+        return ApprovalRequest(
+            title: "Désinstaller \(plan.name) ?",
+            message: "\(plan.bundleID) · \(formatBytes(plan.total)) trouvés. Les éléments cochés partent à la Corbeille par le Finder.",
+            items: items, confirmLabel: "Mettre à la Corbeille", destructive: true,
+            perform: { chosen, finish in
+                // Rouverte entre-temps ? Rien ne part tant qu'elle tourne.
+                if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == plan.bundleID }) {
+                    return finish(AgentResult(status: .failure, expression: .sad,
+                                              headline: "✕ Échec : \(plan.name) est ouverte — quittez-la d'abord, puis relancez la désinstallation.", hold: 5))
+                }
+                let paths = Set(chosen.map { $0.id })
+                let picked = plan.items.filter { paths.contains($0.url.path) }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let o = AppUninstaller.recycle(picked) { _ in }
+                    finish(AppUninstaller.result(plan.name, o))
+                }
+            })
+    }
+
     /// Met les éléments choisis à la Corbeille, un par un, par le Finder.
     /// Bloquant : hors du fil principal.
     static func recycle(_ items: [UninstallItem], progress: (String) -> Void) -> Outcome {
@@ -29991,12 +30434,24 @@ final class UninstallSheet: NSView {
     private var runningBar: NSView?
     private var busy = false
     private var resultText: (String, Bool)?
+    /// L'identifiant de cette demande dans la file des approbations.
+    var queueID: String { "uninstall:" + plan.bundleID }
 
     init(frame: NSRect, plan: UninstallPlan) {
         self.plan = plan
         super.init(frame: frame)
         wantsLayer = true
         build()
+        // Tranchée depuis la section Agents : la fiche n'a plus d'objet.
+        NotificationCenter.default.addObserver(self, selector: #selector(resolvedElsewhere(_:)),
+                                               name: .budApprovalResolved, object: nil)
+    }
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    @objc private func resolvedElsewhere(_ n: Notification) {
+        guard (n.object as? String) == queueID, !busy, resultText == nil else { return }
+        onStatus?("Désinstallation de \(plan.name) tranchée depuis la section Agents.")
+        onClose?()
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -30060,8 +30515,13 @@ final class UninstallSheet: NSView {
 
         totalLabel = mkLabel("", NSRect(x: 18, y: 22, width: W - 300, height: 17), 12, .semibold)
         card.addSubview(totalLabel)
-        let cancel = GlassButton(frame: NSRect(x: W - 280, y: 14, width: 100, height: 34), title: "Annuler")
-        cancel.onClick = { [weak self] _ in self?.onClose?() }
+        let cancel = GlassButton(frame: NSRect(x: W - 280, y: 14, width: 100, height: 34), title: "Refuser")
+        cancel.toolTip = "Ne rien désinstaller, et retirer la demande de la section Agents."
+        cancel.onClick = { [weak self] _ in
+            guard let s = self else { return }
+            ApprovalManager.shared.withdraw(s.queueID)
+            s.onClose?()
+        }
         goBtn = GlassButton(frame: NSRect(x: W - 172, y: 14, width: 156, height: 34), title: "Mettre à la corbeille", icon: "trash", prominent: true)
         goBtn.destructive = true
         goBtn.onClick = { [weak self] _ in self?.confirm() }
@@ -30169,33 +30629,15 @@ final class UninstallSheet: NSView {
             return
         }
         busy = true
+        // Tranchée ici : elle quitte la file.
+        ApprovalManager.shared.withdraw(queueID)
         rebuildRows()
         updateTotal()
         let name = plan.name
         let work: (AgentContext, @escaping (AgentResult) -> Void) -> Void = { ctx, finish in
             DispatchQueue.global(qos: .userInitiated).async {
                 let o = AppUninstaller.recycle(chosen) { ctx.progress($0) }
-                let ok = o.trashed.count
-                var cards = [BudCard(icon: "trash.fill", title: "LIBÉRÉ", value: formatBytes(o.freed),
-                                     detail: "\(ok) élément\(ok > 1 ? "s" : "") à la Corbeille", tint: ThreatLevel.clean.color)]
-                if let f = o.failures.first {
-                    cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS", value: "\(o.failures.count)",
-                                         detail: f, tint: dangerColor))
-                }
-                let r: AgentResult
-                if ok == 0 {
-                    r = AgentResult(status: .failure, expression: .sad,
-                                    headline: "✕ Échec de la désinstallation de \(name) : \(o.failures.first ?? "rien n'a pu être déplacé")",
-                                    cards: cards, hold: 5)
-                } else if !o.failures.isEmpty {
-                    r = AgentResult(status: .warning, expression: .annoyed,
-                                    headline: "\(name) : \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille (\(formatBytes(o.freed))), \(o.failures.count) en échec",
-                                    cards: cards, hold: 5)
-                } else {
-                    r = AgentResult(status: .success, expression: .happy,
-                                    headline: "✓ \(name) désinstallée : \(formatBytes(o.freed)) libérés, \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille",
-                                    cards: cards, hold: 4)
-                }
+                let r = AppUninstaller.result(name, o)
                 finish(r)
             }
         }
@@ -30246,6 +30688,15 @@ enum UninstallFlow {
                 case .success(let plan):
                     BudAgentManager.shared.onExpression?(.reflection, 2)
                     onStatus("\(plan.items.count) élément\(plan.items.count > 1 ? "s" : "") trouvé\(plan.items.count > 1 ? "s" : "") pour \(plan.name) · \(formatBytes(plan.total)). Rien n'est touché sans votre validation.")
+                    // La demande entre dans la file (section Agents) ; la fiche
+                    // et la file restent liées.
+                    ApprovalManager.shared.submit(id: "uninstall:" + plan.bundleID, node: "cleanup",
+                                                  source: "Nettoyage & Rangement",
+                                                  title: "Désinstaller \(plan.name)",
+                                                  message: "\(plan.items.count) élément\(plan.items.count > 1 ? "s" : "") trouvé\(plan.items.count > 1 ? "s" : "") · \(formatBytes(plan.total))",
+                                                  icon: "trash.square.fill",
+                                                  tint: NSColor(calibratedRed: 0.36, green: 0.82, blue: 0.62, alpha: 1),
+                                                  request: AppUninstaller.approval(plan))
                     let sheet = UninstallSheet(frame: host.bounds, plan: plan)
                     sheet.autoresizingMask = [.width, .height]
                     sheet.onStatus = onStatus
