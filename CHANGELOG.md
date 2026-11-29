@@ -2,6 +2,20 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.7 — Le courrier se lit sur place
+
+### Lecture intégrée
+Un message s'ouvre **dans l'onglet Courrier**, plus dans une fenêtre à part qui se perdait derrière BUD. Déplié, il prend la place de la liste ; le chevron le **replie** sur son en-tête et la liste revient au-dessus ; la croix ou Échap le **ferme**. Dans l'en-tête : expéditeur, objet, date, verdict, et selon le message « Images » (message signalé), « Se désabonner », « Isoler ». Pièces jointes en pilules sous l'en-tête. Le contenu est le même rendu complet que la 26.4 : HTML, jeu de caractères, images. Le panneau de réponse vocale (« réponds au mail de… ») garde sa fenêtre de rédaction.
+
+### Suppression sans attente, sans faux succès
+Au clic sur **Supprimer** — un message, ou tous ceux qui sont cochés —, ils quittent la liste tout de suite et le compteur de non-lus suit ; la commande IMAP part en fond, en une seule fois. Si le serveur refuse ou que la connexion tombe, ils **reviennent à leur place** et la barre d'état dit « ✕ Échec : » suivi de l'erreur réelle, BUDs déçu. Le succès ne s'annonce qu'à la réponse du serveur. Un relevé qui arrive entre-temps ne les fait pas réapparaître : ils restent masqués jusqu'à ce que le serveur ne les rende plus. Le balayage garde sa confirmation (un geste involontaire est vite fait) ; le bouton, choisi exprès, n'en demande plus.
+
+### Pilules et boutons selon le contexte
+Destinataire et Objet deviennent des **pilules** avec icône, à la hauteur des boutons. Chaque bouton prend la largeur de son libellé — fini « Supprim… ». Et les boutons suivent le mode : dans la **Boîte**, Répondre et Supprimer à gauche, Analyser, Actualiser et Compte à droite ; dans **Rédiger**, Envoyer (mis en avant) et Ouvrir dans Mail, Compte à droite. Le « Envoyer » vert au-dessus de la liste ne disait pas ce qu'il enverrait.
+
+### BUDs et le Flux
+Pendant chaque opération réseau réelle du courrier — ouverture d'un message, suppression, isolement, envoi, Actualiser — BUDs passe **au travail**, sur le bureau et dans le nœud BUDs du Flux ; puis **content** ou **déçu** selon la réponse réelle. Les échecs d'envoi et d'isolement s'affichent aussi en « ✕ Échec : … ».
+
 ## 26.6 — Les autorisations tiennent d'une version à l'autre
 
 BUD est signé « ad hoc » (sans certificat Apple payant). Une telle signature désigne l'application par l'empreinte exacte de son binaire : pour macOS, chaque version était une **autre** application. D'où, après chaque mise à jour, le mot de passe de session demandé pour `fr.lahbib.bud.gmail` et `fr.lahbib.bud.home`, et l'enregistrement de l'écran refusé alors que BUD restait coché dans les réglages.

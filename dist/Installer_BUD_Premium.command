@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.6 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.7 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -1044,6 +1044,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             self?.mood(understood ? .speaking : .confused, understood ? 2.2 : 3.2)
         }
         mailPanel.onStatus = { [weak self] msg in self?.setStatus(msg) }
+        // Les opérations réseau réelles du courrier : BUDs au travail pendant,
+        // puis content ou déçu selon la réponse du serveur — sur le bureau
+        // comme dans le Flux.
+        mailPanel.onMood = { [weak self] e, hold in
+            guard let s = self else { return }
+            s.mood(e.mood, hold)
+            s.flowPanel?.show(e, hold: hold)
+        }
         mailPanel.onDanger = { [weak self] n in
             // La colère est réservée à ça : un message dangereux arrivé
             // dans la boîte. Si elle servait aussi pour un relevé qui
@@ -6658,7 +6666,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.6"
+let budVersion = "26.7"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -15488,6 +15496,10 @@ final class MailPanelView: NSView {
     private var checked: Set<String> = []
     private var selected: MailMessage?
     private var lastMessages: [MailMessage] = []
+    /// Tout ce que le serveur a rendu, y compris ce qui est masqué.
+    private var lastMessagesAll: [MailMessage] = []
+    /// Le relevé en cours a été demandé par « Actualiser » : BUDs travaille.
+    private var userSync = false
     /// Les derniers messages lus, pour l'agent de cybersécurité.
     var recentMessages: [MailMessage] { lastMessages }
     private var replyRef: String = ""
@@ -15501,7 +15513,22 @@ final class MailPanelView: NSView {
     private var accountLabel: NSTextField!
 
     var onStatus: ((String) -> Void)?
-    /// Un ou plusieurs messages dangereux viennent d'arriver.
+    /// L'humeur de BUDs pendant et après une opération réseau réelle.
+    var onMood: ((BudExpression, TimeInterval) -> Void)?
+    /// Le message ouvert, dans le panneau même.
+    private var inline: MailInlineReader!
+    private var toBox: PillField!
+    private var subjectBox: PillField!
+    /// Les boutons du bas, rangés par contexte.
+    private var actionButtons: [String: GlassButton] = [:]
+    /// Retirés de l'affichage : mis à la corbeille (ou en cours), le temps
+    /// que le serveur ne les rende plus.
+    private var hidden: Set<String> = []
+    /// Ceux dont la suppression est encore en route.
+    private var deleting: Set<String> = []
+    /// Le dernier compte de non-lus donné par le serveur.
+    private var serverUnread = 0
+    /// Un message dangereux qui n'était pas là au relevé précédent.
     var onDanger: ((Int) -> Void)?
     var fromAddress: () -> String = { "" }
     var onAccountChange: ((String) -> Void)?
@@ -15606,13 +15633,15 @@ final class MailPanelView: NSView {
         isolateBtn.onClick = { [weak self] _ in self?.quarantineSelected() }
         threatCard.addSubview(isolateBtn)
 
-        toField = NSTextField(frame: NSRect(x: 0, y: 394, width: W * 0.48, height: 30))
-        toField.placeholderString = "Destinataire"
-        toField.font = NSFont.systemFont(ofSize: 12.5)
-        subjectField = NSTextField(frame: NSRect(x: W * 0.48 + 10, y: 394, width: W * 0.52 - 10, height: 30))
-        subjectField.placeholderString = "Objet"
-        subjectField.font = NSFont.systemFont(ofSize: 12.5)
-        [toField, subjectField].forEach { addSubview($0) }
+        // Destinataire et objet en pilules : même hauteur et même rayon que
+        // les boutons, sans le cadre gris d'AppKit.
+        toBox = PillField(frame: NSRect(x: 0, y: 392, width: W * 0.44, height: 34),
+                          placeholder: "Destinataire", symbol: "person.fill")
+        subjectBox = PillField(frame: NSRect(x: W * 0.44 + 10, y: 392, width: W * 0.56 - 10, height: 34),
+                               placeholder: "Objet", symbol: "text.alignleft")
+        toField = toBox.field
+        subjectField = subjectBox.field
+        [toBox, subjectBox].forEach { addSubview($0!) }
 
         accountLabel = mkLabel("", NSRect(x: 2, y: 374, width: W - 4, height: 14), 10, .regular, alpha: 0.38)
         addSubview(accountLabel)
@@ -15624,7 +15653,7 @@ final class MailPanelView: NSView {
         bodyScroll.drawsBackground = false
         bodyScroll.borderType = .noBorder
         bodyScroll.wantsLayer = true
-        bodyScroll.layer?.cornerRadius = 12
+        bodyScroll.layer?.cornerRadius = Radius.l
         bodyScroll.layer?.masksToBounds = true
         let big: CGFloat = 1_000_000
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: W, height: 300))
@@ -15649,32 +15678,50 @@ final class MailPanelView: NSView {
         statusLabel = mkLabel("", NSRect(x: 0, y: 46, width: W, height: 16), 10.5, .regular, alpha: 0.45, .center)
         addSubview(statusLabel)
 
-        let bw = (W - 60) / 6
-        let specs: [(String, String, Bool, () -> Void)] = [
-            ("Envoyer", "paperplane.fill", true, { [weak self] in self?.send() }),
-            ("Répondre", "arrowshape.turn.up.left.fill", false, { [weak self] in self?.reply() }),
-            ("Supprimer", "trash.fill", false, { [weak self] in self?.deleteSelected() }),
-            ("Analyser", "shield.lefthalf.filled", false, { [weak self] in self?.analyzeAll() }),
-            ("Compte", "person.crop.circle", false, { [weak self] in self?.accountDialog() }),
-            ("Actualiser", "arrow.clockwise", false, { [weak self] in
-                self?.forceFullSync = true
-                self?.statusLabel.stringValue = "Relevé complet…"
-                self?.refresh()
+        // Les boutons d'action, chacun à la largeur de son libellé : à
+        // largeur égale, « Supprimer » ne tenait pas et devenait « Supprim… ».
+        // Ils se rangent ensuite selon le mode (voir `layoutActions`).
+        let specs: [(String, String, String, () -> Void)] = [
+            ("send", "Envoyer", "paperplane.fill", { [weak self] in self?.send() }),
+            ("mail", "Ouvrir dans Mail", "envelope", { [weak self] in self?.composeExternally() }),
+            ("reply", "Répondre", "arrowshape.turn.up.left.fill", { [weak self] in self?.reply() }),
+            ("delete", "Supprimer", "trash.fill", { [weak self] in self?.deleteSelected() }),
+            ("analyze", "Analyser", "shield.lefthalf.filled", { [weak self] in self?.analyzeAll() }),
+            ("account", "Compte", "person.crop.circle", { [weak self] in self?.accountDialog() }),
+            ("refresh", "Actualiser", "arrow.clockwise", { [weak self] in
+                guard let s = self else { return }
+                s.forceFullSync = true
+                s.statusLabel.stringValue = "Relevé complet…"
+                s.onMood?(.working, 30)
+                s.userSync = true
+                s.refresh()
             })
         ]
-        var made: [GlassButton] = []
-        for (i, sp) in specs.enumerated() {
-            let b = GlassButton(frame: NSRect(x: CGFloat(i) * (bw + 12), y: 0, width: bw, height: 42),
-                                title: sp.0, icon: sp.1, prominent: sp.2)
+        for sp in specs {
+            let b = GlassButton(frame: NSRect(x: 0, y: 4, width: 100, height: 34), title: sp.1, icon: sp.2)
+            b.frame.size.width = b.idealWidth()
             b.onClick = { _ in sp.3() }
             addSubview(b)
-            made.append(b)
+            actionButtons[sp.0] = b
         }
-        replyBtn = made[1]
+        actionButtons["send"]?.prominent = true
+        replyBtn = actionButtons["reply"]
         replyBtn.enabledFlag = false
-        deleteBtn = made[2]
+        deleteBtn = actionButtons["delete"]
         deleteBtn.enabledFlag = false
         deleteBtn.destructive = true
+
+        // Le lecteur intégré, au-dessus de la liste.
+        inline = MailInlineReader(frame: NSRect(x: 0, y: 66, width: W, height: 320))
+        inline.isHidden = true
+        inline.onClose = { [weak self] in self?.closeInline() }
+        inline.onCollapse = { [weak self] _ in self?.layoutInline(animated: true) }
+        inline.onIsolate = { [weak self] m in
+            self?.select(m)
+            self?.quarantineSelected()
+        }
+        inline.onStatus = { [weak self] msg in self?.statusLabel.stringValue = msg }
+        addSubview(inline)
         setMode(0)
     }
 
@@ -15695,9 +15742,12 @@ final class MailPanelView: NSView {
         let box = (i == 0)
 
         let boxViews: [NSView?] = [scroll, threatCard, catSeg, selectBtn]
-        let writeViews: [NSView?] = [toField, subjectField, bodyScrollView, accountLabel]
+        let writeViews: [NSView?] = [toBox, subjectBox, bodyScrollView, accountLabel]
         boxViews.forEach { $0?.isHidden = !box }
         writeViews.forEach { $0?.isHidden = box }
+        inline?.isHidden = true
+        if box, inline?.message != nil { layoutInline(animated: false) }
+        layoutActions()
 
         if !box { window?.makeFirstResponder(toField.stringValue.isEmpty ? toField : bodyView) }
     }
@@ -15709,45 +15759,113 @@ final class MailPanelView: NSView {
     /// l'on peut lire sans perdre sa place.
     private func open(_ m: MailMessage) {
         select(m)
-        let r = readerWindow()
-        r.show(m)
+        inline.show(m)
+        inline.setCollapsed(false)
+        layoutInline(animated: true)
+        window?.makeFirstResponder(inline)
+        guard !m.uid.isEmpty, MailRouter.gmailReady, MailContentCache.shared.get(m.uid) == nil else { return }
 
-        // Le message complet — HTML, jeu de caractères, images —, depuis
-        // le cache s'il a été préparé, sinon rapatrié maintenant. Le texte
-        // déjà connu s'affiche en attendant.
-        if !m.uid.isEmpty, MailRouter.gmailReady, MailContentCache.shared.get(m.uid) == nil {
-            let uid = m.uid
-            if !m.snippet.isEmpty { r.setStatus("Mise en page du message…") }
-            MailContentCache.shared.load(uid) { [weak self] c in
-                guard let win = self?.reader, win.message?.uid == uid else { return }
-                if let c = c { win.setContent(c) }
-                else if !m.snippet.isEmpty { win.setStatus("Version complète indisponible : texte seul affiché.") }
+        // La version complète — HTML, jeu de caractères, images —, depuis le
+        // serveur. BUDs travaille pendant ; le texte déjà connu s'affiche en
+        // attendant.
+        let uid = m.uid
+        onMood?(.working, 20)
+        statusLabel.stringValue = "Mise en page du message…"
+        MailContentCache.shared.load(uid) { [weak self] c in
+            guard let s = self else { return }
+            guard s.inline.message?.uid == uid else { return }
+            if let c = c {
+                s.inline.setContent(c)
+                s.statusLabel.stringValue = ""
+                s.onMood?(.neutral, 0.5)
+            } else if m.readableBody.isEmpty {
+                // Rien en cache ni en texte : le corps seul, par l'ancien chemin.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let fetched = MailRouter.body(uid: uid)
+                    DispatchQueue.main.async {
+                        guard s.inline.message?.uid == uid else { return }
+                        if let f = fetched, !f.isEmpty {
+                            var filled = m
+                            filled.snippet = f
+                            s.inline.setText(filled.readableBody)
+                            s.statusLabel.stringValue = ""
+                            s.onMood?(.neutral, 0.5)
+                        } else {
+                            s.inline.setText("✕ Échec : le corps de ce message n'a pas pu être rapatrié.")
+                            s.statusLabel.stringValue = "✕ Échec du rapatriement du message."
+                            s.onMood?(.sad, 3)
+                        }
+                    }
+                }
+            } else {
+                s.statusLabel.stringValue = "Version complète indisponible : texte seul affiché."
+                s.onMood?(.neutral, 0.5)
             }
         }
-        guard m.snippet.isEmpty, !m.uid.isEmpty, MailRouter.gmailReady,
-              MailContentCache.shared.get(m.uid) == nil else { return }
-        r.setBody("Chargement du message…")
-        let uid = m.uid
-        DispatchQueue.global(qos: .userInitiated).async {
-            let fetched = MailRouter.body(uid: uid)
-            DispatchQueue.main.async { [weak self] in
-                guard let s = self, let win = s.reader,
-                      win.message?.uid == uid else { return }
-                guard let fetched = fetched, !fetched.isEmpty else {
-                    win.setBody("Le corps de ce message n'a pas pu être rapatrié. "
-                        + "Ouvrez-le dans Mail pour le lire en entier.")
-                    return
-                }
-                var filled = m
-                filled.snippet = fetched
-                if let i = s.lastMessages.firstIndex(where: { $0.uid == uid }) {
-                    s.lastMessages[i].snippet = fetched
-                }
-                s.selected = filled
-                // La version complète est peut-être déjà arrivée : on ne la
-                // remplace pas par le texte seul.
-                if MailContentCache.shared.get(uid) == nil { win.show(filled) }
-            }
+    }
+
+    /// Place le lecteur selon son état : déplié, il prend la place de la
+    /// liste et de la carte d'analyse ; replié, celle de la carte seule.
+    private func layoutInline(animated: Bool) {
+        guard mode == 0, inline.message != nil else { return }
+        let W = bounds.width
+        let folded = inline.collapsed
+        let target = folded ? NSRect(x: 0, y: 66, width: W, height: MailInlineReader.headerHeight + 4)
+                            : NSRect(x: 0, y: 66, width: W, height: 320)
+        threatCard.isHidden = true
+        scroll.isHidden = !folded
+        if inline.isHidden {
+            inline.frame = target
+            inline.alphaValue = 0
+            inline.isHidden = false
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = animated ? Motion.base : 0
+            ctx.timingFunction = Motion.enter
+            inline.animator().frame = target
+            inline.animator().alphaValue = 1
+        }
+    }
+
+    private func closeInline() {
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = Motion.base
+            inline.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let s = self else { return }
+            s.inline.isHidden = true
+            s.inline.alphaValue = 1
+            s.inline.forgetMessage()
+            guard s.mode == 0 else { return }
+            s.scroll.isHidden = false
+            s.threatCard.isHidden = false
+        })
+        window?.makeFirstResponder(nil)
+    }
+
+    /// Les boutons du bas selon le contexte : on rédige, on envoie ; on lit
+    /// la boîte, on répond, supprime, analyse. Ce qui ne sert pas au mode
+    /// en cours n'est pas affiché — un « Envoyer » vert au-dessus de la
+    /// liste ne disait pas ce qu'il enverrait.
+    private func layoutActions() {
+        let W = bounds.width
+        let left = mode == 0 ? ["reply", "delete"] : ["send", "mail"]
+        let right = mode == 0 ? ["analyze", "refresh", "account"] : ["account"]
+        actionButtons.values.forEach { $0.isHidden = true }
+        var x: CGFloat = 0
+        for k in left {
+            guard let b = actionButtons[k] else { continue }
+            b.frame.origin = NSPoint(x: x, y: 4)
+            b.isHidden = false
+            x += b.frame.width + 8
+        }
+        x = W
+        for k in right.reversed() {
+            guard let b = actionButtons[k] else { continue }
+            x -= b.frame.width
+            b.frame.origin = NSPoint(x: x, y: 4)
+            b.isHidden = false
+            x -= 8
         }
     }
 
@@ -15890,37 +16008,86 @@ final class MailPanelView: NSView {
     /// effacé : le serveur le garde, et il se reprend depuis la corbeille.
     private func deleteSelected() {
         // En mode sélection, le bouton agit sur tout ce qui est coché.
-        if selecting && !checked.isEmpty { deleteChecked(); return }
+        if selecting && !checked.isEmpty { trash(Array(checked)); return }
         guard let m = selected else {
             statusLabel.stringValue = "Choisissez d'abord un message."
             return
         }
-        guard !m.uid.isEmpty, MailRouter.gmailReady else {
-            statusLabel.stringValue = "La suppression demande un compte relié — "
-                + "par Mail.app, BUD ne fait que lire."
+        trash([m.uid])
+    }
+
+    // ═══════════ Suppression sans attente ═══════════
+    //
+    //  Les messages quittent la liste au clic, et la commande IMAP part
+    //  en fond. Le serveur a le dernier mot : s'il refuse, ou si la
+    //  connexion tombe, ils reviennent à leur place et l'erreur réelle
+    //  s'affiche. Rien n'est annoncé comme supprimé avant sa réponse.
+
+    private func trash(_ uids: [String]) {
+        let ids = uids.filter { !$0.isEmpty }
+        guard !ids.isEmpty, MailRouter.gmailReady else {
+            statusLabel.stringValue = "La suppression demande un compte relié — par Mail.app, BUD ne fait que lire."
             return
         }
-        statusLabel.stringValue = "Mise à la corbeille…"
-        let uid = m.uid
+        let set = Set(ids)
+        // Ce qu'on retire, avec sa place, pour pouvoir le rendre.
+        let removed = lastMessages.enumerated().filter { set.contains($0.element.uid) }
+        hidden.formUnion(set)
+        deleting.formUnion(set)
+        checked.subtract(set)
+        if let m = inline.message, set.contains(m.uid) { closeInline() }
+        if let m = selected, set.contains(m.uid) { clearSelection() }
+        rebuildList(lastMessages.filter { !set.contains($0.uid) })
+        updateUnreadTile()
+        updateSelectionStatus()
+
+        let n = ids.count
+        statusLabel.stringValue = n == 1 ? "Mise à la corbeille…" : "Mise à la corbeille de \(n) messages…"
+        onMood?(.working, 30)
         DispatchQueue.global(qos: .userInitiated).async {
-            let err = MailRouter.trash([uid])
+            let err = MailRouter.trash(ids)
             DispatchQueue.main.async { [weak self] in
                 guard let s = self else { return }
-                if let err = err {
-                    s.statusLabel.stringValue = err
+                s.deleting.subtract(set)
+                if let e = err {
+                    // Le serveur n'a rien fait : tout revient, à sa place.
+                    s.hidden.subtract(set)
+                    var list = s.lastMessages
+                    for (i, m) in removed.sorted(by: { $0.offset < $1.offset })
+                        where !list.contains(where: { $0.uid == m.uid }) {
+                        list.insert(m, at: min(i, list.count))
+                    }
+                    s.rebuildList(list)
+                    s.updateUnreadTile()
+                    s.statusLabel.stringValue = "✕ Échec : \(e)"
+                    s.onStatus?("✕ Échec de la suppression")
+                    s.onMood?(.sad, 4)
                 } else {
-                    s.statusLabel.stringValue = "Message mis à la corbeille."
-                    s.selected = nil
-                    s.replyBtn.enabledFlag = false
-                    s.deleteBtn.enabledFlag = false
-                    // Le message supprimé était peut-être celui qu'on
-                    // lisait : le panneau se referme plutôt que d'afficher
-                    // un message qui n'est plus là.
-                    s.reader?.window?.close()
-                    s.refresh()
+                    s.statusLabel.stringValue = n == 1 ? "Message mis à la corbeille."
+                                                       : "\(n) messages mis à la corbeille."
+                    s.onStatus?(n == 1 ? "1 message à la corbeille" : "\(n) messages à la corbeille")
+                    s.onMood?(.happy, 2.5)
+                    if s.selecting && s.checked.isEmpty { s.toggleSelecting() }
                 }
             }
         }
+    }
+
+    private func clearSelection() {
+        selected = nil
+        replyBtn?.enabledFlag = false
+        deleteBtn?.enabledFlag = selecting && !checked.isEmpty
+        isolateBtn?.enabledFlag = false
+        threatTitle?.stringValue = "Sélectionnez un message pour voir son analyse."
+        threatTitle?.textColor = TH.dim(0.72)
+        threatBody?.stringValue = ""
+    }
+
+    /// Les non-lus du serveur, moins ceux qu'on vient de retirer.
+    private func updateUnreadTile() {
+        let gone = lastMessagesAll.filter { hidden.contains($0.uid) && $0.unread }.count
+        let n = max(0, serverUnread - gone)
+        unreadTile.set("\(n)", hint: n == 0 ? "boîte à jour" : "à lire")
     }
 
     // ── Sélection d'un message ──
@@ -15963,39 +16130,6 @@ final class MailPanelView: NSView {
             : (n == 1 ? "1 message sélectionné." : "\(n) messages sélectionnés.")
     }
 
-    /// Supprime tout ce qui est coché, en une seule commande IMAP.
-    private func deleteChecked() {
-        let uids = Array(checked)
-        guard !uids.isEmpty else { return }
-        let a = NSAlert()
-        a.messageText = uids.count == 1
-            ? "Mettre ce message à la corbeille ?"
-            : "Mettre \(uids.count) messages à la corbeille ?"
-        a.informativeText = "Ils partent dans la corbeille du compte, d'où vous pouvez les reprendre."
-        a.addButton(withTitle: "Mettre à la corbeille")
-        a.addButton(withTitle: "Annuler")
-        a.alertStyle = .warning
-        guard a.runModal() == .alertFirstButtonReturn else { return }
-
-        statusLabel.stringValue = "Mise à la corbeille de \(uids.count) message(s)…"
-        DispatchQueue.global(qos: .userInitiated).async {
-            let err = MailRouter.trash(uids)
-            DispatchQueue.main.async { [weak self] in
-                guard let s = self else { return }
-                if let err = err {
-                    s.statusLabel.stringValue = err
-                } else {
-                    s.checked.removeAll()
-                    s.selecting = false
-                    s.selectBtn.selected = false
-                    s.selectBtn.title = "Sélection"
-                    s.statusLabel.stringValue = "\(uids.count) message(s) à la corbeille."
-                    s.refresh()
-                }
-            }
-        }
-    }
-
     /// Un balayage est vite fait, et parfois fait sans le vouloir : la
     /// suppression demande donc confirmation, alors que « Répondre » part
     /// directement — répondre ne détruit rien.
@@ -16017,7 +16151,7 @@ final class MailPanelView: NSView {
         isolateBtn.enabledFlag = !m.uid.isEmpty && MailRouter.gmailReady
         for r in rows { (r as? MailRow)?.selected = (r as? MailRow)?.message.uid == m.uid }
 
-        if mode == 0 { threatCard.isHidden = false }
+        if mode == 0 && (inline?.isHidden ?? true) { threatCard.isHidden = false }
         let lvl = m.threat.level
         threatTitle.stringValue = "\(lvl.label) · \(m.shortSender) · \(m.address)"
         threatTitle.textColor = lvl == .clean ? TH.dim(0.72) : lvl.color
@@ -16057,8 +16191,7 @@ final class MailPanelView: NSView {
         let subj = m.subject.trimmingCharacters(in: .whitespaces)
         subjectField.stringValue = subj.lowercased().hasPrefix("re:") ? subj : "Re: \(subj)"
 
-        let quoted = m.snippet
-            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        let quoted = m.readableBody
             .split(separator: "\n", omittingEmptySubsequences: false)
             .prefix(18)
             .map { "> " + $0.trimmingCharacters(in: .whitespaces) }
@@ -16085,16 +16218,22 @@ final class MailPanelView: NSView {
 
         statusLabel.stringValue = "Déplacement en cours…"
         let uid = m.uid
+        onMood?(.working, 30)
         DispatchQueue.global(qos: .userInitiated).async {
             let err = MailRouter.quarantine([uid])
             DispatchQueue.main.async { [weak self] in
                 guard let s = self else { return }
                 if let e = err {
-                    s.statusLabel.stringValue = e
+                    s.statusLabel.stringValue = "✕ Échec : \(e)"
+                    s.onMood?(.sad, 4)
                 } else {
                     s.statusLabel.stringValue = "Message isolé dans les indésirables."
                     s.onStatus?("Message isolé")
-                    s.selected = nil
+                    s.onMood?(.happy, 2.5)
+                    if s.inline.message?.uid == uid { s.closeInline() }
+                    s.hidden.insert(uid)
+                    s.clearSelection()
+                    s.rebuildList(s.lastMessages.filter { $0.uid != uid })
                     s.refresh()
                 }
             }
@@ -16304,6 +16443,9 @@ final class MailPanelView: NSView {
     }
 
     func refresh() {
+        toBox?.applyTheme()
+        subjectBox?.applyTheme()
+        inline?.applyTheme()
         let installed = MailBridge.mailAppInstalled()
         let running = MailBridge.mailRunning()
         let gmail = MailRouter.gmailReady
@@ -16344,7 +16486,10 @@ final class MailPanelView: NSView {
         MailSync.shared.sync(force: forceFullSync) { [weak self] c, err in
             guard let s = self else { return }
             s.forceFullSync = false
-            if let e = err { s.statusLabel.stringValue = e }
+            if let e = err {
+                s.statusLabel.stringValue = s.userSync ? "✕ Échec : \(e)" : e
+                if s.userSync { s.userSync = false; s.onMood?(.sad, 3) }
+            }
             s.apply(c, pending: false)
         }
     }
@@ -16354,7 +16499,23 @@ final class MailPanelView: NSView {
     /// `pending` dit que cet état vient du cache et qu'une vérification est
     /// en cours : les tuiles le signalent, sans faire disparaître la liste.
     private func apply(_ c: MailSync.Cached, pending: Bool) {
-        let n = c.unread
+        lastMessagesAll = c.messages
+        serverUnread = c.unread
+        // Un message retiré ne revient pas avec un relevé : on l'oublie
+        // seulement quand le serveur ne le rend plus, et que sa suppression
+        // n'est plus en route.
+        if !pending {
+            let present = Set(c.messages.map { $0.uid })
+            hidden = hidden.filter { deleting.contains($0) || present.contains($0) }
+        }
+        let gone = c.messages.filter { hidden.contains($0.uid) && $0.unread }.count
+        let n = max(0, c.unread - gone)
+        var c = c
+        c.messages = c.messages.filter { !hidden.contains($0.uid) }
+        if !pending && userSync {
+            userSync = false
+            onMood?(.happy, 2)
+        }
         unreadTile.set("\(n)", hint: pending ? "vérification…"
                                             : (n == 0 ? "boîte à jour" : "à lire"))
         hero.set(subtitle: n <= 0 ? "Rien à lire pour l'instant · \(c.source)"
@@ -16458,7 +16619,7 @@ final class MailPanelView: NSView {
             threatTitle?.stringValue = "Sélectionnez un message pour voir son analyse."
             threatTitle?.textColor = TH.dim(0.72)
             threatBody?.stringValue = ""
-            threatCard?.isHidden = (mode != 0)
+            threatCard?.isHidden = (mode != 0) || !(inline?.isHidden ?? true)
         }
     }
 
@@ -16482,15 +16643,18 @@ final class MailPanelView: NSView {
         guard a.runModal() == .alertFirstButtonReturn else { return }
 
         statusLabel.stringValue = "Envoi en cours…"
+        onMood?(.working, 60)
         let from = fromAddress()
         let ref = replyRef
         DispatchQueue.global(qos: .userInitiated).async {
             let res = MailRouter.send(to: to, subject: subject, body: body,
                                       mailFrom: from, inReplyTo: ref)
             DispatchQueue.main.async { [weak self] in
-                self?.statusLabel.stringValue = res
-                self?.onStatus?(res)
-                if res.hasPrefix("Message envoyé") {
+                let ok = res.hasPrefix("Message envoyé")
+                self?.statusLabel.stringValue = ok ? res : "✕ Échec : \(res)"
+                self?.onStatus?(ok ? res : "✕ Échec de l'envoi")
+                self?.onMood?(ok ? .happy : .sad, ok ? 2.5 : 4)
+                if ok {
                     self?.toField.stringValue = ""
                     self?.subjectField.stringValue = ""
                     self?.bodyView.string = ""
@@ -16514,6 +16678,328 @@ final class MailPanelView: NSView {
     }
 }
 EOF_BUDMAIL_SWIFT
+
+cat << 'EOF_BUDMAILINLINE_SWIFT' > "$SRC_DIR/BudMailInline.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  La lecture dans l'onglet Courrier
+//
+//  Le message s'ouvre à la place de la liste, dans le même
+//  panneau : pas de fenêtre à part qui se perd derrière BUD.
+//  Trois états :
+//
+//    • déplié    il prend la place de la liste et de la carte
+//                d'analyse ;
+//    • replié    il ne garde que son en-tête, à la place de la
+//                carte d'analyse, et la liste revient au-dessus ;
+//    • fermé     la boîte comme avant.
+//
+//  Échap ferme, le chevron replie. Tout ce qu'il montre est le
+//  message réel : sa version complète vient du cache ou du
+//  serveur, et faute de mieux, le texte déjà connu.
+// ═══════════════════════════════════════════════════════════
+
+final class MailInlineReader: NSView {
+
+    static let headerHeight: CGFloat = 58
+
+    private(set) var message: MailMessage?
+    private(set) var collapsed = false
+
+    var onClose: (() -> Void)?
+    var onCollapse: ((Bool) -> Void)?
+    var onIsolate: ((MailMessage) -> Void)?
+    var onStatus: ((String) -> Void)?
+
+    private let disc = InitialsDisc(frame: NSRect(x: 0, y: 0, width: 36, height: 36))
+    private let sender = NSTextField(labelWithString: "")
+    private let meta = NSTextField(labelWithString: "")
+    private let body = MailBodyView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+    private let attach = NSView()
+    private var buttons: [GlassButton] = []
+    private var imagesBtn: GlassButton!
+    private var unsubBtn: GlassButton!
+    private var isolateBtn: GlassButton!
+    private var foldBtn: GlassButton!
+    private var closeBtn: GlassButton!
+
+    private var shown: MailContent?
+    private var imagesBlocked = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = Radius.l
+        layer?.masksToBounds = true
+        layer?.borderWidth = 0.8
+
+        addSubview(disc)
+        sender.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+        sender.lineBreakMode = .byTruncatingTail
+        meta.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        meta.lineBreakMode = .byTruncatingTail
+        addSubview(sender)
+        addSubview(meta)
+
+        func pill(_ title: String, _ icon: String, tip: String) -> GlassButton {
+            let b = GlassButton(frame: NSRect(x: 0, y: 0, width: 30, height: 28), title: title, icon: icon, compact: true)
+            b.frame.size.width = title.isEmpty ? 30 : b.idealWidth()
+            b.toolTip = tip
+            addSubview(b)
+            return b
+        }
+        imagesBtn = pill("Images", "photo", tip: "Charger les images distantes de ce message signalé — l'expéditeur saura que vous l'avez ouvert.")
+        imagesBtn.onClick = { [weak self] _ in self?.render(remote: true) }
+        unsubBtn = pill("Se désabonner", "bell.slash", tip: "Ouvre la page de désabonnement déclarée par l'expéditeur.")
+        isolateBtn = pill("Isoler", "shield.lefthalf.filled", tip: "Déplacer ce message dans les indésirables.")
+        isolateBtn.destructive = true
+        isolateBtn.onClick = { [weak self] _ in
+            guard let s = self, let m = s.message else { return }
+            s.onIsolate?(m)
+        }
+        foldBtn = pill("", "chevron.down", tip: "Replier / déplier le message")
+        foldBtn.onClick = { [weak self] _ in self?.setCollapsed(!(self?.collapsed ?? false)) }
+        closeBtn = pill("", "xmark", tip: "Fermer (Échap)")
+        closeBtn.onClick = { [weak self] _ in self?.onClose?() }
+
+        addSubview(attach)
+        body.confirmLink = { [weak self] u in self?.confirmOpen(u) ?? false }
+        addSubview(body)
+        applyTheme()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    // ── Clavier ──
+
+    override var acceptsFirstResponder: Bool { true }
+    override func keyDown(with e: NSEvent) {
+        if e.keyCode == 53 { onClose?(); return }   // Échap
+        super.keyDown(with: e)
+    }
+
+    // ── Apparence ──
+
+    func applyTheme() {
+        layer?.backgroundColor = TH.fill(0.07).cgColor
+        layer?.borderColor = TH.fill(0.12).cgColor
+        sender.textColor = TH.text
+        meta.textColor = TH.dim(0.55)
+    }
+
+    override func layout() {
+        super.layout()
+        let W = bounds.width, H = bounds.height
+        let hh = MailInlineReader.headerHeight
+        disc.frame = NSRect(x: 12, y: H - hh / 2 - 18, width: 36, height: 36)
+
+        // Les boutons de droite, de droite à gauche ; les absents ne prennent
+        // pas de place.
+        var x = W - 10
+        for b in [closeBtn!, foldBtn!, isolateBtn!, unsubBtn!, imagesBtn!] where !b.isHidden {
+            x -= b.frame.width
+            b.frame.origin = NSPoint(x: x, y: H - hh / 2 - 14)
+            x -= 6
+        }
+        let textW = max(80, x - 58 - 6)
+        sender.frame = NSRect(x: 58, y: H - 29, width: textW, height: 18)
+        meta.frame = NSRect(x: 58, y: H - 47, width: textW, height: 15)
+
+        let hasAttach = !attach.subviews.isEmpty && !collapsed
+        attach.isHidden = !hasAttach
+        attach.frame = NSRect(x: 12, y: H - hh - 32, width: W - 24, height: 28)
+        let top = H - hh - (hasAttach ? 36 : 2)
+        body.isHidden = collapsed
+        body.frame = NSRect(x: 8, y: 8, width: W - 16, height: max(40, top - 8))
+    }
+
+    // ── Contenu ──
+
+    func show(_ m: MailMessage) {
+        message = m
+        disc.message = m
+        sender.stringValue = m.shortSender.isEmpty ? "(expéditeur inconnu)" : m.shortSender
+        var line = m.subject.isEmpty ? "(sans objet)" : m.subject
+        line += "  ·  " + m.shortDate
+        let lvl = m.threat.level
+        if lvl != .clean { line += "  ·  " + lvl.label }
+        meta.stringValue = line
+        meta.textColor = lvl == .clean ? TH.dim(0.55) : lvl.color
+        toolTip = "\(m.shortSender) <\(m.address)>\n\(m.subject)"
+
+        let link = unsubscribeLink(m)
+        unsubBtn.isHidden = link == nil || lvl != .clean
+        unsubBtn.onClick = { [weak self] _ in
+            guard let u = link else { return }
+            NSWorkspace.shared.open(u)
+            self?.onStatus?("Page de désabonnement ouverte dans le navigateur.")
+        }
+        isolateBtn.isHidden = m.uid.isEmpty || !MailRouter.gmailReady
+        buildAttachments(m)
+        applyTheme()
+
+        if let c = MailContentCache.shared.get(m.uid) {
+            setContent(c)
+        } else {
+            shown = nil
+            imagesBlocked = false
+            imagesBtn.isHidden = true
+            setText(m.readableBody.isEmpty ? "Chargement du message…" : m.readableBody)
+        }
+        needsLayout = true
+    }
+
+    func setText(_ s: String) { body.showText(s) }
+
+    /// Oublie le message affiché (le panneau a été fermé).
+    func forgetMessage() {
+        message = nil
+        shown = nil
+        body.showText("")
+    }
+
+    func setContent(_ c: MailContent) {
+        shown = c
+        render(remote: (message?.threat.level ?? .clean) == .clean)
+    }
+
+    private func render(remote: Bool) {
+        guard let c = shown else { return }
+        let p = MailRenderer.page(c, dark: TH.dark, remote: remote)
+        body.show(html: p.html, paperWhite: p.isHTML)
+        imagesBlocked = p.hasRemote && !remote
+        imagesBtn.isHidden = !imagesBlocked
+        if imagesBlocked { onStatus?("Images distantes bloquées : message signalé.") }
+        needsLayout = true
+    }
+
+    func setCollapsed(_ c: Bool) {
+        guard collapsed != c else { return }
+        collapsed = c
+        foldBtn.iconName = c ? "chevron.up" : "chevron.down"
+        onCollapse?(c)
+        needsLayout = true
+    }
+
+    // ── Pièces jointes ──
+
+    private func buildAttachments(_ m: MailMessage) {
+        attach.subviews.forEach { $0.removeFromSuperview() }
+        var x: CGFloat = 0
+        for p in m.parts.filter({ $0.isAttachment }).prefix(6) {
+            let label = p.readableSize.isEmpty ? p.name : "\(p.name)  ·  \(p.readableSize)"
+            let b = GlassButton(frame: NSRect(x: x, y: 0, width: 100, height: 28), title: label, icon: p.icon, compact: true)
+            b.frame.size.width = min(240, b.idealWidth())
+            guard x + b.frame.width <= max(200, bounds.width - 24) else { break }
+            let part = p, uid = m.uid
+            b.onClick = { [weak self] _ in self?.openAttachment(part, uid: uid) }
+            attach.addSubview(b)
+            x += b.frame.width + 8
+        }
+    }
+
+    /// Rapatrie la pièce jointe dans un dossier temporaire à nous et l'ouvre
+    /// avec l'application du système.
+    private func openAttachment(_ part: MailPart, uid: String) {
+        guard MailRouter.gmailReady else {
+            onStatus?("L'ouverture des pièces jointes demande un compte relié.")
+            return
+        }
+        onStatus?("Téléchargement de « \(part.name) »…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = MailRouter.attachment(uid: uid, part: part)
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self else { return }
+                guard let d = data, !d.isEmpty else {
+                    s.onStatus?("✕ « \(part.name) » n'a pas pu être rapatriée.")
+                    return
+                }
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("BUD-pieces-jointes", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                // Seulement le dernier composant du nom : il vient du message.
+                let safe = (part.name as NSString).lastPathComponent
+                let url = dir.appendingPathComponent(safe.isEmpty ? "piece-jointe" : safe)
+                do {
+                    try d.write(to: url, options: .atomic)
+                    s.onStatus?("\(formatBytes(Int64(d.count))) · ouverte dans l'application du système.")
+                    NSWorkspace.shared.open(url)
+                } catch {
+                    s.onStatus?("✕ Écriture impossible : \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    // ── Liens ──
+
+    /// Seulement `https` : un `mailto:` écrirait au nom de l'utilisateur.
+    private func unsubscribeLink(_ m: MailMessage) -> URL? {
+        guard !m.bulkHeaders.isEmpty,
+              let re = try? NSRegularExpression(pattern: "<(https://[^>]+)>") else { return nil }
+        let r = NSRange(m.bulkHeaders.startIndex..., in: m.bulkHeaders)
+        guard let match = re.firstMatch(in: m.bulkHeaders, range: r),
+              let rr = Range(match.range(at: 1), in: m.bulkHeaders) else { return nil }
+        return URL(string: String(m.bulkHeaders[rr]))
+    }
+
+    private func confirmOpen(_ u: URL) -> Bool {
+        guard let m = message, m.threat.level != .clean else { return true }
+        let a = NSAlert()
+        a.messageText = "Ouvrir ce lien d'un message signalé ?"
+        a.informativeText = "\(u.host ?? u.absoluteString)\n\nCe message est classé « \(m.threat.level.label) ». N'y saisissez ni mot de passe ni coordonnées bancaires."
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Annuler")
+        a.addButton(withTitle: "Ouvrir")
+        return a.runModal() == .alertSecondButtonReturn
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Champ en pilule
+// ═══════════════════════════════════════════════════════════
+
+/// Un champ de saisie en capsule, icône à gauche, sans le cadre gris
+/// d'AppKit. Le champ lui-même reste un NSTextField ordinaire : copier,
+/// coller, remplissage automatique et tabulation se comportent comme partout.
+final class PillField: NSView {
+    let field = NSTextField(frame: .zero)
+    private let icon = NSImageView(frame: .zero)
+
+    init(frame: NSRect, placeholder: String, symbol: String) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = frame.height / 2
+        layer?.borderWidth = 0.8
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        icon.frame = NSRect(x: 14, y: (frame.height - 16) / 2, width: 16, height: 16)
+        addSubview(icon)
+        field.frame = NSRect(x: 38, y: (frame.height - 20) / 2, width: frame.width - 52, height: 20)
+        field.autoresizingMask = [.width]
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 13)
+        field.placeholderString = placeholder
+        field.cell?.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        addSubview(field)
+        applyTheme()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func applyTheme() {
+        layer?.backgroundColor = TH.fill(0.07).cgColor
+        layer?.borderColor = TH.fill(0.14).cgColor
+        icon.contentTintColor = TH.dim(0.5)
+        field.textColor = TH.text
+    }
+
+    override func mouseDown(with e: NSEvent) { window?.makeFirstResponder(field) }
+}
+EOF_BUDMAILINLINE_SWIFT
 
 cat << 'EOF_BUDMAILREADER_SWIFT' > "$SRC_DIR/BudMailReader.swift"
 import Cocoa

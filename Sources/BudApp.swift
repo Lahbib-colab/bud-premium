@@ -779,6 +779,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             self?.mood(understood ? .speaking : .confused, understood ? 2.2 : 3.2)
         }
         mailPanel.onStatus = { [weak self] msg in self?.setStatus(msg) }
+        // Les opérations réseau réelles du courrier : BUDs au travail pendant,
+        // puis content ou déçu selon la réponse du serveur — sur le bureau
+        // comme dans le Flux.
+        mailPanel.onMood = { [weak self] e, hold in
+            guard let s = self else { return }
+            s.mood(e.mood, hold)
+            s.flowPanel?.show(e, hold: hold)
+        }
         mailPanel.onDanger = { [weak self] n in
             // La colère est réservée à ça : un message dangereux arrivé
             // dans la boîte. Si elle servait aussi pour un relevé qui
