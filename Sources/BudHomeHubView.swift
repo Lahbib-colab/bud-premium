@@ -120,9 +120,10 @@ class HomeTileBase: NSView {
         drawSymbol(icon, center: NSPoint(x: disc.midX, y: disc.midY), size: 11, weight: .semibold, color: .white)
         drawString(device.name, in: NSRect(x: 44, y: b.maxY - 26, width: b.width - 52, height: 16),
                    size: 12, weight: .semibold, color: TH.text)
-        drawString(device.room + (device.reachable ? "" : " · injoignable"),
+        let sub = device.stale ? " · ✕ échec, dernière valeur" : (device.reachable ? "" : " · non connecté")
+        drawString(device.room + sub,
                    in: NSRect(x: 44, y: b.maxY - 40, width: b.width - 52, height: 13),
-                   size: 10, weight: .medium, color: device.reachable ? TH.dim(0.5) : dangerColor)
+                   size: 10, weight: .medium, color: device.reachable && !device.stale ? TH.dim(0.5) : dangerColor)
         if busy {
             drawString("Envoi…", in: NSRect(x: 12, y: 6, width: b.width - 24, height: 13),
                        size: 10, weight: .semibold, color: TH.accent)
@@ -613,6 +614,12 @@ final class HomeHubView: NSView {
     private var room = "Toutes"
     private var timer: Timer?
     private var sheet: BridgeSheet?
+    /// 0 Natif (la grille), 1 Homekits (le plan vu de dessus), 2 3D.
+    private var mode = UserDefaults.standard.integer(forKey: "bud.home.mode") {
+        didSet { UserDefaults.standard.set(mode, forKey: "bud.home.mode") }
+    }
+    private var volume: HouseVolumeView?
+    private var planButton: GlassButton!
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -627,6 +634,18 @@ final class HomeHubView: NSView {
         re.onClick = { _ in SmartHomeHub.shared.refresh() }
         addSubview(re)
 
+        let modes = SegmentedBar(frame: NSRect(x: 104, y: H - 36, width: 246, height: 28),
+                                 items: [.init(title: "Natif", icon: "square.grid.2x2"),
+                                         .init(title: "Homekits", icon: "map"),
+                                         .init(title: "3D", icon: "cube.transparent")],
+                                 selected: min(2, max(0, mode)))
+        modes.onSelect = { [weak self] i in self?.mode = i; self?.applyMode() }
+        addSubview(modes)
+        planButton = GlassButton(frame: NSRect(x: W - 206, y: H - 36, width: 30, height: 28),
+                                 title: "", icon: "square.and.arrow.down", compact: true)
+        planButton.onClick = { [weak self] b in self?.planMenu(b) }
+        addSubview(planButton)
+
         bridgesRow.frame = NSRect(x: 0, y: H - 74, width: W, height: 28)
         roomsRow.frame = NSRect(x: 0, y: H - 110, width: W, height: 28)
         scenesRow.frame = NSRect(x: 0, y: H - 146, width: W, height: 28)
@@ -639,9 +658,52 @@ final class HomeHubView: NSView {
         addSubview(scroll)
 
         SmartHomeHub.shared.onChange = { [weak self] in self?.rebuild() }
-        rebuild()
+        applyMode()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Natif garde la grille et ses filtres de pièces ; Homekits et 3D
+    /// montrent la maison, et la pièce se choisit en la touchant.
+    private func applyMode() {
+        let house = mode != 0
+        scroll.isHidden = house
+        roomsRow.isHidden = house
+        planButton.isHidden = !house
+        if house {
+            let v: HouseVolumeView
+            if let old = volume { v = old } else {
+                v = HouseVolumeView(frame: NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height - 120))
+                v.autoresizingMask = [.width, .height]
+                addSubview(v, positioned: .below, relativeTo: sheet)
+                volume = v
+            }
+            // Sans la rangée des pièces, les scènes remontent d'un cran.
+            scenesRow.frame.origin.y = bounds.height - 110
+            v.style = mode == 1 ? .plan2D : .scene3D
+            v.isHidden = false
+        } else {
+            scenesRow.frame.origin.y = bounds.height - 146
+            volume?.isHidden = true
+        }
+        planButton.toolTip = (volume?.hasImportedPlan ?? false) ? "Plan Ma maison importé — remplacer ou oublier"
+            : "Importer votre plan Ma maison (export JSON)"
+        rebuild()
+    }
+
+    private func planMenu(_ b: GlassButton) {
+        let m = NSMenu()
+        let imp = NSMenuItem(title: "Importer un plan Ma maison…", action: #selector(importPlan), keyEquivalent: "")
+        imp.target = self
+        m.addItem(imp)
+        if volume?.hasImportedPlan == true {
+            let f = NSMenuItem(title: "Revenir au plan automatique", action: #selector(forgetPlan), keyEquivalent: "")
+            f.target = self
+            m.addItem(f)
+        }
+        m.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: b)
+    }
+    @objc private func importPlan() { volume?.importPlan(); applyMode() }
+    @objc private func forgetPlan() { volume?.forgetPlan(); applyMode() }
 
     /// Relit en arrivant, puis toutes les deux minutes tant que le panneau
     /// est ouvert : les services en ligne comptent leurs requêtes.
@@ -721,6 +783,11 @@ final class HomeHubView: NSView {
                 hub.play(sc) { _, _ in }
             }
             b.toolTip = sc.steps.map { id, c in "\(hub.devices.first { $0.id == id }?.name ?? id) : \(c.label)" }.joined(separator: "\n")
+        }
+
+        if mode != 0 {
+            volume?.refresh()
+            return
         }
 
         // La grille.

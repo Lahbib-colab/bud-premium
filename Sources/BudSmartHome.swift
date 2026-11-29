@@ -143,6 +143,9 @@ struct HomeDevice {
     var isOpen: Bool? = nil
     var battery: Int? = nil
     var reachable = true
+    /// Le pont n'a pas répondu au dernier relevé : les valeurs sont les
+    /// dernières connues, et ne doivent pas être montrées comme actuelles.
+    var stale = false
     var outdoor = false
     var native: [String: String] = [:]
 }
@@ -1013,7 +1016,11 @@ final class SmartHomeHub {
                 DispatchQueue.main.async {
                     switch r {
                     case .success(let list): self?.raw[b.id] = list; self?.errors[b.id] = nil
-                    case .failure(let e): self?.errors[b.id] = e.message
+                    case .failure(let e):
+                        self?.errors[b.id] = e.message
+                        // On garde les appareils pour la mise en page, marqués
+                        // périmés : aucune vue ne les présente comme frais.
+                        self?.raw[b.id] = self?.raw[b.id]?.map { d in var d = d; d.stale = true; return d }
                     }
                     group.leave()
                 }

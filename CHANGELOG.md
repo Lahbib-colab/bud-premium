@@ -2,6 +2,30 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.3 — La maison en volume
+
+### Maison : trois façons de la voir
+
+Un sélecteur en tête du panneau : **Natif** (la grille de tuiles, inchangée), **Homekits** (le plan vu de dessus, à la manière du « Plan 2D » de Ma maison) et **3D**. Le choix est gardé d'une ouverture à l'autre.
+
+**La 3D, en SceneKit.** Sols de pièces, murs de verre fumé à liseré lumineux, socle sombre accordé au verre de BUD. Lumière ambiante bleutée et soleil doux, sans ombres portées. Orbite à inertie, zoom, angle vertical borné. La scène ne se redessine qu'au mouvement : immobile, elle ne coûte rien. SceneKit ne se charge qu'au premier passage en 3D.
+
+**Rien de simulé.** Tout ce qui bouge vient de `SmartHomeHub` :
+- un volet descend jusqu'à sa **vraie** position (animation de 0,9 s) ; position inconnue ou pont en échec, le tablier reste relevé et grisé ;
+- une prise vraiment allumée allume un halo chaud ;
+- le sol d'une pièce chauffe quand Netatmo dit qu'il chauffe, et rougit quand le pont de la pièce est en échec ;
+- un contact ouvert dessine un anneau orange.
+
+**Des pastilles comme dans Ma maison.** Verre sombre, icône de la pièce, nom, résumé et point d'état : « 19,4° → 20° », « 2 volets · 60 % », « Ouvert », « Prise allumée »… Seulement des valeurs remontées par les ponts : « ✕ Échec » (avec la raison au survol) quand le pont ne répond pas, « Non connecté » pour un appareil injoignable, « Aucun appareil » sinon. Elles suivent la caméra et s'écartent quand elles se chevauchent.
+
+**Toucher une pièce** (pastille, sol ou plan) ouvre un tiroir avec ses vraies tuiles — les mêmes qu'en Natif, donc les mêmes commandes, BUDs au travail puis content ou triste selon la réponse, et le Flux mis à jour.
+
+**Votre plan.** Bouton d'import : l'export JSON de Ma maison. BUD n'en garde que la géométrie — pièces, niveaux, hauteur des murs, fenêtres (celles marquées « volet » d'abord) — et ignore les appareils et états de l'export, qui sont simulés. Gardé dans `house-plan.json`. Sans plan, les pièces des ponts sont rangées sur une grille, et l'écran le dit. Les appareils sont placés par le nom de leur pièce ; ceux qui ne trouvent pas la leur sont comptés « hors plan ». Plusieurs niveaux : un sélecteur RDC / Étage.
+
+### Corrigé
+
+Un pont qui ne répond pas ne laisse plus ses dernières valeurs passer pour actuelles : les tuiles affichent « ✕ échec, dernière valeur » en rouge.
+
 ## 26.2 — Météo en bento, Maison en direct
 
 *La 26.1 contenait déjà tout ceci, publiée sans ses notes ; la 26.2 les ajoute et cale le ciel au premier affichage.*

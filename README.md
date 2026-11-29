@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.3** | **La maison en volume** : dans Maison, un sélecteur *Natif · Homekits · 3D*. Plan vu de dessus ou scène SceneKit (murs de verre, orbite, zoom) où les volets descendent à leur vraie position, les prises allumées font un halo et le sol chauffe avec Netatmo ; pastilles d'état à la Ma maison, « ✕ Échec » ou « Non connecté » sans valeur inventée ; import du plan Ma maison (géométrie seule). |
 | **26.1 – 26.2** | **Météo en bento** : grande carte au ciel en calques Core Animation, courbe des 24 h, cinq jours, vent, humidité, UV ; villes choisies dans des suggestions. **Maison multi-ponts, sans Raccourcis** : Somfy TaHoma en local, Aqara (Chine ou Europe), caméra G3 en RTSP, chauffage Netatmo ; tuiles par pièce, scènes multi-ponts. |
 | **26.0** | **Agents 100 % réels** : plus de démo ni de données d'exemple. Nouvel agent **Fichiers, PDF & OCR** (Vision, PDFKit, ImageIO), fichiers glissés sur le Flux ou le chat. Rangement réel du Bureau, liens raccourcis déroulés, VirusTotal en option. |
 | **25.6 – 25.9** | **Mise à jour intégrée** de bout en bout : bannière de verre dans la barre latérale, progression détaillée, paquet vérifié avant tout remplacement, mot de passe demandé si le dossier est protégé, retour automatique à l'ancienne version si la nouvelle ne démarre pas. |
@@ -417,6 +418,15 @@ Les données viennent d'**Open-Meteo**, gratuit et sans clé pour un usage perso
 En haut du panneau, une pastille par pont : verte quand il répond, **rouge avec la vraie raison** sinon — jeton refusé, box introuvable sur le réseau, signature refusée, quota atteint. Puis les **pièces en filtres** (celles des ponts ; clic droit sur une tuile pour en changer), et les **scènes multi-ponts**, composées de ce qui est réellement installé : *Départ* ferme les volets et passe le chauffage en *Absent*, *Retour* fait l'inverse, *Nuit* ferme les volets, *Hors-gel* protège la maison.
 
 Les **tuiles** sont spécialisées : volet (ouverture en grand, curseur, ↑ My ↓), chauffage (mesure en grand, consigne − / +, mode, flamme quand il chauffe), caméra (image du flux, ouverture du flux), capteur (température, humidité, batterie, « Dehors »), contact, prise (interrupteur). Chaque commande affiche la vraie réponse — « commande acceptée par la box », « consigne 20,5° acceptée », ou la raison du refus — puis l'état est relu. BUDs passe au travail pendant, content ou déçu ensuite.
+
+**Trois vues** — un sélecteur en tête du panneau, gardé d'une ouverture à l'autre :
+- **Natif** : la grille de tuiles ci-dessus ;
+- **Homekits** : le plan vu de dessus, comme le « Plan 2D » de Ma maison, chaque volet en barre remplie de sa part fermée ;
+- **3D** : la maison en SceneKit — sols, murs de verre fumé à liseré lumineux, lumière douce sans ombres. On la fait tourner et on zoome ; immobile, elle ne se redessine pas.
+
+En 3D, ce qui bouge est réel : chaque volet descend jusqu'à sa position relue sur la box, une prise allumée allume un halo, le sol chauffe quand Netatmo chauffe et rougit quand le pont de la pièce est en échec, un contact ouvert dessine un anneau. Au-dessus de chaque pièce, une **pastille** à la manière de Ma maison — « 19,4° → 20° », « 2 volets · 60 % », « Ouvert » — ou « ✕ Échec » avec la raison au survol, « Non connecté », « Aucun appareil ». Toucher une pièce ouvre ses vraies tuiles dans un tiroir : mêmes commandes, même réponse réelle, même BUDs.
+
+**Le plan** s'importe depuis l'export JSON de Ma maison (bouton ⤓ à côté du sélecteur). BUD n'en garde que la géométrie — pièces, niveaux, hauteur des murs, fenêtres — et ignore ses appareils et états, simulés. Sans plan, les pièces des ponts sont rangées sur une grille, et l'écran le dit. Un appareil est placé par le nom de sa pièce ; donnez-lui le même nom que dans le plan (clic droit sur sa tuile en Natif).
 
 **Au chat et à la voix** : « ferme les volets du salon », « volets à 40 », « chauffage à 20 », « mode absent », « départ », « allume la prise du bureau ».
 
