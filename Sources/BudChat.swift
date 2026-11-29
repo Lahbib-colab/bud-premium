@@ -759,7 +759,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         pill = ToolPillView(frame: NSRect(x: 0, y: 62, width: pw, height: 32))
         pill.onClick = { [weak self] in self?.toggleToolMenu() }
         addSubview(pill)
-        registerForDraggedTypes([.fileURL])
+        // Le dépôt de fichiers passe par la zone unique de BUD (DropHost).
 
         // Suggestions rapides
         var x: CGFloat = pw + 8

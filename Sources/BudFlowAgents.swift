@@ -262,7 +262,8 @@ final class CleanupAgent: BudAgent {
                    note: "Fichiers non ouverts depuis 30 jours, proposés au rangement dans Documents."),
         FlowSource(id: "apps", title: "Applications", icon: "square.grid.2x2.fill",
                    tint: NSColor(calibratedRed: 0.74, green: 0.52, blue: 1.00, alpha: 1),
-                   note: "Date de dernier usage selon Spotlight. Apps d'Apple et apps ouvertes exclues.")
+                   note: "Date de dernier usage selon Spotlight. Apps d'Apple et apps ouvertes exclues."),
+        FlowSource.dropped
     ]
 
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {

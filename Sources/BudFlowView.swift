@@ -759,7 +759,7 @@ final class FlowPanelView: NSView {
 
         let pick = GlassButton(frame: NSRect(x: W - 254, y: H - 36, width: 132, height: 28),
                                title: "Fichiers…", icon: "tray.and.arrow.down.fill", compact: true)
-        pick.toolTip = "Choisir des PDF ou des images pour l'agent Fichiers — ou glissez-les sur le Flux."
+        pick.toolTip = "Choisir des PDF ou des images pour l'agent Fichiers — ou glissez-les sur BUD."
         pick.onClick = { [weak self] _ in
             if FileToolkitAgent.shared.choose() { self?.select(.agent(FileToolkitAgent.shared.id)) }
         }
@@ -790,7 +790,8 @@ final class FlowPanelView: NSView {
         }
         canvas.onRun = { id in BudAgentManager.shared.run(id) }
 
-        registerForDraggedTypes([.fileURL])
+        // Le dépôt de fichiers passe par la zone unique de BUD (DropHost),
+        // qui propose « Vers le Flux » parmi ses actions.
         dropGlow.frame = bounds
         dropGlow.autoresizingMask = [.width, .height]
         dropGlow.isHidden = true
@@ -1020,6 +1021,12 @@ final class FlowPanelView: NSView {
         }
         scroll.documentView = doc
         inspector.addSubview(scroll)
+    }
+
+    /// Montre un agent dans l'inspecteur : après un dépôt « Vers le Flux ».
+    func focus(agent id: String) {
+        refresh()
+        select(.agent(id))
     }
 
     private func select(_ s: FlowCanvasView.Selection) {

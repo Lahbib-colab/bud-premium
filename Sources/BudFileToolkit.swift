@@ -50,6 +50,14 @@ enum FileOp: String {
     }
 }
 
+extension FlowSource {
+    /// Les fichiers glissés sur BUD : une seule zone de dépôt, qui alimente
+    /// le rangement comme les outils PDF.
+    static let dropped = FlowSource(id: "dropped", title: "Fichiers déposés", icon: "tray.and.arrow.down.fill",
+                                    tint: NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.30, alpha: 1),
+                                    note: "Les fichiers glissés sur BUD, ou choisis. Lus et traités sur place, jamais envoyés.")
+}
+
 final class FileToolkitAgent: BudAgent {
     static let shared = FileToolkitAgent()
 
@@ -58,11 +66,7 @@ final class FileToolkitAgent: BudAgent {
     let summary = "Texte des images et des scans, fusion et compression de PDF, compression d'images. Tout en local."
     let icon = "doc.text.magnifyingglass"
     var tint: NSColor { NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.30, alpha: 1) }
-    let sources = [
-        FlowSource(id: "dropped", title: "Fichiers déposés", icon: "tray.and.arrow.down.fill",
-                   tint: NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.30, alpha: 1),
-                   note: "Les fichiers glissés sur le Flux ou le chat, ou choisis. Lus sur place, jamais envoyés.")
-    ]
+    let sources = [FlowSource.dropped]
 
     /// Les fichiers reçus, dans l'ordre — l'ordre d'une fusion.
     private(set) var files: [URL] = []
@@ -86,7 +90,7 @@ final class FileToolkitAgent: BudAgent {
     }
 
     var inputSummary: String? {
-        guard !files.isEmpty else { return "Aucun fichier : glissez-en sur le Flux ou le chat, ou choisissez-les." }
+        guard !files.isEmpty else { return "Aucun fichier : glissez-en sur BUD, ou choisissez-les." }
         let names = files.prefix(3).map { $0.lastPathComponent }.joined(separator: ", ")
         return "\(files.count) fichier\(files.count > 1 ? "s" : "") : \(names)\(files.count > 3 ? "…" : "")"
     }

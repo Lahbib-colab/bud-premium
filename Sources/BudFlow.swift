@@ -319,8 +319,20 @@ final class BudAgentManager {
 
     // ── Exécution ──
 
-    func run(_ id: String) {
-        guard let a = agent(id), state(id).status != .running else { return }
+    func run(_ id: String, then: ((AgentResult) -> Void)? = nil) {
+        guard let a = agent(id) else { return }
+        runTask(id, title: a.name, then: then) { ctx, done in a.run(ctx, done: done) }
+    }
+
+    /// Fait tourner un travail réel sous le nœud d'un agent : le nœud passe
+    /// « En cours », BUDs au travail, puis le résultat réel s'affiche et
+    /// règle l'expression. C'est ce que fait `run`, pour un travail qui n'est
+    /// pas l'analyse habituelle de l'agent — ranger des fichiers déposés
+    /// sous « Nettoyage & Rangement », par exemple.
+    func runTask(_ id: String, title: String, then: ((AgentResult) -> Void)? = nil,
+                 _ work: @escaping (AgentContext, @escaping (AgentResult) -> Void) -> Void) {
+        guard agent(id) != nil, state(id).status != .running else { return }
+        let a = (name: title, id: id)
         var st = state(id)
         st.status = .running
         st.line = "Démarrage…"
@@ -341,9 +353,12 @@ final class BudAgentManager {
         }
         contexts[id] = ctx
         let finish: (AgentResult) -> Void = { [weak self] r in
-            DispatchQueue.main.async { self?.finish(id, r, ctx: ctx) }
+            DispatchQueue.main.async {
+                self?.finish(id, r, ctx: ctx)
+                then?(r)
+            }
         }
-        a.run(ctx, done: finish)
+        work(ctx, finish)
     }
 
     func cancel(_ id: String) {

@@ -2,6 +2,20 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.8 — Un seul dépôt, cinq actions
+
+### BUD ne se replie plus quand on saisit un fichier
+Un clic hors de BUD refermait le panneau ouvert — y compris le clic qui, dans le Finder, commence le glisser d'un fichier. Impossible donc de déposer sur le Flux. Désormais BUD suit ce clic : relâché aussitôt, c'est un clic et il se replie ; bouton tenu avec des fichiers dans le presse-papiers de glisser, c'est un glisser, et BUD reste ouvert jusqu'au dépôt.
+
+### Une zone de dépôt, partout
+Glisser des fichiers sur BUD — replié, en aperçu, ou ouvert sur n'importe quel onglet — fait apparaître cinq tuiles : **Ranger**, **Texte (OCR)**, **Fusionner**, **Compresser**, **Vers le Flux**. On lâche sur celle qu'on veut. Lâcher ailleurs applique l'**action par défaut**, réglée dans l'onglet Rangement et signalée par « ★ par défaut ». Une tuile qui ne s'applique pas est grisée avec sa raison (« PDF ou images », « 2 PDF minimum ») ; si l'action par défaut ne s'applique pas, le rangement prend le relais et la barre d'état le dit. Le Flux et le chat ne reçoivent plus de dépôt chacun de leur côté : c'est la même zone pour tout. « Fichiers… » et « Choisir… » restent pour choisir des fichiers à la main.
+
+### Réel, et visible dans le Flux
+- **Ranger** déplace vraiment les fichiers dans le dossier de rangement, hors du fil principal, sous le nœud **Nettoyage & Rangement** du Flux (« En cours », avancement fichier par fichier). Résultat : ✓ et BUDs content ; échecs partiels en « Alerte » ; aucun fichier déplacé, « ✕ » avec la vraie raison (permission refusée, disque…) et BUDs déçu. Les cartes du résultat donnent le compte par catégorie et le premier échec.
+- **OCR, Fusionner, Compresser** passent par l'agent **Fichiers, PDF & OCR** : nœud en cours, BUDs au travail, puis le vrai résultat ; le fichier produit est montré dans le Finder.
+- **Vers le Flux** confie les fichiers à l'agent et ouvre le Flux sur lui, pour choisir l'opération sur place.
+- La source **Fichiers déposés** alimente désormais les deux agents.
+
 ## 26.7 — Le courrier se lit sur place
 
 ### Lecture intégrée

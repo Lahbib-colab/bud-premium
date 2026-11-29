@@ -120,6 +120,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var lastCoucouHour = Calendar.current.component(.hour, from: Date())
     private var holdUntil = Date.distantPast
     private var dragging = false
+    /// Les tuiles d'action, le temps d'un glisser.
+    private let dropTargets = DropTargetsView(frame: .zero)
+    /// Un clic hors de BUD, en attente : clic simple, ou début d'un glisser ?
+    private var outsidePressToken = 0
     private var lowDiskAlerted = false
     fileprivate var pendingAgents = 0
     private var frontRequest: AgentRequest?
@@ -299,9 +303,12 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         host = DropHost(frame: NSRect(origin: .zero, size: sizeCollapsed))
         host.autoresizingMask = [.width, .height]
-        host.onEnter = { [weak self] in self?.dragEnter() }
+        host.onEnter = { [weak self] urls in self?.dragEnter(urls) }
+        host.onMove = { [weak self] p in self?.dragMove(p) }
         host.onExit = { [weak self] in self?.dragExit() }
-        host.onDrop = { [weak self] urls in self?.handleDrop(urls) }
+        host.onDrop = { [weak self] urls, p in self?.handleDrop(urls, at: p) }
+        dropTargets.isHidden = true
+        dropTargets.autoresizingMask = [.width, .height]
         panel.contentView = host
 
         backdrop = Backdrop(frame: NSRect(origin: .zero, size: sizeCollapsed))
@@ -1106,7 +1113,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func buildSorting(_ p: NSView) {
         let W = p.bounds.width, H = p.bounds.height
-        sortHero = addHero(p, "Rangement", "Déposez des fichiers sur le notch, je les classe.")
+        sortHero = addHero(p, "Rangement", "Glissez des fichiers sur BUD : lâchez sur Ranger, OCR, Fusionner, Compresser ou Flux.")
 
         mkSection(p, H - 116, W, "Dossier de destination")
         sortPathLabel = mkLabel("", NSRect(x: 2, y: H - 142, width: W - 250, height: 18), 12.5, .semibold)
@@ -1135,15 +1142,30 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         sortStatsLabel = mkLabel("", NSRect(x: 2, y: H - 228, width: W, height: 16), 11, .medium, alpha: 0.5)
         p.addSubview(sortStatsLabel)
 
-        mkSection(p, H - 256, W, "Journal")
-        for i in 0..<6 {
-            let l = mkLabel("", NSRect(x: 2, y: H - 282 - CGFloat(i) * 23, width: W - 4, height: 18),
+        // Le dépôt unifié : lâcher sur une tuile choisit l'action ; lâcher
+        // ailleurs applique celle-ci.
+        mkSection(p, H - 256, W, "Dépôt sans viser de tuile")
+        let acts = DropAction.allCases
+        let dropSeg = SegmentedBar(frame: NSRect(x: 0, y: H - 296, width: W, height: 34),
+                                   items: acts.map { SegmentedBar.Item(title: $0.title, icon: $0.icon) },
+                                   selected: acts.firstIndex(of: DropAction(rawValue: state.dropAction) ?? .sort) ?? 0)
+        dropSeg.onSelect = { [weak self] i in
+            guard let s = self else { return }
+            s.state.dropAction = acts[i].rawValue
+            BudStore.shared.save(s.state)
+            s.setStatus("Dépôt par défaut : \(acts[i].title)")
+        }
+        p.addSubview(dropSeg)
+
+        mkSection(p, H - 324, W, "Journal")
+        for i in 0..<4 {
+            let l = mkLabel("", NSRect(x: 2, y: H - 350 - CGFloat(i) * 23, width: W - 4, height: 18),
                             11.5, .regular, alpha: 0.6)
             l.lineBreakMode = .byTruncatingMiddle
             p.addSubview(l)
             sortLogLabels.append(l)
         }
-        p.addSubview(mkLabel("Un dossier entier fonctionne aussi : il est parcouru en profondeur.",
+        p.addSubview(mkLabel("Un dossier entier fonctionne aussi pour le rangement : il est parcouru en profondeur.",
                              NSRect(x: 0, y: 14, width: W, height: 16), 11, .regular, alpha: 0.33, .center))
     }
 
@@ -1817,105 +1839,182 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     // ═══════════ Glisser-déposer ═══════════
 
-    private func dragEnter() {
-        guard !dragging else { return }
-        dragging = true
-        chrome.dropActive = true
-        approvalBar.isHidden = true
-        holdUntil = Date().addingTimeInterval(60)
-        if notchState == .collapsed { setState(.glance) }
+    // ═══════════ Dépôt de fichiers ═══════════
+
+    private func dragEnter(_ urls: [URL]) {
+        if !dragging {
+            dragging = true
+            chrome.dropActive = true
+            approvalBar.isHidden = true
+            holdUntil = Date().addingTimeInterval(60)
+            if notchState == .collapsed { setState(.glance) }
+        }
+        dropTargets.files = urls.flatMap { u -> [URL] in
+            var isDir: ObjCBool = false
+            // Un dossier compte pour ses fichiers : utile au rangement.
+            if FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue,
+               u.pathExtension.lowercased() != "app" { return expandDropped([u]) }
+            return [u]
+        }
+        dropTargets.defaultAction = DropAction(rawValue: state.dropAction) ?? .sort
+        dropTargets.frame = host.bounds
+        dropTargets.isHidden = false
+        host.addSubview(dropTargets, positioned: .above, relativeTo: nil)
+    }
+
+    private func dragMove(_ p: NSPoint) {
+        guard !dropTargets.isHidden else { return }
+        dropTargets.frame = host.bounds
+        dropTargets.track(host.convert(p, to: dropTargets))
     }
 
     private func dragExit() {
         dragging = false
         chrome.dropActive = false
+        dropTargets.isHidden = true
         holdUntil = Date().addingTimeInterval(0.4)
     }
 
-    private func handleDrop(_ urls: [URL]) {
-        dragging = false
-        chrome.dropActive = false
-
-        var files: [URL] = []
-        let fm = FileManager.default
-        for u in urls {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
-            if isDir.boolValue && u.pathExtension.lowercased() != "app" {
-                if let e = fm.enumerator(at: u, includingPropertiesForKeys: nil,
-                                         options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
-                    for case let f as URL in e {
-                        var d: ObjCBool = false
-                        if fm.fileExists(atPath: f.path, isDirectory: &d), !d.boolValue { files.append(f) }
-                    }
-                }
-            } else {
-                files.append(u)
-            }
-        }
+    /// Le dépôt : l'action visée, sinon celle par défaut. Si celle par
+    /// défaut ne s'applique pas (« OCR » sur une archive), le rangement
+    /// prend le relais, et on le dit.
+    private func handleDrop(_ urls: [URL], at p: NSPoint) {
+        let aimed = dropTargets.action(at: host.convert(p, to: dropTargets))
+        dragExit()
+        let files = expandDropped(urls)
         guard !files.isEmpty else {
-            coucou("Rien à ranger", "Aucun fichier trouvé dans ce dépôt.", hold: 3)
+            coucou("✕ Échec", "Aucun fichier lisible dans ce dépôt.", hold: 4)
+            mood(.sad, 3)
             return
         }
+        var action = aimed ?? DropAction(rawValue: state.dropAction) ?? .sort
+        if let why = action.unavailable(for: files) {
+            setStatus("\(action.title) : \(why) — rangement à la place")
+            action = .sort
+        }
+        perform(action, on: files)
+    }
 
+    private func perform(_ action: DropAction, on files: [URL]) {
+        switch action {
+        case .sort:
+            sortDropped(files)
+        case .ocr, .merge, .compress:
+            let fk = FileToolkitAgent.shared
+            guard fk.accept(files: files), let op = action.fileOp else {
+                coucou("✕ Échec", "Ces fichiers ne sont ni des PDF ni des images.", hold: 4)
+                mood(.sad, 3)
+                return
+            }
+            fk.op = op
+            // L'agent tourne sous son nœud du Flux ; BUDs au travail pendant,
+            // puis l'expression du vrai résultat (gérée par le gestionnaire).
+            BudAgentManager.shared.run(fk.id) { [weak self] r in
+                guard let s = self else { return }
+                let ok = r.status == .success || r.status == .warning
+                s.coucou(ok ? "✓ \(action.title)" : "✕ Échec", r.headline, hold: 6, push: true)
+                if let u = r.outputURL, ok { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+            }
+        case .flow:
+            guard FileToolkitAgent.shared.accept(files: files) else {
+                coucou("✕ Échec", "Le Flux reçoit des PDF ou des images.", hold: 4)
+                mood(.sad, 3)
+                return
+            }
+            let n = files.filter { FileToolkitAgent.usable($0) }.count
+            openPanel()
+            selectTab(tabFlow)
+            flowPanel.focus(agent: FileToolkitAgent.shared.id)
+            BudAgentManager.shared.onExpression?(.happy, 2)
+            setStatus("\(n) fichier\(n > 1 ? "s" : "") dans le Flux — choisissez l'action")
+        }
+    }
+
+    /// Range les fichiers déposés, sous le nœud « Nettoyage & Rangement »
+    /// du Flux. Les déplacements se font hors du fil principal ; chaque
+    /// échec garde sa vraie raison.
+    private func sortDropped(_ files: [URL]) {
         let monthFmt = DateFormatter()
         monthFmt.locale = Locale(identifier: "fr_FR")
         monthFmt.dateFormat = "yyyy-MM"
+        let month = state.sortByMonth ? monthFmt.string(from: Date()) : nil
+        let root = sortRootURL
+        let plan = files.map { f -> (URL, String) in (f, categoryFor(f).name) }
 
-        var moves: [SortMove] = []
-        var counts: [String: Int] = [:]
-        var failed = 0
-
-        for f in files {
-            let cat = categoryFor(f)
-            var dest = sortRootURL.appendingPathComponent(cat.name, isDirectory: true)
-            if state.sortByMonth {
-                dest = dest.appendingPathComponent(monthFmt.string(from: Date()), isDirectory: true)
-            }
-            do {
-                try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-                var target = dest.appendingPathComponent(f.lastPathComponent)
-                if fm.fileExists(atPath: target.path) {
-                    let base = f.deletingPathExtension().lastPathComponent
-                    let ext = f.pathExtension
-                    var n = 2
-                    repeat {
-                        let name = ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"
-                        target = dest.appendingPathComponent(name)
-                        n += 1
-                    } while fm.fileExists(atPath: target.path) && n < 500
+        BudAgentManager.shared.runTask("cleanup", title: "Rangement", then: { [weak self] r in
+            guard let s = self else { return }
+            let ok = r.status == .success || r.status == .warning
+            s.coucou(ok ? r.headline : "✕ Échec du rangement", ok ? "" : r.headline, hold: 6, push: true)
+        }) { [weak self] ctx, done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fm = FileManager.default
+                var moves: [SortMove] = []
+                var counts: [String: Int] = [:]
+                var errors: [String] = []
+                for (i, (f, cat)) in plan.enumerated() {
+                    ctx.progress("\(i + 1)/\(plan.count) · \(f.lastPathComponent)")
+                    var dest = root.appendingPathComponent(cat, isDirectory: true)
+                    if let m = month { dest = dest.appendingPathComponent(m, isDirectory: true) }
+                    do {
+                        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+                        var target = dest.appendingPathComponent(f.lastPathComponent)
+                        if fm.fileExists(atPath: target.path) {
+                            let base = f.deletingPathExtension().lastPathComponent, ext = f.pathExtension
+                            var n = 2
+                            repeat {
+                                target = dest.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+                                n += 1
+                            } while fm.fileExists(atPath: target.path) && n < 500
+                        }
+                        try fm.moveItem(at: f, to: target)
+                        moves.append(SortMove(from: f, to: target))
+                        counts[cat, default: 0] += 1
+                    } catch {
+                        errors.append("\(f.lastPathComponent) : \(error.localizedDescription)")
+                    }
                 }
-                try fm.moveItem(at: f, to: target)
-                moves.append(SortMove(from: f, to: target))
-                counts[cat.name, default: 0] += 1
-            } catch {
-                failed += 1
+                DispatchQueue.main.async {
+                    guard let s = self else { return }
+                    let summary = counts.sorted { $0.value > $1.value }
+                        .map { "\($0.value) \($0.key.lowercased())" }.joined(separator: ", ")
+                    if !moves.isEmpty {
+                        s.lastMoves = moves
+                        s.state.sortedCount += moves.count
+                        BudStore.shared.save(s.state)
+                        let hm = DateFormatter(); hm.dateFormat = "HH:mm"
+                        for m in moves.prefix(6) {
+                            s.sortLog.insert("\(hm.string(from: Date())) · \(m.to.lastPathComponent) → \(m.to.deletingLastPathComponent().lastPathComponent)", at: 0)
+                        }
+                        if s.sortLog.count > 30 { s.sortLog.removeLast(s.sortLog.count - 30) }
+                        s.refreshSortUI()
+                        s.storagePanel.refresh()
+                    }
+                    var cards = counts.sorted { $0.value > $1.value }.prefix(3).map { c in
+                        BudCard(icon: "folder.fill", title: c.key.uppercased(), value: "\(c.value)",
+                                detail: "rangé\(c.value > 1 ? "s" : "") dans \(c.key)", tint: DropAction.sort.tint)
+                    }
+                    if let e = errors.first {
+                        cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS",
+                                             value: "\(errors.count)", detail: e, tint: dangerColor))
+                    }
+                    let r: AgentResult
+                    if moves.isEmpty {
+                        r = AgentResult(status: .failure, expression: .sad,
+                                        headline: "✕ Rien n'a pu être rangé : \(errors.first ?? "déplacement refusé")",
+                                        cards: cards, hold: 5)
+                    } else if !errors.isEmpty {
+                        r = AgentResult(status: .warning, expression: .annoyed,
+                                        headline: "\(moves.count) rangé\(moves.count > 1 ? "s" : "") (\(summary)), \(errors.count) en échec",
+                                        cards: cards, hold: 5)
+                    } else {
+                        r = AgentResult(status: .success, expression: .happy,
+                                        headline: "✓ \(moves.count) fichier\(moves.count > 1 ? "s" : "") rangé\(moves.count > 1 ? "s" : "") : \(summary)",
+                                        cards: cards, hold: 4)
+                    }
+                    done(r)
+                }
             }
         }
-
-        guard !moves.isEmpty else {
-            coucou("Rangement impossible", "Déplacement refusé (permissions ?).", hold: 5)
-            return
-        }
-
-        lastMoves = moves
-        state.sortedCount += moves.count
-        BudStore.shared.save(state)
-
-        let hm = DateFormatter(); hm.dateFormat = "HH:mm"
-        for m in moves.prefix(6) {
-            let cat = m.to.deletingLastPathComponent().lastPathComponent
-            sortLog.insert("\(hm.string(from: Date())) · \(m.to.lastPathComponent) → \(cat)", at: 0)
-        }
-        if sortLog.count > 30 { sortLog.removeLast(sortLog.count - 30) }
-
-        let summary = counts.sorted { $0.value > $1.value }
-            .map { "\($0.value) \($0.key.lowercased())" }
-            .joined(separator: ", ")
-        refreshSortUI()
-        storagePanel.refresh()
-        coucou(moves.count == 1 ? "1 fichier rangé" : "\(moves.count) fichiers rangés",
-               summary + (failed > 0 ? " · \(failed) ignoré(s)" : ""), hold: 6, push: true)
     }
 
     private func undoSort() {
@@ -2041,6 +2140,37 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func mouseInside() -> Bool { panel.frame.contains(NSEvent.mouseLocation) }
 
+    /// Suit un clic fait hors de BUD panneau ouvert. Relâché sans glisser :
+    /// c'est un clic, BUD se replie. Bouton tenu et presse-papiers de glisser
+    /// renouvelé avec des fichiers : c'est un glisser, BUD reste ouvert pour
+    /// recevoir le dépôt, et ne se replie qu'une fois le glisser fini ailleurs.
+    private func watchOutsidePress(token: Int, dragStart: Int, since: Date) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let s = self, s.outsidePressToken == token, s.notchState == .open else { return }
+            let held = NSEvent.pressedMouseButtons & 1 != 0
+            let pb = NSPasteboard(name: .drag)
+            let fileDrag = pb.changeCount != dragStart
+                && (pb.types?.contains(.fileURL) ?? false)
+            if held {
+                // Encore tenu : on attend la fin, sans limite tant qu'un
+                // glisser de fichiers est en cours, 30 s sinon.
+                if fileDrag || Date().timeIntervalSince(since) < 30 {
+                    s.watchOutsidePress(token: token, dragStart: dragStart, since: since)
+                }
+                return
+            }
+            // Relâché. Un dépôt sur BUD l'a déjà traité ; sinon on se replie.
+            if fileDrag {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    guard s.outsidePressToken == token, !s.dragging, !s.mouseInside() else { return }
+                    s.collapse()
+                }
+            } else if !s.mouseInside() {
+                s.collapse()
+            }
+        }
+    }
+
     private func notchClicked() {
         if notchState == .approval { return }   // les boutons de la carte gèrent le clic
         openPanel()
@@ -2129,9 +2259,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
             _ = self?.handleHotkey(e)
         }
-        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        // Un clic ailleurs referme BUD — sauf s'il commence un glisser de
+        // fichiers : c'était le défaut qui empêchait de déposer sur le Flux,
+        // puisque saisir un fichier dans le Finder repliait le panneau.
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
             guard let self = self, self.notchState == .open else { return }
-            self.collapse()
+            if e.type == .rightMouseDown { self.collapse(); return }
+            self.outsidePressToken += 1
+            let token = self.outsidePressToken
+            let dragStart = NSPasteboard(name: .drag).changeCount
+            self.watchOutsidePress(token: token, dragStart: dragStart, since: Date())
         }
     }
 

@@ -1337,10 +1337,14 @@ final class NotchChrome: NSView {
     }
 }
 
+/// La vue racine de BUD, et sa seule zone de dépôt : qu'il soit replié,
+/// en aperçu ou ouvert sur n'importe quel onglet, c'est elle qui reçoit les
+/// fichiers. Elle donne au pointeur sa position, pour viser une action.
 final class DropHost: NSView {
-    var onEnter: (() -> Void)?
+    var onEnter: (([URL]) -> Void)?
+    var onMove: ((NSPoint) -> Void)?
     var onExit: (() -> Void)?
-    var onDrop: (([URL]) -> Void)?
+    var onDrop: (([URL], NSPoint) -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -1348,15 +1352,26 @@ final class DropHost: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation { onEnter?(); return .copy }
-    override func draggingUpdated(_ s: NSDraggingInfo) -> NSDragOperation { .copy }
+    private func urls(_ s: NSDraggingInfo) -> [URL] {
+        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: opts) as? [URL] ?? []
+    }
+
+    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation {
+        onEnter?(urls(s))
+        onMove?(convert(s.draggingLocation, from: nil))
+        return .copy
+    }
+    override func draggingUpdated(_ s: NSDraggingInfo) -> NSDragOperation {
+        onMove?(convert(s.draggingLocation, from: nil))
+        return .copy
+    }
     override func draggingExited(_ s: NSDraggingInfo?) { onExit?() }
     override func prepareForDragOperation(_ s: NSDraggingInfo) -> Bool { true }
     override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
-        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        let urls = s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: opts) as? [URL] ?? []
-        guard !urls.isEmpty else { onExit?(); return false }
-        onDrop?(urls)
+        let list = urls(s)
+        guard !list.isEmpty else { onExit?(); return false }
+        onDrop?(list, convert(s.draggingLocation, from: nil))
         return true
     }
 }

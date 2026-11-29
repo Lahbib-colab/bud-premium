@@ -38,6 +38,9 @@ struct BudState: Codable {
     var sortRoot: String = ""
     var sortByMonth: Bool = false
     var sortedCount: Int = 0
+    /// L'action d'un dépôt qui ne vise aucune tuile : « sort », « ocr »,
+    /// « merge », « compress » ou « flow ».
+    var dropAction: String = "sort"
 
     // — Nouveau en v8 —
     var agentAlerts: Bool = true
@@ -120,6 +123,7 @@ struct BudState: Codable {
         sortRoot = try c.decodeIfPresent(String.self, forKey: .sortRoot) ?? z.sortRoot
         sortByMonth = try c.decodeIfPresent(Bool.self, forKey: .sortByMonth) ?? z.sortByMonth
         sortedCount = try c.decodeIfPresent(Int.self, forKey: .sortedCount) ?? z.sortedCount
+        dropAction = try c.decodeIfPresent(String.self, forKey: .dropAction) ?? z.dropAction
         agentAlerts = try c.decodeIfPresent(Bool.self, forKey: .agentAlerts) ?? z.agentAlerts
         agentSound = try c.decodeIfPresent(Bool.self, forKey: .agentSound) ?? z.agentSound
         lowDiskThreshold = try c.decodeIfPresent(Int.self, forKey: .lowDiskThreshold) ?? z.lowDiskThreshold
@@ -659,7 +663,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.7"
+let budVersion = "26.8"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
