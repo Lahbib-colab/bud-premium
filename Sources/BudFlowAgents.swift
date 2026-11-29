@@ -266,6 +266,13 @@ final class CleanupAgent: BudAgent {
         FlowSource.dropped
     ]
 
+    /// Ouvre le désinstalleur de l'onglet Nettoyage (branché par l'application).
+    static var openUninstaller: (() -> Void)?
+    var actions: [AgentAction] {
+        [AgentAction(title: "Désinstaller une app…", icon: "trash.square.fill",
+                     perform: { CleanupAgent.openUninstaller?() })]
+    }
+
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
         // Lu sur le fil principal : la liste des applications ouvertes.
         var running = Set(NSWorkspace.shared.runningApplications
@@ -651,6 +658,10 @@ final class SecurityAgent: BudAgent {
     private let mail: () -> [MailMessage]
     /// Un lien tapé dans l'inspecteur : analysé en plus, puis oublié.
     var input: String?
+    /// Messages signalés au dernier passage, qui attendent votre décision.
+    private var pendingReview = 0
+    /// Ouvre la fiche de décision du Courrier (branché par l'application).
+    static var openReview: (() -> Void)?
 
     init(mail: @escaping () -> [MailMessage]) { self.mail = mail }
 
@@ -660,7 +671,14 @@ final class SecurityAgent: BudAgent {
         BudAgentManager.shared.run(id)
     }
     var actions: [AgentAction] {
-        [AgentAction(title: SafeBrowsing.key == nil ? "Safe Browsing…" : "Safe Browsing ✓", icon: "key.fill",
+        var list: [AgentAction] = []
+        if pendingReview > 0 {
+            list.append(AgentAction(title: "Décider · \(pendingReview)", icon: "hand.raised.fill", prominent: true,
+                                    perform: { SecurityAgent.openReview?() }))
+        }
+        list.append(AgentAction(title: "Confiance & blocages…", icon: "person.crop.circle.badge.checkmark",
+                                perform: { SecurityAgent.manageLists() }))
+        return list + [AgentAction(title: SafeBrowsing.key == nil ? "Safe Browsing…" : "Safe Browsing ✓", icon: "key.fill",
                      perform: { BudKeyPrompt.ask(title: "Clé Google Safe Browsing (facultative)",
                                                  account: SafeBrowsing.account,
                                                  info: "Avec une clé, les adresses des liens — et seulement elles — sont aussi vérifiées auprès de Google.") }),
@@ -773,8 +791,59 @@ final class SecurityAgent: BudAgent {
                                       detail: failure ?? (unknown > 0 ? "\(unknown) adresse\(unknown > 1 ? "s" : "") inconnue\(unknown > 1 ? "s" : "") de la base" : "\(order.count) consultée\(order.count > 1 ? "s" : "")"),
                                       tint: failure != nil ? warnColor : (flagged > 0 ? dangerColor : tintSky)))
             }
-            done(Self.result(links: analyzed, mails: mails, online: online))
+            var r = Self.result(links: analyzed, mails: mails, online: online)
+
+            // ── Ce qu'on sait des expéditeurs signalés ──
+            // Un message étrange d'un proche n'est pas une attaque : l'agent
+            // le dit, et n'agit pas. La décision vous revient.
+            let flagged = mails.filter { $0.1.level != .clean }.map { $0.0 }
+            if !flagged.isEmpty {
+                ctx.progress("Ce que vous savez des expéditeurs…")
+                MailKnown.shared.refresh()
+                let ks = flagged.map { MailKnown.shared.knowledge(of: $0, inbox: messages) }
+                let known = ks.filter { $0.isKnown }.count
+                let gaps = Set(ks.flatMap { $0.gaps })
+                r.cards.insert(BudCard(icon: "person.crop.circle.badge.questionmark", title: "EXPÉDITEURS",
+                                       value: "\(known) connu\(known > 1 ? "s" : "")",
+                                       detail: gaps.first ?? "\(flagged.count - known) inconnu\(flagged.count - known > 1 ? "s" : "") sur \(flagged.count) signalé\(flagged.count > 1 ? "s" : "")",
+                                       tint: known > 0 ? ThreatLevel.clean.color : warnColor),
+                               at: min(1, r.cards.count))
+                r.status = .needsApproval
+                r.headline += " \(flagged.count) message\(flagged.count > 1 ? "s" : "") attend\(flagged.count > 1 ? "ent" : "") votre décision — rien n'est bloqué ni supprimé sans vous."
+            }
+            let n = flagged.count
+            DispatchQueue.main.async { [weak self] in
+                self?.pendingReview = n
+                done(r)
+            }
         }
+    }
+
+    /// Vos listes de confiance et de blocage, et de quoi en retirer une entrée.
+    static func manageLists() {
+        let t = MailTrust.shared
+        let entries = t.trustedList.map { ("✓ " + $0, $0) } + t.blockedList.map { ("⛔︎ " + $0, $0) }
+        let a = NSAlert()
+        a.messageText = "Confiance & blocages"
+        guard !entries.isEmpty else {
+            a.informativeText = "Aucune décision mémorisée. Elles se prennent dans la fiche « Décider » du Courrier."
+            a.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+            return
+        }
+        a.informativeText = "De confiance : \(t.trustedList.count) · Bloqués : \(t.blockedList.count).\nChoisissez une entrée à retirer. Un expéditeur de confiance n'est blanchi que si son envoi est authentifié (SPF, DMARC)."
+        let pop = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26), pullsDown: false)
+        entries.forEach { pop.addItem(withTitle: $0.0) }
+        a.accessoryView = pop
+        a.addButton(withTitle: "Fermer")
+        a.addButton(withTitle: "Retirer l'entrée")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertSecondButtonReturn else { return }
+        let e = entries[pop.indexOfSelectedItem].1
+        t.forget(e.hasPrefix("@") ? String(e.dropFirst()) : e)
+        BudAgentManager.shared.onStatus?("« \(e) » retiré de vos listes")
+        BudAgentManager.shared.touch("security")
     }
 
     private static func mark(_ a: inout [(String, MailThreat)], _ u: String, _ m: Int, _ n: Int) {

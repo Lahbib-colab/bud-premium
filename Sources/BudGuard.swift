@@ -375,6 +375,22 @@ enum MailGuard {
             t.add(25, "demande des informations confidentielles avec un lien")
         }
 
+        // 9. Vos décisions. Un expéditeur bloqué reste signalé, jamais déplacé
+        // sans vous. Un expéditeur de confiance n'est blanchi que si le
+        // serveur a authentifié l'envoi : une adresse se falsifie, et usurper
+        // un proche est précisément le piège.
+        let authFailed = auth.contains("dmarc=fail") || auth.contains("spf=fail")
+            || m.spf.lowercased().hasPrefix("fail")
+        if MailTrust.shared.isBlocked(address: fromAddr, domain: fromDom) {
+            t.add(100, "expéditeur bloqué par vous")
+        } else if MailTrust.shared.isTrusted(address: fromAddr, domain: fromDom) {
+            if authFailed {
+                t.add(20, "se présente comme un expéditeur de confiance, mais l'envoi n'est pas authentifié")
+            } else {
+                t = MailThreat(score: 0, reasons: ["expéditeur de confiance (votre choix)"])
+            }
+        }
+
         return t
     }
 

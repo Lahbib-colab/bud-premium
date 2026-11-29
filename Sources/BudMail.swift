@@ -979,6 +979,8 @@ final class MailPanelView: NSView {
     var onMood: ((BudExpression, TimeInterval) -> Void)?
     /// Le message ouvert, dans le panneau même.
     private var inline: MailInlineReader!
+    /// La fiche de décision sur les messages signalés.
+    private var review: MailReviewSheet?
     private var toBox: PillField!
     private var subjectBox: PillField!
     /// Les boutons du bas, rangés par contexte.
@@ -1705,54 +1707,51 @@ final class MailPanelView: NSView {
     /// Analyse complète : la boîte de réception, puis les fichiers déjà
     /// téléchargés. Le second volet interroge Gatekeeper, qui connaît les
     /// signatures qu'une heuristique ignore.
-    private func analyzeAll() {
-        statusLabel.stringValue = "Analyse en cours…"
-        let msgs = lastMessages
-        DispatchQueue.global(qos: .userInitiated).async {
-            let files = MailGuard.scanDownloads()
-            DispatchQueue.main.async { [weak self] in
-                guard let s = self else { return }
-                let danger = msgs.filter { $0.threat.level == .dangerous }
-                let suspect = msgs.filter { $0.threat.level == .suspect }
+    private func analyzeAll() { openReview() }
 
-                var report = "Messages analysés : \(msgs.count)\n"
-                report += "Dangereux : \(danger.count) · Suspects : \(suspect.count)\n"
-                for m in (danger + suspect).prefix(6) {
-                    report += "\n• \(m.threat.level.label) — \(m.shortSender)\n   \(m.threat.summary)"
-                }
-                if !files.isEmpty {
-                    report += "\n\nTéléchargements douteux : \(files.count)"
-                    for f in files.prefix(6) {
-                        report += "\n• \(f.url.lastPathComponent) — \(f.reason)"
-                    }
-                }
-                if danger.isEmpty && suspect.isEmpty && files.isEmpty {
-                    report += "\nRien à signaler."
-                }
-
-                let a = NSAlert()
-                a.messageText = "Analyse de sécurité"
-                a.informativeText = report
-                    + "\n\nBUD juge la forme des messages, pas le contenu des fichiers : "
-                    + "ce n'est pas un antivirus."
-                if !danger.isEmpty { a.addButton(withTitle: "Isoler les \(danger.count) dangereux") }
-                if !files.isEmpty { a.addButton(withTitle: "Mettre \(files.count) fichier(s) à la corbeille") }
-                a.addButton(withTitle: "Fermer")
-                NSApp.activate(ignoringOtherApps: true)
-                let r = a.runModal()
-
-                var idx = NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-                if !danger.isEmpty {
-                    if r.rawValue == idx { s.isolate(danger.map { $0.uid }); return }
-                    idx += 1
-                }
-                if !files.isEmpty, r.rawValue == idx {
-                    let n = MailGuard.trash(files.map { $0.url })
-                    s.statusLabel.stringValue = "\(n) fichier(s) mis à la corbeille."
-                    s.onStatus?("\(n) fichier(s) douteux à la corbeille")
-                }
-            }
+    /// La fiche de décision : les messages signalés, ce qu'on sait de leurs
+    /// expéditeurs, et vos choix. Rien n'est fait sans votre clic.
+    func openReview() {
+        review?.removeFromSuperview()
+        // Réanalyse d'abord : vos décisions de confiance ont pu changer.
+        reanalyze()
+        let flagged = lastMessages.filter { $0.threat.level != .clean }
+            .sorted { $0.threat.score > $1.threat.score }
+        guard !flagged.isEmpty else {
+            statusLabel.stringValue = "Aucun message signalé parmi les \(lastMessages.count) de la boîte."
+            onMood?(.happy, 2)
+            return
         }
+        if mode != 0 { setMode(0) }
+        let sheet = MailReviewSheet(frame: bounds, items: flagged, inbox: lastMessagesAll.isEmpty ? lastMessages : lastMessagesAll)
+        sheet.autoresizingMask = [.width, .height]
+        sheet.onClose = { [weak self] in
+            self?.review?.removeFromSuperview()
+            self?.review = nil
+        }
+        sheet.onStatus = { [weak self] t in self?.statusLabel.stringValue = t }
+        sheet.onRemoved = { [weak self] uids in
+            guard let s = self else { return }
+            s.masked.formUnion(uids)
+            if let m = s.inline?.message, uids.contains(m.uid) { s.closeInline() }
+            s.rebuildList(s.lastMessages.filter { !uids.contains($0.uid) })
+            s.updateUnreadTile()
+        }
+        sheet.onTrustChanged = { [weak self] in
+            guard let s = self else { return }
+            s.reanalyze()
+            s.rebuildList(s.lastMessages)
+            BudAgentManager.shared.touch("security")
+        }
+        addSubview(sheet, positioned: .above, relativeTo: nil)
+        review = sheet
+    }
+
+    /// Recalcule le verdict de chaque message (après un changement de
+    /// confiance ou de blocage).
+    private func reanalyze() {
+        lastMessages = lastMessages.map { var m = $0; m.threat = MailGuard.analyze(m); return m }
+        lastMessagesAll = lastMessagesAll.map { var m = $0; m.threat = MailGuard.analyze(m); return m }
     }
 
     private func isolate(_ uids: [String]) {

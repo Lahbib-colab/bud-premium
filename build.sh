@@ -225,7 +225,7 @@ fi
 FRAMEWORKS=(-framework Cocoa -framework IOKit -framework Carbon
             -framework Security -framework Network -framework CoreImage
             -framework Speech -framework AVFoundation
-            -framework CoreAudio -framework AudioToolbox -framework SceneKit -framework WebKit)
+            -framework CoreAudio -framework AudioToolbox -framework SceneKit -framework WebKit -framework Contacts)
 
 # ─────────────────────────────────────────────────────────────────
 #  Compilation
@@ -332,6 +332,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>12.0</string>
   <key>LSUIElement</key>
   <true/>
+  <key>NSContactsUsageDescription</key>
+  <string>BUD regarde si l'expéditeur d'un message signalé figure dans vos Contacts, pour vous aider à décider. Rien ne quitte votre Mac.</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>BUD utilise les événements système pour piloter Mail, la musique et l'apparence.</string>
   <key>NSDesktopFolderUsageDescription</key>

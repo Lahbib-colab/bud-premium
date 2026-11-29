@@ -795,6 +795,19 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // Les opérations réseau réelles du courrier : BUDs au travail pendant,
         // puis content ou déçu selon la réponse du serveur — sur le bureau
         // comme dans le Flux.
+        // Les deux fiches de décision, ouvertes depuis le Flux.
+        SecurityAgent.openReview = { [weak self] in
+            guard let s = self else { return }
+            s.openPanel()
+            s.selectTab(s.tabMail)
+            s.mailPanel.openReview()
+        }
+        CleanupAgent.openUninstaller = { [weak self] in
+            guard let s = self else { return }
+            s.openPanel()
+            s.selectTab(s.tabClean)
+            s.cleanPanel.chooseApp()
+        }
         mailPanel.onMood = { [weak self] e, hold in
             guard let s = self else { return }
             s.mood(e.mood, hold)

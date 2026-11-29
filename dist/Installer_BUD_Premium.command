@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.10 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.11 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -1060,6 +1060,19 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // Les opérations réseau réelles du courrier : BUDs au travail pendant,
         // puis content ou déçu selon la réponse du serveur — sur le bureau
         // comme dans le Flux.
+        // Les deux fiches de décision, ouvertes depuis le Flux.
+        SecurityAgent.openReview = { [weak self] in
+            guard let s = self else { return }
+            s.openPanel()
+            s.selectTab(s.tabMail)
+            s.mailPanel.openReview()
+        }
+        CleanupAgent.openUninstaller = { [weak self] in
+            guard let s = self else { return }
+            s.openPanel()
+            s.selectTab(s.tabClean)
+            s.cleanPanel.chooseApp()
+        }
         mailPanel.onMood = { [weak self] e, hold in
             guard let s = self else { return }
             s.mood(e.mood, hold)
@@ -5865,15 +5878,28 @@ final class CleanupPanelView: NSView {
                               NSRect(x: 0, y: 56, width: W, height: 18), 11, .regular, alpha: 0.45, .center)
         addSubview(statusLabel)
 
-        let bw = (W - 12) / 2
+        let bw = (W - 24) / 3
         let scanBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: bw, height: 46),
                                   title: "Analyser", icon: "magnifyingglass")
         scanBtn.onClick = { [weak self] _ in self?.scan() }
-        cleanBtn = GlassButton(frame: NSRect(x: bw + 12, y: 0, width: bw, height: 46),
+        // Désinstaller une application : scan réel de ses fichiers, fiche à
+        // cocher, rien ne part sans votre validation.
+        let appBtn = GlassButton(frame: NSRect(x: bw + 12, y: 0, width: bw, height: 46),
+                                 title: "Désinstaller une app…", icon: "trash.square")
+        appBtn.onClick = { [weak self] _ in self?.chooseApp() }
+        cleanBtn = GlassButton(frame: NSRect(x: (bw + 12) * 2, y: 0, width: bw, height: 46),
                                title: "Nettoyer", icon: "sparkles", prominent: true)
         cleanBtn.enabledFlag = false
         cleanBtn.onClick = { [weak self] _ in self?.confirmClean() }
-        [scanBtn, cleanBtn].forEach { addSubview($0) }
+        [scanBtn, appBtn, cleanBtn].forEach { addSubview($0) }
+    }
+
+    /// Choisir une application à désinstaller, puis sa fiche.
+    func chooseApp() {
+        UninstallFlow.choose(in: self, onStatus: { [weak self] t in
+            self?.statusLabel.stringValue = t
+            self?.onStatus?(t)
+        }, onDone: { [weak self] in self?.onCleaned?() })
     }
 
     private func toggle(_ id: String) {
@@ -6833,7 +6859,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.10"
+let budVersion = "26.11"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -9923,6 +9949,13 @@ final class CleanupAgent: BudAgent {
         FlowSource.dropped
     ]
 
+    /// Ouvre le désinstalleur de l'onglet Nettoyage (branché par l'application).
+    static var openUninstaller: (() -> Void)?
+    var actions: [AgentAction] {
+        [AgentAction(title: "Désinstaller une app…", icon: "trash.square.fill",
+                     perform: { CleanupAgent.openUninstaller?() })]
+    }
+
     func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
         // Lu sur le fil principal : la liste des applications ouvertes.
         var running = Set(NSWorkspace.shared.runningApplications
@@ -10308,6 +10341,10 @@ final class SecurityAgent: BudAgent {
     private let mail: () -> [MailMessage]
     /// Un lien tapé dans l'inspecteur : analysé en plus, puis oublié.
     var input: String?
+    /// Messages signalés au dernier passage, qui attendent votre décision.
+    private var pendingReview = 0
+    /// Ouvre la fiche de décision du Courrier (branché par l'application).
+    static var openReview: (() -> Void)?
 
     init(mail: @escaping () -> [MailMessage]) { self.mail = mail }
 
@@ -10317,7 +10354,14 @@ final class SecurityAgent: BudAgent {
         BudAgentManager.shared.run(id)
     }
     var actions: [AgentAction] {
-        [AgentAction(title: SafeBrowsing.key == nil ? "Safe Browsing…" : "Safe Browsing ✓", icon: "key.fill",
+        var list: [AgentAction] = []
+        if pendingReview > 0 {
+            list.append(AgentAction(title: "Décider · \(pendingReview)", icon: "hand.raised.fill", prominent: true,
+                                    perform: { SecurityAgent.openReview?() }))
+        }
+        list.append(AgentAction(title: "Confiance & blocages…", icon: "person.crop.circle.badge.checkmark",
+                                perform: { SecurityAgent.manageLists() }))
+        return list + [AgentAction(title: SafeBrowsing.key == nil ? "Safe Browsing…" : "Safe Browsing ✓", icon: "key.fill",
                      perform: { BudKeyPrompt.ask(title: "Clé Google Safe Browsing (facultative)",
                                                  account: SafeBrowsing.account,
                                                  info: "Avec une clé, les adresses des liens — et seulement elles — sont aussi vérifiées auprès de Google.") }),
@@ -10430,8 +10474,59 @@ final class SecurityAgent: BudAgent {
                                       detail: failure ?? (unknown > 0 ? "\(unknown) adresse\(unknown > 1 ? "s" : "") inconnue\(unknown > 1 ? "s" : "") de la base" : "\(order.count) consultée\(order.count > 1 ? "s" : "")"),
                                       tint: failure != nil ? warnColor : (flagged > 0 ? dangerColor : tintSky)))
             }
-            done(Self.result(links: analyzed, mails: mails, online: online))
+            var r = Self.result(links: analyzed, mails: mails, online: online)
+
+            // ── Ce qu'on sait des expéditeurs signalés ──
+            // Un message étrange d'un proche n'est pas une attaque : l'agent
+            // le dit, et n'agit pas. La décision vous revient.
+            let flagged = mails.filter { $0.1.level != .clean }.map { $0.0 }
+            if !flagged.isEmpty {
+                ctx.progress("Ce que vous savez des expéditeurs…")
+                MailKnown.shared.refresh()
+                let ks = flagged.map { MailKnown.shared.knowledge(of: $0, inbox: messages) }
+                let known = ks.filter { $0.isKnown }.count
+                let gaps = Set(ks.flatMap { $0.gaps })
+                r.cards.insert(BudCard(icon: "person.crop.circle.badge.questionmark", title: "EXPÉDITEURS",
+                                       value: "\(known) connu\(known > 1 ? "s" : "")",
+                                       detail: gaps.first ?? "\(flagged.count - known) inconnu\(flagged.count - known > 1 ? "s" : "") sur \(flagged.count) signalé\(flagged.count > 1 ? "s" : "")",
+                                       tint: known > 0 ? ThreatLevel.clean.color : warnColor),
+                               at: min(1, r.cards.count))
+                r.status = .needsApproval
+                r.headline += " \(flagged.count) message\(flagged.count > 1 ? "s" : "") attend\(flagged.count > 1 ? "ent" : "") votre décision — rien n'est bloqué ni supprimé sans vous."
+            }
+            let n = flagged.count
+            DispatchQueue.main.async { [weak self] in
+                self?.pendingReview = n
+                done(r)
+            }
         }
+    }
+
+    /// Vos listes de confiance et de blocage, et de quoi en retirer une entrée.
+    static func manageLists() {
+        let t = MailTrust.shared
+        let entries = t.trustedList.map { ("✓ " + $0, $0) } + t.blockedList.map { ("⛔︎ " + $0, $0) }
+        let a = NSAlert()
+        a.messageText = "Confiance & blocages"
+        guard !entries.isEmpty else {
+            a.informativeText = "Aucune décision mémorisée. Elles se prennent dans la fiche « Décider » du Courrier."
+            a.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+            return
+        }
+        a.informativeText = "De confiance : \(t.trustedList.count) · Bloqués : \(t.blockedList.count).\nChoisissez une entrée à retirer. Un expéditeur de confiance n'est blanchi que si son envoi est authentifié (SPF, DMARC)."
+        let pop = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26), pullsDown: false)
+        entries.forEach { pop.addItem(withTitle: $0.0) }
+        a.accessoryView = pop
+        a.addButton(withTitle: "Fermer")
+        a.addButton(withTitle: "Retirer l'entrée")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertSecondButtonReturn else { return }
+        let e = entries[pop.indexOfSelectedItem].1
+        t.forget(e.hasPrefix("@") ? String(e.dropFirst()) : e)
+        BudAgentManager.shared.onStatus?("« \(e) » retiré de vos listes")
+        BudAgentManager.shared.touch("security")
     }
 
     private static func mark(_ a: inout [(String, MailThreat)], _ u: String, _ m: Int, _ n: Int) {
@@ -13057,6 +13152,22 @@ enum MailGuard {
             || haystack.contains("iban")
         if asksSecret && !urls(in: m.snippet).isEmpty {
             t.add(25, "demande des informations confidentielles avec un lien")
+        }
+
+        // 9. Vos décisions. Un expéditeur bloqué reste signalé, jamais déplacé
+        // sans vous. Un expéditeur de confiance n'est blanchi que si le
+        // serveur a authentifié l'envoi : une adresse se falsifie, et usurper
+        // un proche est précisément le piège.
+        let authFailed = auth.contains("dmarc=fail") || auth.contains("spf=fail")
+            || m.spf.lowercased().hasPrefix("fail")
+        if MailTrust.shared.isBlocked(address: fromAddr, domain: fromDom) {
+            t.add(100, "expéditeur bloqué par vous")
+        } else if MailTrust.shared.isTrusted(address: fromAddr, domain: fromDom) {
+            if authFailed {
+                t.add(20, "se présente comme un expéditeur de confiance, mais l'envoi n'est pas authentifié")
+            } else {
+                t = MailThreat(score: 0, reasons: ["expéditeur de confiance (votre choix)"])
+            }
         }
 
         return t
@@ -16253,6 +16364,8 @@ final class MailPanelView: NSView {
     var onMood: ((BudExpression, TimeInterval) -> Void)?
     /// Le message ouvert, dans le panneau même.
     private var inline: MailInlineReader!
+    /// La fiche de décision sur les messages signalés.
+    private var review: MailReviewSheet?
     private var toBox: PillField!
     private var subjectBox: PillField!
     /// Les boutons du bas, rangés par contexte.
@@ -16979,54 +17092,51 @@ final class MailPanelView: NSView {
     /// Analyse complète : la boîte de réception, puis les fichiers déjà
     /// téléchargés. Le second volet interroge Gatekeeper, qui connaît les
     /// signatures qu'une heuristique ignore.
-    private func analyzeAll() {
-        statusLabel.stringValue = "Analyse en cours…"
-        let msgs = lastMessages
-        DispatchQueue.global(qos: .userInitiated).async {
-            let files = MailGuard.scanDownloads()
-            DispatchQueue.main.async { [weak self] in
-                guard let s = self else { return }
-                let danger = msgs.filter { $0.threat.level == .dangerous }
-                let suspect = msgs.filter { $0.threat.level == .suspect }
+    private func analyzeAll() { openReview() }
 
-                var report = "Messages analysés : \(msgs.count)\n"
-                report += "Dangereux : \(danger.count) · Suspects : \(suspect.count)\n"
-                for m in (danger + suspect).prefix(6) {
-                    report += "\n• \(m.threat.level.label) — \(m.shortSender)\n   \(m.threat.summary)"
-                }
-                if !files.isEmpty {
-                    report += "\n\nTéléchargements douteux : \(files.count)"
-                    for f in files.prefix(6) {
-                        report += "\n• \(f.url.lastPathComponent) — \(f.reason)"
-                    }
-                }
-                if danger.isEmpty && suspect.isEmpty && files.isEmpty {
-                    report += "\nRien à signaler."
-                }
-
-                let a = NSAlert()
-                a.messageText = "Analyse de sécurité"
-                a.informativeText = report
-                    + "\n\nBUD juge la forme des messages, pas le contenu des fichiers : "
-                    + "ce n'est pas un antivirus."
-                if !danger.isEmpty { a.addButton(withTitle: "Isoler les \(danger.count) dangereux") }
-                if !files.isEmpty { a.addButton(withTitle: "Mettre \(files.count) fichier(s) à la corbeille") }
-                a.addButton(withTitle: "Fermer")
-                NSApp.activate(ignoringOtherApps: true)
-                let r = a.runModal()
-
-                var idx = NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-                if !danger.isEmpty {
-                    if r.rawValue == idx { s.isolate(danger.map { $0.uid }); return }
-                    idx += 1
-                }
-                if !files.isEmpty, r.rawValue == idx {
-                    let n = MailGuard.trash(files.map { $0.url })
-                    s.statusLabel.stringValue = "\(n) fichier(s) mis à la corbeille."
-                    s.onStatus?("\(n) fichier(s) douteux à la corbeille")
-                }
-            }
+    /// La fiche de décision : les messages signalés, ce qu'on sait de leurs
+    /// expéditeurs, et vos choix. Rien n'est fait sans votre clic.
+    func openReview() {
+        review?.removeFromSuperview()
+        // Réanalyse d'abord : vos décisions de confiance ont pu changer.
+        reanalyze()
+        let flagged = lastMessages.filter { $0.threat.level != .clean }
+            .sorted { $0.threat.score > $1.threat.score }
+        guard !flagged.isEmpty else {
+            statusLabel.stringValue = "Aucun message signalé parmi les \(lastMessages.count) de la boîte."
+            onMood?(.happy, 2)
+            return
         }
+        if mode != 0 { setMode(0) }
+        let sheet = MailReviewSheet(frame: bounds, items: flagged, inbox: lastMessagesAll.isEmpty ? lastMessages : lastMessagesAll)
+        sheet.autoresizingMask = [.width, .height]
+        sheet.onClose = { [weak self] in
+            self?.review?.removeFromSuperview()
+            self?.review = nil
+        }
+        sheet.onStatus = { [weak self] t in self?.statusLabel.stringValue = t }
+        sheet.onRemoved = { [weak self] uids in
+            guard let s = self else { return }
+            s.masked.formUnion(uids)
+            if let m = s.inline?.message, uids.contains(m.uid) { s.closeInline() }
+            s.rebuildList(s.lastMessages.filter { !uids.contains($0.uid) })
+            s.updateUnreadTile()
+        }
+        sheet.onTrustChanged = { [weak self] in
+            guard let s = self else { return }
+            s.reanalyze()
+            s.rebuildList(s.lastMessages)
+            BudAgentManager.shared.touch("security")
+        }
+        addSubview(sheet, positioned: .above, relativeTo: nil)
+        review = sheet
+    }
+
+    /// Recalcule le verdict de chaque message (après un changement de
+    /// confiance ou de blocage).
+    private func reanalyze() {
+        lastMessages = lastMessages.map { var m = $0; m.threat = MailGuard.analyze(m); return m }
+        lastMessagesAll = lastMessagesAll.map { var m = $0; m.threat = MailGuard.analyze(m); return m }
     }
 
     private func isolate(_ uids: [String]) {
@@ -18946,6 +19056,361 @@ final class MailBodyView: NSView, WKNavigationDelegate {
 }
 EOF_BUDMAILRENDER_SWIFT
 
+cat << 'EOF_BUDMAILREVIEW_SWIFT' > "$SRC_DIR/BudMailReview.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  La décision vous revient
+//
+//  BUD signale ; il ne bloque ni ne supprime rien de lui-même.
+//  Cette fiche montre, pour chaque message signalé :
+//
+//    • les indices réellement relevés (authentification, liens,
+//      domaines, pièces jointes…) ;
+//    • ce que BUD sait de l'expéditeur (Contacts, envois,
+//      historique, vos choix) — un message étrange d'un proche
+//      n'est pas une attaque pour autant ;
+//
+//  et trois choix :
+//
+//    • Marquer sain   cette fois, ou en mémorisant l'adresse ou
+//                     le domaine comme de confiance ;
+//    • Bloquer        l'adresse (ou le domaine) est retenue, et
+//                     ses messages présents dans la boîte partent
+//                     dans les indésirables du compte ;
+//    • Supprimer      après confirmation, à la corbeille du
+//                     compte (récupérable).
+//
+//  Chaque opération sur le serveur tourne sous le nœud
+//  « Cybersécurité » du Flux, BUDs au travail ; le résultat
+//  affiché est la réponse du serveur, erreur comprise.
+// ═══════════════════════════════════════════════════════════
+
+/// Une opération sur le compte, sous le nœud « Cybersécurité » : BUDs au
+/// travail, puis content ou déçu selon la vraie réponse. `op` rend nil en
+/// cas de succès, sinon l'erreur du serveur.
+enum SecurityOps {
+    static func run(_ title: String, success: String,
+                    _ op: @escaping () -> String?, done: @escaping (String?) -> Void) {
+        let m = BudAgentManager.shared
+        var err: String?
+        let work: (AgentContext, @escaping (AgentResult) -> Void) -> Void = { ctx, finish in
+            ctx.progress(title)
+            DispatchQueue.global(qos: .userInitiated).async {
+                err = op()
+                finish(err == nil
+                       ? AgentResult(status: .success, expression: .happy, headline: "✓ " + success, hold: 2.5)
+                       : AgentResult(status: .failure, expression: .sad, headline: "✕ Échec : \(err!)", hold: 4))
+            }
+        }
+        if m.agent("security") != nil, m.state("security").status != .running {
+            m.runTask("security", title: title, then: { _ in done(err) }, work)
+        } else {
+            m.onExpression?(.working, 30)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let e = op()
+                DispatchQueue.main.async {
+                    m.onExpression?(e == nil ? .happy : .sad, e == nil ? 2.5 : 4)
+                    done(e)
+                }
+            }
+        }
+    }
+}
+
+final class MailReviewSheet: NSView {
+    /// Des messages ont quitté la boîte (bloqués, supprimés) : le panneau
+    /// les retire de sa liste.
+    var onRemoved: ((Set<String>) -> Void)?
+    /// La confiance a changé : le panneau réanalyse ses messages.
+    var onTrustChanged: (() -> Void)?
+    var onClose: (() -> Void)?
+    var onStatus: ((String) -> Void)?
+
+    private var items: [MailMessage]
+    private let inbox: [MailMessage]
+    private var know: [String: SenderKnowledge] = [:]
+    private var outcome: [String: (String, Bool)] = [:]     // uid → (texte, succès)
+    private var busy: Set<String> = []
+    private let card = NSView()
+    private let scroll = NSScrollView()
+    private let sub = NSTextField(labelWithString: "")
+
+    init(frame: NSRect, items: [MailMessage], inbox: [MailMessage]) {
+        self.items = items
+        self.inbox = inbox
+        super.init(frame: frame)
+        wantsLayer = true
+        build()
+        loadKnowledge()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseDown(with e: NSEvent) {}
+    override func draw(_ dirty: NSRect) {
+        NSColor.black.withAlphaComponent(TH.dark ? 0.5 : 0.28).setFill()
+        bounds.fill()
+    }
+
+    private func build() {
+        let W = bounds.width - 16, H = bounds.height - 16
+        card.frame = NSRect(x: 8, y: 8, width: W, height: H)
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 20
+        card.layer?.backgroundColor = (TH.dark ? NSColor(calibratedWhite: 0.09, alpha: 0.97)
+                                               : NSColor(calibratedWhite: 0.98, alpha: 0.97)).cgColor
+        card.layer?.borderWidth = 0.8
+        card.layer?.borderColor = TH.fill(0.16).cgColor
+        addSubview(card)
+
+        let icon = NSImageView(frame: NSRect(x: 18, y: H - 44, width: 26, height: 26))
+        icon.image = NSImage(systemSymbolName: "hand.raised.fill", accessibilityDescription: nil)
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        icon.contentTintColor = NodeStatus.needsApproval.color
+        card.addSubview(icon)
+        card.addSubview(mkLabel("Messages signalés — votre décision", NSRect(x: 52, y: H - 38, width: W - 170, height: 22), 15.5, .bold))
+        sub.frame = NSRect(x: 52, y: H - 58, width: W - 170, height: 16)
+        sub.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        sub.textColor = TH.dim(0.55)
+        sub.stringValue = "Rien n'est bloqué ni supprimé sans votre clic. Lecture de vos Contacts et de vos envois…"
+        card.addSubview(sub)
+        let close = GlassButton(frame: NSRect(x: W - 112, y: H - 46, width: 96, height: 30), title: "Fermer", icon: "xmark", compact: true)
+        close.onClick = { [weak self] _ in self?.onClose?() }
+        card.addSubview(close)
+
+        scroll.frame = NSRect(x: 10, y: 10, width: W - 20, height: H - 76)
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        card.addSubview(scroll)
+        rebuild()
+    }
+
+    /// Contacts et envois : relus hors du fil principal, BUDs au travail.
+    private func loadKnowledge() {
+        BudAgentManager.shared.onExpression?(.working, 20)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            MailKnown.shared.refresh()
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                for m in s.items { s.know[m.uid] = MailKnown.shared.knowledge(of: m, inbox: s.inbox) }
+                let gaps = Set(s.know.values.flatMap { $0.gaps })
+                let known = s.items.filter { s.know[$0.uid]?.isKnown == true }.count
+                s.sub.stringValue = "\(s.items.count) signalé\(s.items.count > 1 ? "s" : "") · \(known) d'expéditeurs connus. Rien n'est bloqué ni supprimé sans votre clic."
+                    + (gaps.isEmpty ? "" : "  ⚠︎ " + gaps.joined(separator: " · "))
+                s.sub.toolTip = gaps.joined(separator: "\n")
+                BudAgentManager.shared.onExpression?(.reflection, 2)
+                s.rebuild()
+            }
+        }
+    }
+
+    private func rebuild() {
+        let w = scroll.bounds.width - 4
+        let rowH: CGFloat = 132, gap: CGFloat = 10
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: w, height: max(scroll.bounds.height, CGFloat(items.count) * (rowH + gap))))
+        if items.isEmpty {
+            doc.addSubview(mkLabel("Aucun message signalé. Rien à décider.", NSRect(x: 0, y: 40, width: w, height: 20), 13, .medium, alpha: 0.5, .center))
+        }
+        for (i, m) in items.enumerated() {
+            doc.addSubview(row(m, NSRect(x: 0, y: CGFloat(i) * (rowH + gap), width: w, height: rowH)))
+        }
+        scroll.documentView = doc
+        ThemeRegistry.shared.prune()
+    }
+
+    private func row(_ m: MailMessage, _ f: NSRect) -> NSView {
+        let v = NSView(frame: f)
+        v.wantsLayer = true
+        v.layer?.cornerRadius = 16
+        v.layer?.backgroundColor = TH.fill(0.06).cgColor
+        v.layer?.borderWidth = 1
+        v.layer?.borderColor = m.threat.level.color.withAlphaComponent(0.45).cgColor
+        let W = f.width, H = f.height
+        let lvl = m.threat.level
+
+        // Le niveau, en capsule.
+        let pill = NSView(frame: NSRect(x: 12, y: H - 30, width: 96, height: 20))
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = 10
+        pill.layer?.backgroundColor = lvl.color.withAlphaComponent(0.2).cgColor
+        let pl = mkLabel("\(lvl.label) · \(min(100, m.threat.score))", NSRect(x: 0, y: 2, width: 96, height: 15), 10.5, .bold, alpha: 1, .center)
+        pl.textColor = lvl.color
+        pill.addSubview(pl)
+        v.addSubview(pill)
+
+        v.addSubview(mkLabel(m.shortSender, NSRect(x: 118, y: H - 29, width: W - 230, height: 17), 13, .bold))
+        v.addSubview(mkLabel(m.shortDate, NSRect(x: W - 110, y: H - 28, width: 98, height: 15), 10.5, .medium, alpha: 0.45, .right))
+        v.addSubview(mkLabel("<\(m.address)>  ·  \(m.subject.isEmpty ? "(sans objet)" : m.subject)",
+                             NSRect(x: 12, y: H - 50, width: W - 24, height: 15), 11, .medium, alpha: 0.6))
+
+        // Ce qu'on sait de l'expéditeur.
+        let k = know[m.uid]
+        let knownText = k.map { $0.labels.joined(separator: " · ") } ?? "Lecture de vos Contacts et envois…"
+        let kl = mkLabel("Expéditeur : " + knownText, NSRect(x: 12, y: H - 70, width: W - 24, height: 15), 11, .semibold)
+        kl.textColor = k == nil ? TH.dim(0.45) : (k!.isKnown ? ThreatLevel.clean.color : warnColor)
+        v.addSubview(kl)
+
+        // Les indices relevés.
+        var why = m.threat.reasons.prefix(3).joined(separator: " · ")
+        if !m.attachments.isEmpty { why += (why.isEmpty ? "" : " · ") + "pièces jointes : " + m.attachments.prefix(3).joined(separator: ", ") }
+        let wl = mkLabel("Indices : " + (why.isEmpty ? "—" : why), NSRect(x: 12, y: H - 89, width: W - 24, height: 15), 11, .regular, alpha: 0.75)
+        wl.toolTip = m.threat.reasons.joined(separator: "\n")
+        v.addSubview(wl)
+
+        // Les choix, ou leur résultat.
+        if let o = outcome[m.uid] {
+            let (text, ok) = o
+            let l = mkLabel(text, NSRect(x: 12, y: 12, width: W - 24, height: 17), 12, .semibold)
+            l.textColor = ok ? ThreatLevel.clean.color : dangerColor
+            v.addSubview(l)
+            return v
+        }
+        if busy.contains(m.uid) {
+            v.addSubview(mkLabel("Opération en cours sur le serveur…", NSRect(x: 12, y: 12, width: W - 24, height: 17), 12, .semibold, alpha: 0.6))
+            return v
+        }
+        let safe = GlassButton(frame: NSRect(x: 12, y: 8, width: 150, height: 30), title: "Marquer sain", icon: "checkmark.shield", compact: true)
+        safe.toolTip = "Ce message est légitime. Vous pourrez mémoriser l'adresse ou le domaine."
+        safe.onClick = { [weak self] b in self?.safeMenu(m, from: b) }
+        let block = GlassButton(frame: NSRect(x: W - 240, y: 8, width: 110, height: 30), title: "Bloquer", icon: "hand.raised.slash", compact: true)
+        block.toolTip = "Retenir l'expéditeur comme bloqué et déplacer ses messages dans les indésirables du compte."
+        block.onClick = { [weak self] b in self?.blockMenu(m, from: b) }
+        let del = GlassButton(frame: NSRect(x: W - 122, y: 8, width: 110, height: 30), title: "Supprimer", icon: "trash", compact: true)
+        del.destructive = true
+        del.onClick = { [weak self] _ in self?.delete(m) }
+        [safe, block, del].forEach { $0.frame.size.width = max($0.frame.width, $0.idealWidth()); v.addSubview($0) }
+        del.frame.origin.x = W - 12 - del.frame.width
+        block.frame.origin.x = del.frame.minX - 8 - block.frame.width
+        let canAct = MailRouter.gmailReady && !m.uid.isEmpty
+        block.enabledFlag = canAct
+        del.enabledFlag = canAct
+        if !canAct { block.toolTip = "Demande un compte relié (Gmail)"; del.toolTip = block.toolTip }
+        return v
+    }
+
+    // ── Marquer sain ──
+
+    private func safeMenu(_ m: MailMessage, from b: NSView) {
+        let a = m.address.lowercased(), d = MailGuard.domain(of: a)
+        let menu = NSMenu()
+        func item(_ t: String, _ f: @escaping () -> Void) {
+            let i = NSMenuItem(title: t, action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+            let tg = MenuTarget(f)
+            i.target = tg
+            i.representedObject = tg
+            menu.addItem(i)
+        }
+        item("Sain cette fois (sans mémoriser)") { [weak self] in
+            self?.finish(m, "✓ Marqué sain pour cette fois.", ok: true)
+        }
+        item("Toujours faire confiance à \(a)") { [weak self] in
+            MailTrust.shared.trust(address: a, domain: nil)
+            self?.finish(m, "✓ \(a) est désormais de confiance (si l'envoi est authentifié).", ok: true)
+            self?.onTrustChanged?()
+        }
+        if !d.isEmpty && !MailTrust.publicDomains.contains(d) {
+            item("Toujours faire confiance à tout @\(d)") { [weak self] in
+                MailTrust.shared.trust(address: nil, domain: d)
+                self?.finish(m, "✓ Le domaine \(d) est désormais de confiance (si l'envoi est authentifié).", ok: true)
+                self?.onTrustChanged?()
+            }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
+    }
+
+    // ── Bloquer ──
+
+    private func blockMenu(_ m: MailMessage, from b: NSView) {
+        let a = m.address.lowercased(), d = MailGuard.domain(of: a)
+        let menu = NSMenu()
+        func item(_ t: String, _ f: @escaping () -> Void) {
+            let i = NSMenuItem(title: t, action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+            let tg = MenuTarget(f)
+            i.target = tg
+            i.representedObject = tg
+            menu.addItem(i)
+        }
+        item("Bloquer l'adresse \(a)") { [weak self] in self?.block(m, address: a, domain: nil) }
+        if !d.isEmpty && !MailTrust.publicDomains.contains(d) {
+            item("Bloquer tout le domaine @\(d)") { [weak self] in self?.block(m, address: nil, domain: d) }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
+    }
+
+    private func block(_ m: MailMessage, address: String?, domain: String?) {
+        // Les messages présents de cet expéditeur (ou domaine) : ils partent
+        // dans les indésirables du compte, sur votre décision.
+        let targets = inbox.filter { x in
+            let xa = x.address.lowercased()
+            if let a = address { return xa == a }
+            if let d = domain { return MailGuard.domain(of: xa) == d }
+            return false
+        }.map { $0.uid }.filter { !$0.isEmpty }
+        let uids = Array(Set(targets + [m.uid]))
+        let who = address ?? "@" + (domain ?? "")
+        busy.insert(m.uid)
+        rebuild()
+        SecurityOps.run("Blocage de \(who)…", success: "\(who) bloqué · \(uids.count) message\(uids.count > 1 ? "s" : "") en indésirables",
+                        { MailRouter.quarantine(uids) }) { [weak self] err in
+            guard let s = self else { return }
+            s.busy.remove(m.uid)
+            if let e = err {
+                // Le serveur a refusé : rien n'est retenu, pour ne pas
+                // afficher un blocage qui n'a pas eu lieu.
+                s.finish(m, "✕ Échec : \(e)", ok: false)
+            } else {
+                MailTrust.shared.block(address: address, domain: domain)
+                s.finish(m, "✓ \(who) bloqué : \(uids.count) message\(uids.count > 1 ? "s" : "") déplacé\(uids.count > 1 ? "s" : "") dans les indésirables.", ok: true)
+                s.onRemoved?(Set(uids))
+                s.onTrustChanged?()
+            }
+        }
+    }
+
+    // ── Supprimer ──
+
+    private func delete(_ m: MailMessage) {
+        let a = NSAlert()
+        a.messageText = "Mettre ce message à la corbeille ?"
+        a.informativeText = "« \(m.subject) »\nde \(m.shortSender) <\(m.address)>\n\nIl part dans la corbeille de votre compte, d'où vous pouvez le récupérer."
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Annuler")
+        let ok = a.addButton(withTitle: "Mettre à la corbeille")
+        ok.hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertSecondButtonReturn else { return }
+        busy.insert(m.uid)
+        rebuild()
+        SecurityOps.run("Suppression du message…", success: "Message mis à la corbeille",
+                        { MailRouter.trash([m.uid]) }) { [weak self] err in
+            guard let s = self else { return }
+            s.busy.remove(m.uid)
+            if let e = err {
+                s.finish(m, "✕ Échec : \(e)", ok: false)
+            } else {
+                s.finish(m, "✓ Mis à la corbeille du compte.", ok: true)
+                s.onRemoved?([m.uid])
+            }
+        }
+    }
+
+    private func finish(_ m: MailMessage, _ text: String, ok: Bool) {
+        outcome[m.uid] = (text, ok)
+        onStatus?(text)
+        rebuild()
+    }
+}
+
+/// Une entrée de menu portée par une fermeture.
+final class MenuTarget: NSObject {
+    private let f: () -> Void
+    init(_ f: @escaping () -> Void) { self.f = f }
+    @objc func fire(_ sender: Any?) { f() }
+}
+EOF_BUDMAILREVIEW_SWIFT
+
 cat << 'EOF_BUDMAILSYNC_SWIFT' > "$SRC_DIR/BudMailSync.swift"
 import Cocoa
 
@@ -19119,6 +19584,316 @@ final class MailSync {
     }
 }
 EOF_BUDMAILSYNC_SWIFT
+
+cat << 'EOF_BUDMAILTRUST_SWIFT' > "$SRC_DIR/BudMailTrust.swift"
+import Cocoa
+import Contacts
+
+// ═══════════════════════════════════════════════════════════
+//  Qui est l'expéditeur ?
+//
+//  Un message peut avoir l'air suspect et venir d'un proche :
+//  avant de proposer quoi que ce soit, BUD dit ce qu'il sait
+//  vraiment de l'expéditeur.
+//
+//    • Contacts       l'adresse figure dans Contacts (macOS),
+//                     si vous en donnez l'accès ;
+//    • Écrit à        vous lui avez déjà écrit — les
+//                     destinataires de vos derniers envois,
+//                     relus dans le dossier « Envoyés » ;
+//    • Historique     combien de messages de cette adresse sont
+//                     déjà dans la boîte ;
+//    • Domaine        le domaine apparaît dans vos contacts ou
+//                     vos envois (sauf messageries grand public :
+//                     un « gmail.com » ne dit rien de personne) ;
+//    • Vos décisions  confiance ou blocage que vous avez choisis.
+//
+//  Ce sont des indices, affichés à côté des signaux de risque.
+//  Ils ne décident rien : vous décidez.
+// ═══════════════════════════════════════════════════════════
+
+/// Vos décisions : expéditeurs et domaines de confiance, bloqués.
+/// Gardées dans le dossier de BUD ; ce ne sont pas des secrets.
+final class MailTrust {
+    static let shared = MailTrust()
+    private struct Store: Codable {
+        var trustedAddresses: [String] = []
+        var trustedDomains: [String] = []
+        var blockedAddresses: [String] = []
+        var blockedDomains: [String] = []
+    }
+    private var s = Store()
+    private let url = budSupportDir.appendingPathComponent("mail-trust.json")
+    private let lock = NSLock()
+
+    init() {
+        if let d = try? Data(contentsOf: url), let v = try? JSONDecoder().decode(Store.self, from: d) { s = v }
+    }
+    private func save() {
+        let e = JSONEncoder(); e.outputFormatting = .prettyPrinted
+        if let d = try? e.encode(s) { try? d.write(to: url, options: .atomic) }
+    }
+
+    func isTrusted(address a: String, domain d: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return s.trustedAddresses.contains(a.lowercased()) || (!d.isEmpty && s.trustedDomains.contains(d.lowercased()))
+    }
+    func isBlocked(address a: String, domain d: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return s.blockedAddresses.contains(a.lowercased()) || (!d.isEmpty && s.blockedDomains.contains(d.lowercased()))
+    }
+
+    func trust(address: String?, domain: String?) {
+        lock.lock()
+        if let a = address?.lowercased(), !a.isEmpty {
+            if !s.trustedAddresses.contains(a) { s.trustedAddresses.append(a) }
+            s.blockedAddresses.removeAll { $0 == a }
+        }
+        if let d = domain?.lowercased(), !d.isEmpty {
+            if !s.trustedDomains.contains(d) { s.trustedDomains.append(d) }
+            s.blockedDomains.removeAll { $0 == d }
+        }
+        save()
+        lock.unlock()
+    }
+
+    func block(address: String?, domain: String?) {
+        lock.lock()
+        if let a = address?.lowercased(), !a.isEmpty {
+            if !s.blockedAddresses.contains(a) { s.blockedAddresses.append(a) }
+            s.trustedAddresses.removeAll { $0 == a }
+        }
+        if let d = domain?.lowercased(), !d.isEmpty {
+            if !s.blockedDomains.contains(d) { s.blockedDomains.append(d) }
+            s.trustedDomains.removeAll { $0 == d }
+        }
+        save()
+        lock.unlock()
+    }
+
+    func forget(_ entry: String) {
+        lock.lock()
+        let e = entry.lowercased()
+        s.trustedAddresses.removeAll { $0 == e }
+        s.trustedDomains.removeAll { $0 == e }
+        s.blockedAddresses.removeAll { $0 == e }
+        s.blockedDomains.removeAll { $0 == e }
+        save()
+        lock.unlock()
+    }
+
+    var trustedList: [String] { lock.lock(); defer { lock.unlock() }; return s.trustedAddresses + s.trustedDomains.map { "@" + $0 } }
+    var blockedList: [String] { lock.lock(); defer { lock.unlock() }; return s.blockedAddresses + s.blockedDomains.map { "@" + $0 } }
+
+    /// Les messageries grand public : leur domaine ne désigne personne.
+    static let publicDomains: Set<String> = [
+        "gmail.com", "googlemail.com", "outlook.com", "outlook.fr", "hotmail.com", "hotmail.fr", "live.com", "live.fr",
+        "msn.com", "yahoo.com", "yahoo.fr", "icloud.com", "me.com", "mac.com", "aol.com", "orange.fr", "wanadoo.fr",
+        "free.fr", "sfr.fr", "neuf.fr", "laposte.net", "bbox.fr", "gmx.fr", "gmx.com", "gmx.de", "protonmail.com",
+        "proton.me", "pm.me", "yandex.com", "mail.com", "numericable.fr", "club-internet.fr"
+    ]
+}
+
+/// Ce que BUD sait d'un expéditeur, vraiment.
+struct SenderKnowledge {
+    var inContacts = false
+    var wroteTo = false
+    var domainKnown = false
+    var previous = 0
+    var trusted = false
+    var blocked = false
+    /// Pourquoi une source manque : Contacts refusé, Envoyés illisible…
+    var gaps: [String] = []
+
+    var isKnown: Bool { inContacts || wroteTo || trusted || previous >= 3 }
+
+    var labels: [String] {
+        var l: [String] = []
+        if trusted { l.append("de confiance (votre choix)") }
+        if blocked { l.append("bloqué (votre choix)") }
+        if inContacts { l.append("dans vos Contacts") }
+        if wroteTo { l.append("vous lui avez écrit") }
+        if previous > 0 { l.append("\(previous) message\(previous > 1 ? "s" : "") reçu\(previous > 1 ? "s" : "") avant") }
+        if domainKnown && !inContacts && !wroteTo { l.append("domaine déjà connu") }
+        if l.isEmpty { l.append("expéditeur inconnu") }
+        return l
+    }
+}
+
+final class MailKnown {
+    static let shared = MailKnown()
+
+    private var contacts: Set<String> = []
+    private var contactDomains: Set<String> = []
+    private var sent: Set<String> = []
+    private var sentDomains: Set<String> = []
+    private(set) var contactsGap: String?
+    private(set) var sentGap: String?
+    private var loadedAt: Date?
+    private let lock = NSLock()
+    private let file = budSupportDir.appendingPathComponent("mail-known.json")
+
+    private struct Cache: Codable { var sent: [String]; var date: Date }
+
+    init() {
+        if let d = try? Data(contentsOf: file), let c = try? JSONDecoder().decode(Cache.self, from: d) {
+            sent = Set(c.sent)
+            sentDomains = Set(sent.map { MailGuard.domain(of: $0) }.filter { !MailTrust.publicDomains.contains($0) })
+        }
+    }
+
+    /// Relit Contacts et les Envoyés, au plus une fois toutes les six heures
+    /// (ou de force). Bloquant : à appeler hors du fil principal.
+    func refresh(force: Bool = false) {
+        lock.lock()
+        let fresh = loadedAt.map { Date().timeIntervalSince($0) < 6 * 3600 } ?? false
+        lock.unlock()
+        if fresh && !force { return }
+        loadContacts()
+        loadSent()
+        lock.lock(); loadedAt = Date(); lock.unlock()
+    }
+
+    private func loadContacts() {
+        let store = CNContactStore()
+        var status = CNContactStore.authorizationStatus(for: .contacts)
+        if status == .notDetermined {
+            let sem = DispatchSemaphore(value: 0)
+            store.requestAccess(for: .contacts) { _, _ in sem.signal() }
+            _ = sem.wait(timeout: .now() + 60)
+            status = CNContactStore.authorizationStatus(for: .contacts)
+        }
+        guard status == .authorized else {
+            lock.lock()
+            contactsGap = "Contacts non autorisés (Réglages Système → Confidentialité → Contacts)"
+            lock.unlock()
+            return
+        }
+        var found: Set<String> = []
+        let req = CNContactFetchRequest(keysToFetch: [CNContactEmailAddressesKey as CNKeyDescriptor])
+        do {
+            try store.enumerateContacts(with: req) { c, _ in
+                for e in c.emailAddresses { found.insert((e.value as String).lowercased()) }
+            }
+            lock.lock()
+            contacts = found
+            contactDomains = Set(found.map { MailGuard.domain(of: $0) }.filter { !MailTrust.publicDomains.contains($0) })
+            contactsGap = nil
+            lock.unlock()
+        } catch {
+            lock.lock(); contactsGap = "Contacts illisibles : \(error.localizedDescription)"; lock.unlock()
+        }
+    }
+
+    private func loadSent() {
+        guard MailRouter.gmailReady, let (user, auth) = MailRouter.mode() else {
+            lock.lock(); sentGap = "Envois non lus : aucun compte relié"; lock.unlock()
+            return
+        }
+        switch GmailClient.sentRecipients(user: user, auth: auth) {
+        case .success(let set):
+            let me = user.lowercased()
+            let clean = set.filter { $0 != me }
+            lock.lock()
+            sent = clean
+            sentDomains = Set(clean.map { MailGuard.domain(of: $0) }.filter { !MailTrust.publicDomains.contains($0) })
+            sentGap = nil
+            lock.unlock()
+            if let d = try? JSONEncoder().encode(Cache(sent: Array(clean), date: Date())) {
+                try? d.write(to: file, options: .atomic)
+            }
+        case .failure(let e):
+            lock.lock(); sentGap = "Envois non lus : \(e.message)"; lock.unlock()
+        }
+    }
+
+    /// Ce qu'on sait de l'expéditeur de `m`, au vu de la boîte `inbox`.
+    func knowledge(of m: MailMessage, inbox: [MailMessage]) -> SenderKnowledge {
+        let a = m.address.lowercased()
+        let d = MailGuard.domain(of: a)
+        var k = SenderKnowledge()
+        lock.lock()
+        k.inContacts = contacts.contains(a)
+        k.wroteTo = sent.contains(a)
+        k.domainKnown = !MailTrust.publicDomains.contains(d) && (contactDomains.contains(d) || sentDomains.contains(d))
+        if let g = contactsGap { k.gaps.append(g) }
+        if let g = sentGap { k.gaps.append(g) }
+        lock.unlock()
+        k.previous = inbox.filter { $0.address.lowercased() == a && $0.uid != m.uid }.count
+        k.trusted = MailTrust.shared.isTrusted(address: a, domain: d)
+        k.blocked = MailTrust.shared.isBlocked(address: a, domain: d)
+        return k
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Les destinataires de vos derniers envois, sur le serveur
+// ═══════════════════════════════════════════════════════════
+
+extension GmailClient {
+    /// Les adresses des champs À et Cc de vos `limit` derniers messages
+    /// envoyés. Le dossier « Envoyés » est demandé par son rôle (\Sent) :
+    /// son nom est localisé.
+    static func sentRecipients(user: String, auth: GmailAuthMode, limit: Int = 300) -> Result<Set<String>, HubError> {
+        guard let s = TLSLineSocket(host: imapHost, port: 993) else { return .failure(HubError(message: "IMAP injoignable")) }
+        defer { s.close() }
+        _ = s.readLine()
+        switch auth {
+        case .appPassword(let p): s.write("k1 LOGIN \"\(user)\" \"\(normalizedPassword(p))\"")
+        case .oauth(let token):   s.write("k1 AUTHENTICATE XOAUTH2 \(token)")
+        }
+        var logged = false
+        while let l = s.readLine() {
+            if l.hasPrefix("k1 OK") { logged = true; break }
+            if l.hasPrefix("k1 NO") || l.hasPrefix("k1 BAD") { break }
+            if l.hasPrefix("+ ") { s.write("") }
+        }
+        guard logged else { return .failure(HubError(message: "identifiants refusés")) }
+
+        var box = ""
+        s.write("k2 LIST (SPECIAL-USE) \"\" \"*\"")
+        while let l = s.readLine() {
+            if l.hasPrefix("k2 ") { break }
+            if l.contains("\\Sent"), let last = l.range(of: "\"", options: .backwards) {
+                let head = l[l.startIndex..<last.lowerBound]
+                if let open = head.range(of: "\"", options: .backwards) { box = String(head[open.upperBound...]) }
+            }
+        }
+        guard !box.isEmpty else { return .failure(HubError(message: "dossier « Envoyés » introuvable")) }
+        s.write("k3 EXAMINE \"\(box)\"")
+        var opened = false
+        while let l = s.readLine() {
+            if l.hasPrefix("k3 OK") { opened = true; break }
+            if l.hasPrefix("k3 ") { break }
+        }
+        guard opened else { return .failure(HubError(message: "« Envoyés » refusé par le serveur")) }
+
+        s.write("k4 UID SEARCH ALL")
+        var uids: [Int] = []
+        while let l = s.readLine() {
+            if l.hasPrefix("k4 ") { break }
+            if l.hasPrefix("* SEARCH") {
+                uids += l.dropFirst(8).split(separator: " ").compactMap { Int($0) }
+            }
+        }
+        let last = uids.suffix(limit)
+        guard !last.isEmpty else { return .success([]) }
+        s.write("k5 UID FETCH \(last.map(String.init).joined(separator: ",")) (BODY.PEEK[HEADER.FIELDS (TO CC)])")
+        var out: Set<String> = []
+        let re = try? NSRegularExpression(pattern: "[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}")
+        while let l = s.readLine(timeout: 30) {
+            if l.hasPrefix("k5 ") { break }
+            guard let re = re else { continue }
+            let ns = l as NSString
+            for m in re.matches(in: l, range: NSRange(location: 0, length: ns.length)) {
+                out.insert(ns.substring(with: m.range).lowercased())
+            }
+        }
+        s.write("k9 LOGOUT")
+        return .success(out)
+    }
+}
+EOF_BUDMAILTRUST_SWIFT
 
 cat << 'EOF_BUDMUSIC_SWIFT' > "$SRC_DIR/BudMusic.swift"
 import Cocoa
@@ -28207,6 +28982,503 @@ final class ShortcutsWindow: NSWindowController {
 }
 EOF_BUDUI_SWIFT
 
+cat << 'EOF_BUDUNINSTALL_SWIFT' > "$SRC_DIR/BudUninstall.swift"
+import Cocoa
+import UniformTypeIdentifiers
+
+// ═══════════════════════════════════════════════════════════
+//  Désinstaller une application, proprement
+//
+//  On choisit n'importe quelle application. BUD :
+//
+//    1. refuse les applications protégées — macOS, celles
+//       d'Apple, BUD lui-même ;
+//    2. cherche ce qu'elle a laissé, et seulement ce qui existe
+//       vraiment sur le disque : Application Support,
+//       Preferences (et ByHost), Caches, Logs, Saved Application
+//       State, HTTPStorages, WebKit, Cookies, Containers, Group
+//       Containers, Application Scripts, LaunchAgents — dans
+//       votre bibliothèque, et pour quelques dossiers, dans
+//       celle du système ;
+//    3. dit si elle est ouverte, et propose de la quitter ;
+//    4. montre la liste exacte, taille réelle de chaque élément,
+//       avec des cases à cocher. Ce qui correspond par
+//       identifiant de paquet est coché ; ce qui ne correspond
+//       que par le nom ne l'est pas — à vous de voir.
+//
+//  Rien ne part sans votre validation. Ce qui part va à la
+//  Corbeille par le Finder (NSWorkspace.recycle), qui demande
+//  lui-même le mot de passe administrateur quand il le faut ;
+//  chaque échec garde sa vraie raison.
+// ═══════════════════════════════════════════════════════════
+
+struct UninstallItem {
+    enum Match { case bundle, identifier, name }
+    var url: URL
+    var bytes: Int64
+    var match: Match
+    /// Hors de votre dossier : le Finder demandera le mot de passe.
+    var needsAdmin: Bool
+    var selected: Bool
+
+    var matchLabel: String {
+        switch match {
+        case .bundle: return "l'application"
+        case .identifier: return "par identifiant"
+        case .name: return "par nom — à vérifier"
+        }
+    }
+}
+
+struct UninstallPlan {
+    var app: URL
+    var name: String
+    var bundleID: String
+    var version: String
+    var items: [UninstallItem]
+    var running: [NSRunningApplication]
+    var total: Int64 { items.reduce(0) { $0 + $1.bytes } }
+}
+
+enum AppUninstaller {
+
+    /// Pourquoi cette application ne peut pas être désinstallée ici, ou nil.
+    static func protectedReason(_ url: URL, bundleID: String?) -> String? {
+        let p = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard url.pathExtension.lowercased() == "app" else { return "ce n'est pas une application (.app)" }
+        if p.hasPrefix("/System/") { return "application du système macOS, protégée" }
+        guard let id = bundleID, !id.isEmpty else { return "identifiant de paquet introuvable : BUD ne peut pas en retrouver les fichiers sûrement" }
+        if id.hasPrefix("com.apple.") { return "application d'Apple, livrée avec macOS" }
+        if id == Bundle.main.bundleIdentifier || p == Bundle.main.bundlePath { return "c'est BUD lui-même" }
+        if p.hasPrefix("/Applications/Utilities/") { return "utilitaire du système" }
+        return nil
+    }
+
+    /// Le scan : bloquant, hors du fil principal.
+    static func scan(_ app: URL) -> Result<UninstallPlan, HubError> {
+        guard let b = Bundle(url: app) else { return .failure(HubError(message: "paquet illisible")) }
+        let id = b.bundleIdentifier
+        if let why = protectedReason(app, bundleID: id) { return .failure(HubError(message: why)) }
+        let bid = id!
+        let name = (b.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? (b.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? app.deletingPathExtension().lastPathComponent
+        let fileName = app.deletingPathExtension().lastPathComponent
+        let version = (b.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let lib = home.appendingPathComponent("Library")
+        let sys = URL(fileURLWithPath: "/Library")
+        var found: [URL: UninstallItem.Match] = [:]
+
+        func add(_ u: URL, _ m: UninstallItem.Match) {
+            guard fm.fileExists(atPath: u.path) else { return }
+            if let old = found[u], old == .identifier { return }
+            found[u] = m
+        }
+        // Les noms : celui du paquet et celui du fichier. Trop courts ou trop
+        // communs, ils ne disent rien — on ne s'en sert pas.
+        let generic: Set<String> = ["app", "data", "cache", "caches", "logs", "temp", "tmp", "backup", "support", "update", "updates", "helper"]
+        let names = Set([name, fileName]).filter { $0.count >= 4 && !generic.contains($0.lowercased()) }
+
+        // Dans votre bibliothèque.
+        for dir in ["Application Support", "Caches", "Logs", "HTTPStorages", "WebKit", "Containers",
+                    "Application Scripts", "Saved Application State"] {
+            let base = lib.appendingPathComponent(dir)
+            add(base.appendingPathComponent(bid), .identifier)
+            add(base.appendingPathComponent(bid + ".savedState"), .identifier)
+            add(base.appendingPathComponent(bid + ".binarycookies"), .identifier)
+            if ["Application Support", "Caches", "Logs"].contains(dir) {
+                for n in names { add(base.appendingPathComponent(n), .name) }
+            }
+        }
+        add(lib.appendingPathComponent("Cookies/\(bid).binarycookies"), .identifier)
+        add(lib.appendingPathComponent("Preferences/\(bid).plist"), .identifier)
+        // Les préférences voisines (« id.helper.plist ») et ByHost (« id.<UUID>.plist »).
+        for dir in ["Preferences", "Preferences/ByHost", "LaunchAgents"] {
+            let base = lib.appendingPathComponent(dir)
+            if let list = try? fm.contentsOfDirectory(atPath: base.path) {
+                for f in list where f.hasPrefix(bid + ".") && f.hasSuffix(".plist") {
+                    add(base.appendingPathComponent(f), .identifier)
+                }
+            }
+        }
+        // Les conteneurs de groupe : « TEAMID.id » ou « group.id ».
+        let groups = lib.appendingPathComponent("Group Containers")
+        if let list = try? fm.contentsOfDirectory(atPath: groups.path) {
+            for f in list where f.hasSuffix("." + bid) || f == "group." + bid {
+                add(groups.appendingPathComponent(f), .identifier)
+            }
+        }
+        // Les rapports de plantage de cette application.
+        let reports = lib.appendingPathComponent("Logs/DiagnosticReports")
+        if let list = try? fm.contentsOfDirectory(atPath: reports.path) {
+            for f in list where names.contains(where: { f.hasPrefix($0 + "_") || f.hasPrefix($0 + "-") }) {
+                add(reports.appendingPathComponent(f), .name)
+            }
+        }
+        // Dans la bibliothèque du système : agents et démons de lancement,
+        // supports partagés. Le Finder demandera le mot de passe.
+        for dir in ["LaunchAgents", "LaunchDaemons", "PrivilegedHelperTools"] {
+            let base = sys.appendingPathComponent(dir)
+            if let list = try? fm.contentsOfDirectory(atPath: base.path) {
+                for f in list where f.hasPrefix(bid) { add(base.appendingPathComponent(f), .identifier) }
+            }
+        }
+        add(sys.appendingPathComponent("Application Support/\(bid)"), .identifier)
+        for n in names { add(sys.appendingPathComponent("Application Support/\(n)"), .name) }
+
+        // Jamais rien de partagé avec une autre application installée : un
+        // dossier au nom de l'éditeur peut servir à plusieurs de ses apps.
+        var items: [UninstallItem] = [UninstallItem(url: app, bytes: CleanupScan.size(app), match: .bundle,
+                                                    needsAdmin: !fm.isWritableFile(atPath: app.deletingLastPathComponent().path),
+                                                    selected: true)]
+        for (u, m) in found.sorted(by: { $0.key.path < $1.key.path }) {
+            let admin = !u.path.hasPrefix(home.path)
+            items.append(UninstallItem(url: u, bytes: CleanupScan.size(u), match: m, needsAdmin: admin,
+                                       selected: m == .identifier))
+        }
+        let running = NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == bid || $0.bundleURL?.standardizedFileURL == app.standardizedFileURL
+        }
+        return .success(UninstallPlan(app: app, name: name, bundleID: bid, version: version, items: items, running: running))
+    }
+
+    /// Quitte l'application proprement, en attendant jusqu'à `timeout`.
+    /// Rend nil si elle est fermée, sinon la raison.
+    static func quit(_ apps: [NSRunningApplication], timeout: TimeInterval = 8) -> String? {
+        for a in apps { a.terminate() }
+        let until = Date().addingTimeInterval(timeout)
+        while Date() < until {
+            if apps.allSatisfy({ $0.isTerminated }) { return nil }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        return "l'application n'a pas quitté (document non enregistré ? fenêtre de dialogue ouverte ?)"
+    }
+
+    struct Outcome {
+        var trashed: [URL] = []
+        var freed: Int64 = 0
+        var failures: [String] = []
+    }
+
+    /// Met les éléments choisis à la Corbeille, un par un, par le Finder.
+    /// Bloquant : hors du fil principal.
+    static func recycle(_ items: [UninstallItem], progress: (String) -> Void) -> Outcome {
+        var out = Outcome()
+        for (i, it) in items.enumerated() {
+            progress("\(i + 1)/\(items.count) · \(it.url.lastPathComponent)")
+            let sem = DispatchSemaphore(value: 0)
+            var err: Error?
+            DispatchQueue.main.async {
+                NSWorkspace.shared.recycle([it.url]) { _, e in err = e; sem.signal() }
+            }
+            if sem.wait(timeout: .now() + 120) == .timedOut {
+                out.failures.append("\(it.url.lastPathComponent) : le Finder n'a pas répondu")
+                continue
+            }
+            if let e = err {
+                let ns = e as NSError
+                let why = ns.code == NSUserCancelledError ? "mot de passe administrateur refusé ou annulé"
+                    : (ns.code == NSFileWriteNoPermissionError ? "droits insuffisants" : e.localizedDescription)
+                out.failures.append("\(it.url.lastPathComponent) : \(why)")
+            } else if FileManager.default.fileExists(atPath: it.url.path) {
+                out.failures.append("\(it.url.lastPathComponent) : toujours présent après la mise à la corbeille")
+            } else {
+                out.trashed.append(it.url)
+                out.freed += it.bytes
+            }
+        }
+        return out
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  La fiche de désinstallation
+// ═══════════════════════════════════════════════════════════
+
+final class UninstallSheet: NSView {
+    var onClose: (() -> Void)?
+    var onStatus: ((String) -> Void)?
+    var onDone: (() -> Void)?
+
+    private var plan: UninstallPlan
+    private let card = NSView()
+    private let scroll = NSScrollView()
+    private var totalLabel: NSTextField!
+    private var goBtn: GlassButton!
+    private var runningBar: NSView?
+    private var busy = false
+    private var resultText: (String, Bool)?
+
+    init(frame: NSRect, plan: UninstallPlan) {
+        self.plan = plan
+        super.init(frame: frame)
+        wantsLayer = true
+        build()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseDown(with e: NSEvent) {}
+    override func draw(_ dirty: NSRect) {
+        NSColor.black.withAlphaComponent(TH.dark ? 0.5 : 0.28).setFill()
+        bounds.fill()
+    }
+
+    private func build() {
+        subviews.forEach { $0.removeFromSuperview() }
+        card.subviews.forEach { $0.removeFromSuperview() }
+        let W = bounds.width - 16, H = bounds.height - 16
+        card.frame = NSRect(x: 8, y: 8, width: W, height: H)
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 20
+        card.layer?.backgroundColor = (TH.dark ? NSColor(calibratedWhite: 0.09, alpha: 0.97)
+                                               : NSColor(calibratedWhite: 0.98, alpha: 0.97)).cgColor
+        card.layer?.borderWidth = 0.8
+        card.layer?.borderColor = TH.fill(0.16).cgColor
+        addSubview(card)
+
+        let icon = NSImageView(frame: NSRect(x: 18, y: H - 62, width: 46, height: 46))
+        icon.image = NSWorkspace.shared.icon(forFile: plan.app.path)
+        card.addSubview(icon)
+        card.addSubview(mkLabel("Désinstaller \(plan.name)" + (plan.version.isEmpty ? "" : " \(plan.version)"),
+                                NSRect(x: 74, y: H - 36, width: W - 190, height: 22), 15.5, .bold))
+        card.addSubview(mkLabel("\(plan.bundleID)  ·  \(plan.items.count) élément\(plan.items.count > 1 ? "s" : "") trouvé\(plan.items.count > 1 ? "s" : "") · \(formatBytes(plan.total)) au total",
+                                NSRect(x: 74, y: H - 56, width: W - 190, height: 15), 11, .medium, alpha: 0.55))
+        let close = GlassButton(frame: NSRect(x: W - 112, y: H - 46, width: 96, height: 30), title: "Fermer", icon: "xmark", compact: true)
+        close.onClick = { [weak self] _ in self?.onClose?() }
+        card.addSubview(close)
+
+        var top = H - 76
+        // Ouverte : on propose de la quitter. Tant qu'elle tourne, rien ne part.
+        let stillRunning = plan.running.filter { !$0.isTerminated }
+        if !stillRunning.isEmpty {
+            let bar = NSView(frame: NSRect(x: 14, y: top - 40, width: W - 28, height: 36))
+            bar.wantsLayer = true
+            bar.layer?.cornerRadius = 12
+            bar.layer?.backgroundColor = warnColor.withAlphaComponent(0.16).cgColor
+            let l = mkLabel("\(plan.name) est ouverte : elle doit être quittée avant la désinstallation.",
+                            NSRect(x: 12, y: 10, width: W - 200, height: 16), 11.5, .semibold)
+            l.textColor = warnColor
+            bar.addSubview(l)
+            let q = GlassButton(frame: NSRect(x: W - 28 - 150, y: 4, width: 142, height: 28), title: "Quitter l'app", icon: "power", compact: true)
+            q.onClick = { [weak self] _ in self?.quitApp() }
+            bar.addSubview(q)
+            card.addSubview(bar)
+            runningBar = bar
+            top -= 46
+        }
+
+        scroll.frame = NSRect(x: 10, y: 62, width: W - 20, height: top - 66)
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        card.addSubview(scroll)
+        rebuildRows()
+
+        totalLabel = mkLabel("", NSRect(x: 18, y: 22, width: W - 300, height: 17), 12, .semibold)
+        card.addSubview(totalLabel)
+        let cancel = GlassButton(frame: NSRect(x: W - 280, y: 14, width: 100, height: 34), title: "Annuler")
+        cancel.onClick = { [weak self] _ in self?.onClose?() }
+        goBtn = GlassButton(frame: NSRect(x: W - 172, y: 14, width: 156, height: 34), title: "Mettre à la corbeille", icon: "trash", prominent: true)
+        goBtn.destructive = true
+        goBtn.onClick = { [weak self] _ in self?.confirm() }
+        card.addSubview(cancel)
+        card.addSubview(goBtn)
+        updateTotal()
+    }
+
+    private func rebuildRows() {
+        let w = scroll.bounds.width - 4, rowH: CGFloat = 44
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: w, height: max(scroll.bounds.height, CGFloat(plan.items.count) * rowH)))
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        for (i, it) in plan.items.enumerated() {
+            let y = CGFloat(i) * rowH
+            let cb = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggle(_:)))
+            cb.frame = NSRect(x: 6, y: y + 12, width: 20, height: 20)
+            cb.tag = i
+            cb.state = it.selected ? .on : .off
+            cb.isEnabled = !busy
+            doc.addSubview(cb)
+            let shown = it.url.path.hasPrefix(home) ? "~" + it.url.path.dropFirst(home.count) : it.url.path
+            let title = it.match == .bundle ? "\(plan.app.lastPathComponent)" : it.url.lastPathComponent
+            doc.addSubview(mkLabel(title, NSRect(x: 32, y: y + 4, width: w - 200, height: 17), 12.5, .semibold))
+            let sub = mkLabel(String(shown), NSRect(x: 32, y: y + 22, width: w - 200, height: 15), 10.5, .medium, alpha: 0.5)
+            sub.lineBreakMode = .byTruncatingMiddle
+            sub.toolTip = it.url.path
+            doc.addSubview(sub)
+            doc.addSubview(mkLabel(formatBytes(it.bytes), NSRect(x: w - 160, y: y + 4, width: 150, height: 17), 12, .semibold, alpha: 0.85, .right))
+            var tag = it.matchLabel
+            if it.needsAdmin { tag += " · mot de passe" }
+            let tl = mkLabel(tag, NSRect(x: w - 200, y: y + 22, width: 190, height: 15), 10, .medium, alpha: 0.5, .right)
+            if it.match == .name { tl.textColor = warnColor }
+            doc.addSubview(tl)
+        }
+        scroll.documentView = doc
+    }
+
+    @objc private func toggle(_ b: NSButton) {
+        guard plan.items.indices.contains(b.tag) else { return }
+        plan.items[b.tag].selected = b.state == .on
+        updateTotal()
+    }
+
+    private func updateTotal() {
+        let chosen = plan.items.filter { $0.selected }
+        let running = plan.running.contains { !$0.isTerminated }
+        if let r = resultText {
+            totalLabel.stringValue = r.0
+            totalLabel.textColor = r.1 ? ThreatLevel.clean.color : dangerColor
+        } else {
+            totalLabel.stringValue = "\(chosen.count) élément\(chosen.count > 1 ? "s" : "") coché\(chosen.count > 1 ? "s" : "") · \(formatBytes(chosen.reduce(0) { $0 + $1.bytes }))"
+            totalLabel.textColor = TH.text
+        }
+        goBtn.enabledFlag = !busy && !chosen.isEmpty && !running && resultText == nil
+        goBtn.toolTip = running ? "Quittez d'abord \(plan.name)." : nil
+    }
+
+    private func quitApp() {
+        let apps = plan.running
+        onStatus?("Fermeture de \(plan.name)…")
+        BudAgentManager.shared.onExpression?(.working, 12)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let err = AppUninstaller.quit(apps)
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                if let e = err {
+                    s.onStatus?("✕ Échec : \(e)")
+                    BudAgentManager.shared.onExpression?(.sad, 3)
+                } else {
+                    s.onStatus?("\(s.plan.name) est fermée.")
+                    BudAgentManager.shared.onExpression?(.neutral, 1)
+                }
+                s.build()
+            }
+        }
+    }
+
+    /// La validation explicite : la liste exacte de ce qui part.
+    private func confirm() {
+        let chosen = plan.items.filter { $0.selected }
+        guard !chosen.isEmpty else { return }
+        let a = NSAlert()
+        a.messageText = "Mettre \(chosen.count) élément\(chosen.count > 1 ? "s" : "") à la Corbeille ?"
+        let list = chosen.prefix(8).map { "• " + $0.url.lastPathComponent }.joined(separator: "\n")
+        a.informativeText = "\(plan.name) · \(formatBytes(chosen.reduce(0) { $0 + $1.bytes }))\n\n\(list)"
+            + (chosen.count > 8 ? "\n… et \(chosen.count - 8) autre\(chosen.count - 8 > 1 ? "s" : "")" : "")
+            + "\n\nTout part dans la Corbeille, d'où vous pouvez le remettre en place."
+            + (chosen.contains { $0.needsAdmin } ? " Le Finder demandera votre mot de passe pour les éléments du système." : "")
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Annuler")
+        let ok = a.addButton(withTitle: "Mettre à la Corbeille")
+        ok.hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertSecondButtonReturn else { return }
+        execute(chosen)
+    }
+
+    private func execute(_ chosen: [UninstallItem]) {
+        // Elle a pu être rouverte entre-temps.
+        if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == plan.bundleID }) {
+            plan.running = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == plan.bundleID }
+            onStatus?("✕ Échec : \(plan.name) est ouverte — quittez-la d'abord.")
+            BudAgentManager.shared.onExpression?(.sad, 3)
+            build()
+            return
+        }
+        busy = true
+        rebuildRows()
+        updateTotal()
+        let name = plan.name
+        let work: (AgentContext, @escaping (AgentResult) -> Void) -> Void = { ctx, finish in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let o = AppUninstaller.recycle(chosen) { ctx.progress($0) }
+                let ok = o.trashed.count
+                var cards = [BudCard(icon: "trash.fill", title: "LIBÉRÉ", value: formatBytes(o.freed),
+                                     detail: "\(ok) élément\(ok > 1 ? "s" : "") à la Corbeille", tint: ThreatLevel.clean.color)]
+                if let f = o.failures.first {
+                    cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS", value: "\(o.failures.count)",
+                                         detail: f, tint: dangerColor))
+                }
+                let r: AgentResult
+                if ok == 0 {
+                    r = AgentResult(status: .failure, expression: .sad,
+                                    headline: "✕ Échec de la désinstallation de \(name) : \(o.failures.first ?? "rien n'a pu être déplacé")",
+                                    cards: cards, hold: 5)
+                } else if !o.failures.isEmpty {
+                    r = AgentResult(status: .warning, expression: .annoyed,
+                                    headline: "\(name) : \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille (\(formatBytes(o.freed))), \(o.failures.count) en échec",
+                                    cards: cards, hold: 5)
+                } else {
+                    r = AgentResult(status: .success, expression: .happy,
+                                    headline: "✓ \(name) désinstallée : \(formatBytes(o.freed)) libérés, \(ok) élément\(ok > 1 ? "s" : "") à la Corbeille",
+                                    cards: cards, hold: 4)
+                }
+                finish(r)
+            }
+        }
+        let m = BudAgentManager.shared
+        let after: (AgentResult) -> Void = { [weak self] r in
+            guard let s = self else { return }
+            s.busy = false
+            s.resultText = (r.headline, r.status == .success)
+            s.onStatus?(r.headline)
+            s.onDone?()
+            s.rebuildRows()
+            s.updateTotal()
+        }
+        if m.agent("cleanup") != nil, m.state("cleanup").status != .running {
+            m.runTask("cleanup", title: "Désinstallation de \(name)", then: after, work)
+        } else {
+            m.onExpression?(.working, 60)
+            work(AgentContext(progress: { _ in })) { r in
+                DispatchQueue.main.async {
+                    m.onExpression?(r.expression, r.hold)
+                    after(r)
+                }
+            }
+        }
+    }
+}
+
+/// Choisir une application, la scanner, montrer la fiche.
+enum UninstallFlow {
+    static func choose(in host: NSView, onStatus: @escaping (String) -> Void, onDone: @escaping () -> Void) {
+        let p = NSOpenPanel()
+        p.directoryURL = URL(fileURLWithPath: "/Applications")
+        p.allowedContentTypes = [.applicationBundle]
+        p.allowsMultipleSelection = false
+        p.message = "Choisissez l'application à désinstaller. BUD montrera tout ce qu'il a trouvé avant de toucher à quoi que ce soit."
+        p.prompt = "Analyser"
+        NSApp.activate(ignoringOtherApps: true)
+        guard p.runModal() == .OK, let u = p.url else { return }
+        onStatus("Recherche des fichiers de \(u.deletingPathExtension().lastPathComponent)…")
+        BudAgentManager.shared.onExpression?(.working, 20)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = AppUninstaller.scan(u)
+            DispatchQueue.main.async {
+                switch r {
+                case .failure(let e):
+                    onStatus("✕ \(u.deletingPathExtension().lastPathComponent) : \(e.message)")
+                    BudAgentManager.shared.onExpression?(.sad, 3)
+                case .success(let plan):
+                    BudAgentManager.shared.onExpression?(.reflection, 2)
+                    onStatus("\(plan.items.count) élément\(plan.items.count > 1 ? "s" : "") trouvé\(plan.items.count > 1 ? "s" : "") pour \(plan.name) · \(formatBytes(plan.total)). Rien n'est touché sans votre validation.")
+                    let sheet = UninstallSheet(frame: host.bounds, plan: plan)
+                    sheet.autoresizingMask = [.width, .height]
+                    sheet.onStatus = onStatus
+                    sheet.onDone = onDone
+                    sheet.onClose = { [weak sheet] in sheet?.removeFromSuperview() }
+                    host.addSubview(sheet, positioned: .above, relativeTo: nil)
+                }
+            }
+        }
+    }
+}
+EOF_BUDUNINSTALL_SWIFT
+
 cat << 'EOF_BUDUPDATE_SWIFT' > "$SRC_DIR/BudUpdate.swift"
 import Cocoa
 import CryptoKit
@@ -31753,7 +33025,7 @@ fi
 FRAMEWORKS=(-framework Cocoa -framework IOKit -framework Carbon
             -framework Security -framework Network -framework CoreImage
             -framework Speech -framework AVFoundation
-            -framework CoreAudio -framework AudioToolbox -framework SceneKit -framework WebKit)
+            -framework CoreAudio -framework AudioToolbox -framework SceneKit -framework WebKit -framework Contacts)
 
 # ─────────────────────────────────────────────────────────────────
 #  Compilation
@@ -31860,6 +33132,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>12.0</string>
   <key>LSUIElement</key>
   <true/>
+  <key>NSContactsUsageDescription</key>
+  <string>BUD regarde si l'expéditeur d'un message signalé figure dans vos Contacts, pour vous aider à décider. Rien ne quitte votre Mac.</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>BUD utilise les événements système pour piloter Mail, la musique et l'apparence.</string>
   <key>NSDesktopFolderUsageDescription</key>

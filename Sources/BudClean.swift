@@ -304,15 +304,28 @@ final class CleanupPanelView: NSView {
                               NSRect(x: 0, y: 56, width: W, height: 18), 11, .regular, alpha: 0.45, .center)
         addSubview(statusLabel)
 
-        let bw = (W - 12) / 2
+        let bw = (W - 24) / 3
         let scanBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: bw, height: 46),
                                   title: "Analyser", icon: "magnifyingglass")
         scanBtn.onClick = { [weak self] _ in self?.scan() }
-        cleanBtn = GlassButton(frame: NSRect(x: bw + 12, y: 0, width: bw, height: 46),
+        // Désinstaller une application : scan réel de ses fichiers, fiche à
+        // cocher, rien ne part sans votre validation.
+        let appBtn = GlassButton(frame: NSRect(x: bw + 12, y: 0, width: bw, height: 46),
+                                 title: "Désinstaller une app…", icon: "trash.square")
+        appBtn.onClick = { [weak self] _ in self?.chooseApp() }
+        cleanBtn = GlassButton(frame: NSRect(x: (bw + 12) * 2, y: 0, width: bw, height: 46),
                                title: "Nettoyer", icon: "sparkles", prominent: true)
         cleanBtn.enabledFlag = false
         cleanBtn.onClick = { [weak self] _ in self?.confirmClean() }
-        [scanBtn, cleanBtn].forEach { addSubview($0) }
+        [scanBtn, appBtn, cleanBtn].forEach { addSubview($0) }
+    }
+
+    /// Choisir une application à désinstaller, puis sa fiche.
+    func chooseApp() {
+        UninstallFlow.choose(in: self, onStatus: { [weak self] t in
+            self?.statusLabel.stringValue = t
+            self?.onStatus?(t)
+        }, onDone: { [weak self] in self?.onCleaned?() })
     }
 
     private func toggle(_ id: String) {

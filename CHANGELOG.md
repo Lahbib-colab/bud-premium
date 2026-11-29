@@ -2,6 +2,29 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.11 — Vous décidez
+
+Deux agents essentiels passent sous une règle stricte : **aucune action destructive sans votre validation**.
+
+### Cybersécurité : signaler, informer, puis vous laisser choisir
+- L'agent analyse réellement les messages (authentification SPF/DKIM/DMARC, liens et leurs destinations, domaines, sosies de marques, pièces jointes) et **ne bloque ni ne supprime rien de lui-même**.
+- Pour chaque message signalé, il dit **ce qu'il sait de l'expéditeur** : présent dans vos **Contacts** (avec votre autorisation), personne à qui **vous avez déjà écrit** (destinataires de vos derniers envois, relus dans le dossier Envoyés du compte), **messages déjà reçus** de cette adresse, **domaine déjà connu** (hors messageries grand public), et vos propres décisions. Une source illisible (Contacts refusés, Envoyés injoignable) est dite, pas devinée.
+- La fiche **« Messages signalés — votre décision »** (bouton *Analyser* du Courrier, ou *Décider* dans le Flux) propose pour chacun :
+  - **Marquer sain** — cette fois seulement, ou en faisant confiance à l'adresse ou à tout le domaine. Une confiance n'est appliquée que si l'envoi est **authentifié** : une adresse se falsifie, et usurper un proche est précisément le piège.
+  - **Bloquer** — l'adresse ou le domaine : ses messages présents dans la boîte partent dans les **indésirables du compte** (sur le serveur), et le blocage est retenu. Les messages futurs d'un expéditeur bloqué sont **signalés**, jamais déplacés sans vous.
+  - **Supprimer** — après confirmation, à la corbeille du compte.
+- Si le serveur refuse, rien n'est retenu ni annoncé : « ✕ Échec : » suivi de sa réponse, BUDs déçu.
+- *Confiance & blocages…* (dans le Flux) liste vos décisions et permet d'en retirer une.
+
+### Nettoyage & Rangement : désinstaller proprement
+- **Désinstaller une app…** (onglet Nettoyage, ou dans le Flux) : on choisit n'importe quelle application. Les applications de macOS, d'Apple et BUD lui-même sont refusées, raison à l'appui.
+- BUD cherche ce qu'elle a laissé, **seulement ce qui existe** : Application Support, Preferences (et ByHost), Caches, Logs, Saved Application State, HTTPStorages, WebKit, Cookies, Containers, Group Containers, Application Scripts, LaunchAgents, rapports de plantage ; et dans la bibliothèque du système, agents et démons de lancement, outils privilégiés, Application Support.
+- La fiche montre le nom, la version, l'identifiant, la **taille réelle** de chaque élément et le total, avec des **cases à cocher** : ce qui correspond par identifiant est coché, ce qui ne correspond que par le nom ne l'est pas. Si l'app est **ouverte**, la fiche le dit et propose de la **quitter** proprement ; tant qu'elle tourne, rien ne part.
+- Après une dernière confirmation listant les éléments, tout part à la **Corbeille par le Finder**, qui demande lui-même le mot de passe administrateur pour les éléments du système. Bilan réel : espace libéré, éléments traités, et chaque échec avec sa vraie raison (droits insuffisants, fichier verrouillé, mot de passe refusé).
+
+### BUDs et le Flux
+Les analyses et chaque action validée tournent sous le nœud **Cybersécurité** ou **Nettoyage & Rangement** : BUDs au travail pendant, puis content, contrarié (échec partiel) ou déçu selon le résultat réel. Un passage de Cybersécurité qui trouve des messages signalés laisse son nœud **« À approuver »**, avec le bouton *Décider · n*.
+
 ## 26.10 — Tâches & notes
 
 Les onglets **Rappels** et **Notes** n'en font plus qu'un : **Tâches & notes**. Une tâche peut porter une **alarme** — elle sonne alors dans le notch, exactement comme un rappel —, une **note**, un **statut** (À faire, En cours, Terminé) et une **tâche parente**. Cinq vues, gardées d'une ouverture à l'autre :

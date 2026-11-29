@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.11** | **Vous décidez** : Cybersécurité signale et dit ce qu'il sait de l'expéditeur (Contacts, envois, historique), puis *Marquer sain*, *Bloquer* ou *Supprimer* sur votre seul clic. Nettoyage désinstalle n'importe quelle app : résidus réels, tailles, cases à cocher, quitter l'app, Corbeille par le Finder. Rien de destructif sans validation. |
 | **26.10** | **Tâches & notes** : rappels et notes fusionnés. Une tâche porte alarme, note, statut et parent ; vues **Liste**, **Grille**, **Kanban** (glisser entre colonnes), **Organigramme** (glisser pour rattacher) et **Notes**. Les rappels existants sont repris tels quels. |
 | **26.9** | **Détecter sur le réseau** dans *Ajouter un pont* : BUD lit les annonces HomeKit (`_hap._tcp`) et TaHoma de votre réseau, propose le bon pont et pré-remplit ce qui s'annonce vraiment. L'app Maison elle-même reste fermée aux apps non signées par Apple (entitlement HomeKit). |
 | **26.8** | **Un seul dépôt, cinq actions** : glisser des fichiers sur BUD affiche Ranger, Texte (OCR), Fusionner, Compresser, Vers le Flux ; on lâche sur l'action voulue, ailleurs l'action par défaut s'applique. BUD ne se replie plus quand on saisit un fichier dans le Finder. Chaque traitement tourne sous son nœud dans le Flux, avec le vrai résultat. |
