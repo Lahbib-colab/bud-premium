@@ -102,6 +102,8 @@ struct ChatActions {
     var voiceRate: (Int) -> String = { _ in "" }
     var openSettings: () -> String = { "" }
     var uninstallApp: () -> String = { "" }
+    /// Règle la ville de la météo (« j'habite à Lyon » → « oui »).
+    var setWeatherCity: (String) -> String = { _ in "" }
 }
 
 enum BudBrain {
@@ -153,6 +155,18 @@ enum BudBrain {
     /// Renvoie la réponse de BUD. `async` : certaines actions répondent plus tard.
     static func reply(to raw: String, actions: ChatActions,
                       late: @escaping (String) -> Void) -> String {
+        // D'abord ce qui se dit entre deux personnes : saluer, se présenter,
+        // remercier, dire comment on va… et ce que BUD apprend de vous.
+        let social = SocialBrain.shared.process(raw, actions: actions)
+        if let r = social.reply { return r }
+        let core = coreReply(to: social.text, actions: actions, late: late)
+        // « Bonsoir, quel temps fait-il ? » : la salutation, puis la réponse.
+        guard let prefix = social.prefix, !core.isEmpty, !core.hasPrefix(lostReply) else { return core }
+        return prefix + " " + core
+    }
+
+    private static func coreReply(to raw: String, actions: ChatActions,
+                                  late: @escaping (String) -> Void) -> String {
         let t = norm(raw)
         guard !t.isEmpty else { return "Je t'écoute." }
 
@@ -198,6 +212,8 @@ enum BudBrain {
             • « prévisions pour demain », « ajoute une tâche : acheter du pain »
             • « qu'est-ce qui joue ? », « état de la maison »
             • « coupe la voix », « active la voix », « parle plus lentement »
+            • « je m'appelle Lahbib », « tutoie-moi », « j'aime le jazz », « j'habite à Lyon »
+            • « que sais-tu de moi ? », « oublie tout ce que tu sais de moi »
             Et le micro, à côté du champ : je transcris sur votre Mac, \
             sans envoyer votre voix nulle part, et je peux vous répondre à voix haute.
             """
@@ -868,6 +884,8 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     var onSpoke: ((_ understood: Bool) -> Void)?
     /// « Réglages de la voix… » dans la pastille haut-parleur.
     var onOpenVoiceSettings: (() -> Void)?
+    /// L'humeur que la conversation donne à BUD, et sa durée.
+    var onMood: ((BudMood, TimeInterval) -> Void)?
 
     override init(frame: NSRect) {
         hero = HeroHeader(frame: NSRect(x: 0, y: frame.height - 92, width: frame.width, height: 92),
@@ -875,8 +893,10 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         super.init(frame: frame)
         build()
         let g = timeGreeting()
+        let who = BudPersona.shared.profile.name
         var hello = ChatMsg(fromBud: true,
-                            text: "\(g.0) ! Demandez-moi de l'espace disque, un focus, un nettoyage… ou choisissez :",
+                            text: "\(g.0)\(who.isEmpty ? "" : " " + who) ! Demandez-moi de l'espace disque, un focus, "
+                                + "un nettoyage… ou choisissez :",
                             date: Date())
         hello.actions = IntentRouter.fallbackActions.map { pair in
             ChatAction(title: pair.0, icon: pair.1) { [weak self] in self?.send(pair.0) }
@@ -1081,6 +1101,13 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     /// `queued` : la suite d'une réponse déjà en cours de lecture.
     private func budSays(_ text: String, lost: Bool = false, queued: Bool = false) {
         var m = ChatMsg(fromBud: true, text: text, date: Date())
+        // BUD vient de proposer quelque chose : on peut répondre d'un clic.
+        if !queued && Conversation.shared.offerJustMade && Conversation.shared.hasOffer {
+            m.actions = [
+                ChatAction(title: "Oui", icon: "checkmark") { [weak self] in self?.send("oui") },
+                ChatAction(title: "Non", icon: "xmark") { [weak self] in self?.send("non") }
+            ]
+        }
         if lost {
             // Le repli propose des actions utiles, en boutons.
             m.actions = IntentRouter.fallbackActions.map { pair in
@@ -1246,9 +1273,14 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // qui la produit, et comparer le début évite qu'un ajout d'exemple
         // à la fin fasse mentir le test.
         let lost = answer.hasPrefix(BudBrain.lostReply)
+        // L'humeur que la conversation donne à BUD (content qu'on le
+        // remercie, fier d'un compliment, triste d'un reproche…).
+        let social = Conversation.shared.takeMood()
+        VoiceLoop.shared.socialMood = social?.0
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.budSays(answer, lost: lost)
             self?.onSpoke?(!lost)
+            if let m = social { self?.onMood?(m.0, m.1) }
         }
         onStatus?("BUD réfléchit…")
     }

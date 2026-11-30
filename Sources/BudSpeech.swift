@@ -556,6 +556,9 @@ final class VoiceLoop {
 
     /// Le ton de la prochaine réponse lue.
     var confusedTone = false
+    /// L'humeur sociale de la réponse lue (content d'un merci…) : le
+    /// visage la garde pendant la parole au lieu de l'air « je réponds ».
+    var socialMood: BudMood?
 
     private var watchdog: Timer?
 

@@ -594,10 +594,12 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                 s.setStatus("BUD réfléchit…")
             case .speaking(let confused):
                 // Une humeur longue, close par la fin réelle de la parole.
-                s.mood(confused ? .confused : .speaking, 90)
+                s.mood(VoiceLoop.shared.socialMood ?? (confused ? .confused : .speaking), 90)
             case .idle:
                 if case .speaking(let confused) = last {
-                    s.mood(confused ? .confused : .happy, confused ? 1.6 : 1.0)
+                    let social = VoiceLoop.shared.socialMood
+                    VoiceLoop.shared.socialMood = nil
+                    s.mood(social ?? (confused ? .confused : .happy), social != nil ? 2.0 : (confused ? 1.6 : 1.0))
                 } else {
                     s.mood(.calm, 0.01)
                 }
@@ -876,6 +878,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         cleanPanel.onCleaned = { [weak self] in self?.storagePanel.refresh(animated: true) }
         chatPanel.onStatus = { [weak self] msg in self?.setStatus(msg) }
         chatPanel.onOpenVoiceSettings = { [weak self] in self?.openVoiceSettings() }
+        chatPanel.onMood = { [weak self] m, hold in self?.mood(m, hold) }
         chatPanel.onSpoke = { [weak self] understood in
             // Parler quand il a compris, être perplexe sinon. C'est la
             // seule humeur qui soit déclenchée par une absence de
@@ -1879,6 +1882,15 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             let sp = VoiceSynthesizerManager.shared
             if !sp.nudgeRate(delta) { return delta > 0 ? "Je parle déjà au plus vite." : "Je parle déjà au plus lent." }
             return delta > 0 ? "Je parle un peu plus vite." : "Je parle un peu plus lentement."
+        }
+        a.setWeatherCity = { [weak self] city in
+            guard let s = self else { return "" }
+            s.state.weatherCity = city
+            s.state.weatherPlace = nil
+            BudStore.shared.save(s.state)
+            WeatherService.shared.pinned = nil
+            WeatherService.shared.refresh(city: city, force: true)
+            return "C'est fait : la météo suit désormais \(city)."
         }
         a.openSettings = { [weak self] in
             guard let s = self else { return "" }

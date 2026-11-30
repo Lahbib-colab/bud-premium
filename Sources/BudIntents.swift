@@ -116,6 +116,8 @@ final class IntentRouter {
     func route(_ raw: String, actions: ChatActions, late: @escaping (String) -> Void) -> String? {
         let u = Utterance(raw)
         guard !u.norm.isEmpty, let best = classify(u) else { return nil }
+        // Le sujet en cours, pour comprendre « et demain ? » ensuite.
+        Conversation.shared.noteDomain(best.handler.domain)
         return best.handler.handle(u, IntentContext(actions: actions, late: late))
     }
 

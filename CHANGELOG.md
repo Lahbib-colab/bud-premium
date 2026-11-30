@@ -2,6 +2,18 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.22 — BUD apprend à vous connaître
+
+**Il connaît son nom.** « Comment tu t'appelles ? », « qui es-tu ? », « Bud ? » — et on peut l'interpeller : « Bud, quel temps fait-il ? » comprend la demande sans le prénom. À la question « tu es une IA ? », il répond franchement : un compagnon local, pas un modèle de langage connecté.
+
+**Il apprend ce que vous lui dites de vous**, et seulement cela : prénom (« je m'appelle… », ou en réponse quand il le demande, une seule fois), tutoiement (« tutoie-moi ») ou vouvoiement, ville (« j'habite à Lyon » → il propose d'y régler la météo), anniversaire (il vous le souhaite le jour venu), métier, goûts (« j'aime le jazz », « je déteste le froid »), préférés (« ma couleur préférée est le bleu »), proches et animaux (« mon chien s'appelle Rex »), et tout ce que vous lui demandez de retenir (« retiens que… »). « Que sais-tu de moi ? » récapitule ; « oublie tout ce que tu sais de moi » efface, après confirmation. Tout reste sur le Mac (persona.json, lisible par vous seul).
+
+**Il a du cœur.** Un merci le rend content (et fier quand c'est « merci beaucoup ») ; un compliment le rend fier ; un reproche le rend triste, et il demande ce qu'il aurait dû faire. Il demande comment vous allez, comprend « bien, et toi ? », compatit quand vous êtes fatigué ou stressé et propose une pause ou de lister vos tâches. Il rit avec vous, s'excuse, dit bonne nuit. Son visage suit — y compris pendant qu'il parle à voix haute.
+
+**Il varie.** Chaque situation a plusieurs tournures, jamais les deux dernières ; le prénom revient parfois, pas à chaque phrase. La salutation dépend de l'heure, de la journée (« re-bonjour »), d'une longue absence ou de votre anniversaire. Le remerciement s'accorde au sujet qu'on vient de traiter (« bonne écoute », « couvrez-vous si besoin »). Une salutation mêlée à une demande (« bonsoir, quel temps fait-il ? ») salue puis répond.
+
+**Il suit le fil.** « Et demain ? » après la météo donne les prévisions ; « et la suivante ? » après la musique passe au morceau suivant. Une proposition de BUD (« je règle la météo sur Lyon ? ») se tranche d'un « oui » / « non », tapé, dit, ou cliqué sur les pilules qui l'accompagnent.
+
 ## 26.21 — Chat : plus de chevauchement, des pilules d'action nettes
 
 **Plus de chevauchement.** La conversation s'arrête désormais 14 pt au-dessus du dock (rangée des pilules et champ de saisie), elle est découpée nettement à son cadre, et un léger fondu efface ce qui défile sous le bord bas. La dernière bulle garde une marge sous elle et n'est jamais rognée. Le texte d'une bulle ne peut plus déborder de sa zone (marge de mesure et découpe au dessin).
