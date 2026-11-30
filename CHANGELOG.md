@@ -2,6 +2,14 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.21 — Chat : plus de chevauchement, des pilules d'action nettes
+
+**Plus de chevauchement.** La conversation s'arrête désormais 14 pt au-dessus du dock (rangée des pilules et champ de saisie), elle est découpée nettement à son cadre, et un léger fondu efface ce qui défile sous le bord bas. La dernière bulle garde une marge sous elle et n'est jamais rognée. Le texte d'une bulle ne peut plus déborder de sa zone (marge de mesure et découpe au dessin).
+
+**Pilules d'action.** Les boutons sous les bulles (« Météo », « Mes mails », « Mes tâches », « Que sais-tu faire ? », mais aussi « Approuver », « Copier la sortie »…) deviennent des pilules dédiées : hauteur 28 pt, texte 12 pt medium, icône alignée, largeur exacte. Elles **vont à la ligne** au lieu de sortir de la bulle quand elles ne tiennent pas sur une rangée. Le message d'accueil les propose d'emblée.
+
+**Survol.** Une transition de 0,16 s (accélération douce) fait passer la pilule du verre discret à la teinte d'accent — fond, contour, icône et texte — et revient de même à la sortie du curseur ; un appui l'assombrit légèrement. Les couleurs suivent le thème (clair, sombre, accent) sans reconstruction.
+
 ## 26.20 — Copier-coller partout, et une voix plus naturelle
 
 **⌘C ⌘V ⌘X ⌘A ⌘Z fonctionnent dans tous les champs.** BUD est une application sans barre de menus, et n'avait jamais posé de menu principal : or dans AppKit ces raccourcis sont les équivalents clavier du menu Édition, pas une fonction des champs de texte. BUD installe désormais un menu principal invisible (Annuler, Rétablir ⇧⌘Z, Couper, Copier, Coller, Coller et adapter le style ⌥⇧⌘V, Tout sélectionner, Rechercher, Émoji et symboles, Fermer ⌘W, Quitter ⌘Q) dont les éléments visent le champ qui a le focus — chat, terminal, recherche, notes, courrier, texte d'un mail affiché. Le panneau du notch et la capture rapide relaient en plus ces raccourcis eux-mêmes, après avoir laissé leurs vues répondre (⌘A dans la liste du Courrier sélectionne toujours les messages). L'annulation est activée dans toutes les zones de texte longues. Ces raccourcis sont **réservés** : un raccourci de BUD ne peut plus les prendre, et l'écouteur des raccourcis globaux les laisse passer.

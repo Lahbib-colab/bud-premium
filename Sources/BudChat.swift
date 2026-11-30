@@ -497,6 +497,153 @@ enum Calc {
     }
 }
 
+/// Une action proposée sous une bulle (« Météo », « Mes mails »,
+/// « Approuver »…) : une pilule nette, lisible, qui s'éclaire en douceur
+/// au survol.
+///
+/// Le survol est une transition, pas un saut : une progression de 0 à 1
+/// sur 0,16 s, interpolée entre la teinte de repos (verre discret) et la
+/// teinte active (accent). Le dessin relit les couleurs du thème à
+/// chaque image : clair, sombre ou changement d'accent suivent sans rien
+/// reconstruire.
+final class ChatActionPill: NSView {
+
+    static let height: CGFloat = 28
+    static let rowGap: CGFloat = 6
+    static let colGap: CGFloat = 8
+    private static let padX: CGFloat = 12
+    private static let iconW: CGFloat = 13
+    private static let iconGap: CGFloat = 6
+    private static let fontSize: CGFloat = 12
+
+    let title: String
+    let icon: String
+    var onClick: (() -> Void)?
+
+    /// 0 au repos, 1 survolé.
+    private var hover: CGFloat = 0
+    private var target: CGFloat = 0
+    private var pressed = false
+    private var anim: Timer?
+    private var tracking: NSTrackingArea?
+
+    init(frame: NSRect, title: String, icon: String) {
+        self.title = title
+        self.icon = icon
+        super.init(frame: frame)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        toolTip = nil
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// La largeur exacte : icône, intitulé, marges. Jamais de troncature.
+    static func idealWidth(title: String, icon: String) -> CGFloat {
+        padX * 2 + (icon.isEmpty ? 0 : iconW + iconGap) + textWidth(title, size: fontSize, weight: .medium)
+    }
+
+    /// Les pilules réparties en rangées dans `width` : cadres depuis le
+    /// haut du bloc, et le nombre de rangées. Une pilule plus large que la
+    /// rangée entière est réduite à cette largeur (le texte se coupe alors
+    /// proprement, au lieu de sortir de la bulle).
+    static func flow(_ actions: [ChatAction], width: CGFloat) -> (frames: [NSRect], rows: Int) {
+        var frames: [NSRect] = []
+        var x: CGFloat = 0, row = 0
+        for a in actions {
+            let w = min(width, idealWidth(title: a.title, icon: a.icon))
+            if x > 0 && x + w > width { row += 1; x = 0 }
+            frames.append(NSRect(x: x, y: CGFloat(row) * (height + rowGap), width: w, height: height))
+            x += w + colGap
+        }
+        return (frames, actions.isEmpty ? 0 : row + 1)
+    }
+
+    // ── Survol ──
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    override func mouseEntered(with e: NSEvent) { animate(to: 1) }
+    override func mouseExited(with e: NSEvent) { pressed = false; animate(to: 0) }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { anim?.invalidate(); anim = nil }
+    }
+
+    private func animate(to value: CGFloat) {
+        target = value
+        guard anim == nil else { return }
+        let step: CGFloat = 1.0 / (0.16 * 60)
+        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] tm in
+            guard let s = self else { tm.invalidate(); return }
+            if s.hover < s.target { s.hover = min(s.target, s.hover + step) }
+            else { s.hover = max(s.target, s.hover - step) }
+            s.needsDisplay = true
+            if s.hover == s.target { tm.invalidate(); s.anim = nil }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        anim = t
+    }
+
+    // ── Clic ──
+
+    override func mouseDown(with e: NSEvent) { pressed = true; needsDisplay = true }
+
+    override func mouseUp(with e: NSEvent) {
+        let inside = bounds.contains(convert(e.locationInWindow, from: nil))
+        pressed = false
+        needsDisplay = true
+        if inside { onClick?() }
+    }
+
+    override func accessibilityPerformPress() -> Bool { onClick?(); return true }
+
+    // ── Dessin ──
+
+    override func draw(_ dirty: NSRect) {
+        // Une ease-out : le début de la transition est franc, la fin douce.
+        let k = 1 - pow(1 - hover, 3)
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+
+        let restFill = TH.fill(0.09)
+        let hotFill = TH.accent.withAlphaComponent(TH.dark ? 0.30 : 0.22)
+        var fill = restFill.blended(withFraction: k, of: hotFill) ?? restFill
+        if pressed { fill = fill.withAlphaComponent(min(1, fill.alphaComponent + 0.12)) }
+        fill.setFill()
+        path.fill()
+
+        let restEdge = TH.fill(0.16)
+        let hotEdge = TH.accent.withAlphaComponent(0.65)
+        (restEdge.blended(withFraction: k, of: hotEdge) ?? restEdge).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+
+        let ink = TH.text.withAlphaComponent(0.80 + 0.20 * k)
+        var x = Self.padX
+        if !icon.isEmpty {
+            let tint = TH.text.withAlphaComponent(0.62).blended(withFraction: k, of: TH.accent) ?? ink
+            drawSymbol(icon, center: NSPoint(x: x + Self.iconW / 2, y: bounds.midY), size: 11,
+                       weight: .semibold, color: tint)
+            x += Self.iconW + Self.iconGap
+        }
+        let font = NSFont.systemFont(ofSize: Self.fontSize, weight: .medium)
+        let textH = ceil(font.ascender - font.descender)
+        drawString(title, in: NSRect(x: x, y: (bounds.height - textH) / 2 - 0.5,
+                                     width: bounds.width - x - Self.padX + 2, height: textH),
+                   size: Self.fontSize, weight: .medium, color: ink)
+    }
+}
+
 /// Bulle de conversation, hauteur calculée sur le contenu réel.
 final class ChatBubble: NSView {
     private let msg: ChatMsg
@@ -530,11 +677,17 @@ final class ChatBubble: NSView {
 
     static func height(for m: ChatMsg, width: CGFloat) -> CGFloat {
         let inner = width - 32 - (m.tool == nil ? 0 : iconW)
-        var h = textHeight(m.text, width: inner, mono: m.mono) + 26
+        // +2 : la mesure et le dessin arrondissent chacun de leur côté ; sans
+        // cette marge, la dernière ligne pouvait déborder d'un pixel sous la
+        // bulle, sur la suivante ou sur la barre de saisie.
+        var h = textHeight(m.text, width: inner, mono: m.mono) + 2 + 26
         let ih = imageHeight(m.image, width: inner)
         if ih > 0 { h += ih + 10 }
         if m.tapLabel != nil { h += 20 }
-        if !m.actions.isEmpty { h += 36 }
+        if !m.actions.isEmpty {
+            let rows = ChatActionPill.flow(m.actions, width: inner).rows
+            h += CGFloat(rows) * ChatActionPill.height + CGFloat(rows - 1) * ChatActionPill.rowGap + 12
+        }
         return h
     }
 
@@ -547,16 +700,21 @@ final class ChatBubble: NSView {
         let w = frame.width - 16 - x
         var y: CGFloat = 13
         if !msg.actions.isEmpty {
-            var bx = x
-            for a in msg.actions {
-                let b = GlassButton(frame: NSRect(x: bx, y: y - 3, width: 100, height: 28),
-                                    title: a.title, icon: a.icon, compact: true)
-                b.frame.size.width = b.idealWidth()
-                b.onClick = { _ in a.perform() }
+            // Les pilules vont à la ligne au lieu de sortir de la bulle : quatre
+            // suggestions (« Météo », « Mes mails »…) ne tiennent pas toujours
+            // sur une seule rangée.
+            let layout = ChatActionPill.flow(msg.actions, width: w)
+            let rows = CGFloat(layout.rows)
+            let blockH = rows * ChatActionPill.height + (rows - 1) * ChatActionPill.rowGap
+            for (a, f) in zip(msg.actions, layout.frames) {
+                // `frames` part du haut du bloc ; la bulle compte depuis le bas.
+                let b = ChatActionPill(frame: NSRect(x: x + f.minX, y: y + blockH - f.maxY,
+                                                     width: f.width, height: f.height),
+                                       title: a.title, icon: a.icon)
+                b.onClick = { a.perform() }
                 addSubview(b)
-                bx += b.frame.width + 8
             }
-            y += 36
+            y += blockH + 12
         }
         if msg.tapLabel != nil {
             tapRect = NSRect(x: x, y: y - 2, width: w, height: 16)
@@ -652,11 +810,16 @@ final class ChatBubble: NSView {
 
         let p = NSMutableParagraphStyle()
         p.lineBreakMode = msg.mono ? .byCharWrapping : .byWordWrapping
+        // Le texte ne sort jamais de sa zone, même si une police de
+        // substitution (émoji, symbole) mesure un peu plus que prévu.
+        NSGraphicsContext.current?.saveGraphicsState()
+        NSBezierPath(rect: textRect.insetBy(dx: -2, dy: -1)).addClip()
         (msg.text as NSString).draw(
             with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: ChatBubble.font(msg.mono),
                          .foregroundColor: TH.text.withAlphaComponent(msg.fromBud ? 0.92 : 1),
                          .paragraphStyle: p])
+        NSGraphicsContext.current?.restoreGraphicsState()
 
         if let img = msg.image, imageRect.width > 0 {
             NSGraphicsContext.current?.saveGraphicsState()
@@ -712,16 +875,37 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         super.init(frame: frame)
         build()
         let g = timeGreeting()
-        append(ChatMsg(fromBud: true,
-                       text: "\(g.0) ! Demandez-moi de l'espace disque, un focus, un nettoyage… ou tapez « que sais-tu faire ? ».",
-                       date: Date()))
+        var hello = ChatMsg(fromBud: true,
+                            text: "\(g.0) ! Demandez-moi de l'espace disque, un focus, un nettoyage… ou choisissez :",
+                            date: Date())
+        hello.actions = IntentRouter.fallbackActions.map { pair in
+            ChatAction(title: pair.0, icon: pair.1) { [weak self] in self?.send(pair.0) }
+        }
+        append(hello)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Le haut du dock (champ + pilules) plus la marge qui le sépare de la
+    /// conversation.
+    private static let dockTop: CGFloat = 94 + 14
+    /// La hauteur du fondu au bas de la conversation, et la marge laissée
+    /// sous la dernière bulle pour qu'elle reste entièrement nette.
+    private static let fadeHeight: CGFloat = 10
 
     private func build() {
         let W = bounds.width, H = bounds.height
 
-        scroll.frame = NSRect(x: 0, y: 104, width: W, height: H - 196)
+        // La conversation s'arrête au-dessus du dock (champ de saisie à
+        // 6–50, rangée des pilules à 62–94) avec 14 pt de marge, et elle est
+        // découpée nettement à son cadre : aucune bulle ne peut plus passer
+        // sous les pilules ou sur le champ.
+        scroll.frame = NSRect(x: 0, y: Self.dockTop, width: W, height: H - 92 - Self.dockTop - 4)
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsetsZero
+        scroll.wantsLayer = true
+        scroll.layer?.masksToBounds = true
+        scroll.contentView.wantsLayer = true
+        scroll.contentView.layer?.masksToBounds = true
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
         scroll.drawsBackground = false
@@ -729,6 +913,16 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         scroll.autohidesScrollers = true
         scroll.documentView = listHost
         addSubview(scroll)
+        // Un fondu sur les derniers points du bas : ce qui défile sous le
+        // bord s'efface au lieu d'être tranché net contre les pilules.
+        let fade = CAGradientLayer()
+        fade.frame = CGRect(origin: .zero, size: scroll.frame.size)
+        let edge = Self.fadeHeight / max(1, scroll.frame.height)
+        fade.colors = [NSColor.clear.cgColor, NSColor.black.cgColor, NSColor.black.cgColor]
+        fade.locations = [0, NSNumber(value: Double(edge)), 1]
+        fade.startPoint = CGPoint(x: 0.5, y: 0)
+        fade.endPoint = CGPoint(x: 0.5, y: 1)
+        scroll.layer?.mask = fade
 
         // La pilule Outils ouvre la rangée ; les suggestions suivent.
         let pw = ToolPillView.idealWidth()
@@ -1285,7 +1479,11 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         var heights: [CGFloat] = []
         for m in messages { heights.append(ChatBubble.height(for: m, width: maxW)) }
         let gap: CGFloat = 10
-        let total = max(scroll.bounds.height, heights.reduce(0, +) + gap * CGFloat(max(0, messages.count)))
+        // Une marge sous la dernière bulle, à la hauteur du fondu : la bulle
+        // la plus récente n'est jamais rognée par l'effacement du bas.
+        let bottomPad = Self.fadeHeight + 2
+        let total = max(scroll.bounds.height,
+                        heights.reduce(0, +) + gap * CGFloat(max(0, messages.count)) + bottomPad)
         listHost.frame = NSRect(x: 0, y: 0, width: W, height: total)
 
         var y = total
