@@ -1381,15 +1381,20 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             toggleRows[o.0] = t
         }
 
-        // Deux boutons sur la dernière rangée : les raccourcis, et la voix.
-        let kw = (W - 10) * 0.60
+        // Trois boutons sur la dernière rangée : raccourcis, voix, IA.
+        let kw = (W - 20) * 0.42
+        let vw = (W - 20 - kw) / 2
         let keysBtn = GlassButton(frame: NSRect(x: 0, y: 6, width: kw, height: 42),
-                                  title: "Raccourcis et pastilles…",
+                                  title: "Raccourcis…",
                                   icon: "keyboard", prominent: true)
         keysBtn.onClick = { [weak self] _ in self?.openShortcuts() }
         p.addSubview(keysBtn)
-        let voiceBtn = GlassButton(frame: NSRect(x: kw + 10, y: 6, width: W - kw - 10, height: 42),
-                                   title: "Voix de BUD…", icon: "waveform")
+        let aiBtn = GlassButton(frame: NSRect(x: kw + 20 + vw, y: 6, width: vw, height: 42),
+                                title: "IA…", icon: "sparkles")
+        aiBtn.onClick = { b in AISettingsController.show(from: b) }
+        p.addSubview(aiBtn)
+        let voiceBtn = GlassButton(frame: NSRect(x: kw + 10, y: 6, width: vw, height: 42),
+                                   title: "Voix…", icon: "waveform")
         voiceBtn.onClick = { b in VoiceSettingsController.show(from: b) }
         p.addSubview(voiceBtn)
         voiceSettingsBtn = voiceBtn

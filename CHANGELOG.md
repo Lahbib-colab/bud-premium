@@ -2,6 +2,18 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.23 — L'IA en renfort (facultative)
+
+BUD continue de répondre lui-même à tout ce qu'il sait faire. Nouveau : *Réglages → IA…* permet d'activer un service d'IA qui prend le relais **uniquement** pour les questions libres qu'il ne comprend pas (« explique-moi… », « aide-moi à formuler… »), ou sur demande : « demande à l'IA : … », « /ia … », « ? … ».
+
+- **Deux familles de services** : Claude (Anthropic, avec votre clé d'API ; modèle par défaut `claude-haiku-5-5`), ou tout service **compatible OpenAI** — OpenAI, Mistral…, ou **Ollama / LM Studio sur votre Mac**, sans clé, sans que rien ne sorte de la machine (`http://localhost:11434/v1` par défaut).
+- **La clé** se colle dans BUD, part au trousseau (`fr.lahbib.bud.ai`, cet appareil, Mac déverrouillé), et le champ se vide aussitôt. Jamais sur disque ni dans le chat. Elle s'affiche masquée (••••3f9a) et se supprime d'un clic.
+- **Ce qui est envoyé** : la question, les échanges précédents *avec l'IA* (8 messages au plus), votre prénom et le tu/vous. Ni vos mails, ni vos fichiers, ni les réponses locales de BUD. Vos goûts et souvenirs seulement si vous cochez « Partager ce que BUD sait de moi ». « Oublier l'échange » efface le fil.
+- **Pas de clé en clair** : une adresse en `http://` n'est acceptée que vers ce Mac.
+- **La réponse** s'affiche dans une bulle marquée ✦, en style BUD (court, sans Markdown, honnête), et se lit à voix haute comme les autres. Un échec dit sa vraie raison : clé refusée, quota, modèle introuvable, service surchargé, réseau.
+- **L'IA parle, elle n'agit pas** : les actions restent celles de BUD, avec leurs validations ; elle suggère la phrase à lui dire.
+- *Tester* vérifie la configuration par une vraie question.
+
 ## 26.22 — BUD apprend à vous connaître
 
 **Il connaît son nom.** « Comment tu t'appelles ? », « qui es-tu ? », « Bud ? » — et on peut l'interpeller : « Bud, quel temps fait-il ? » comprend la demande sans le prénom. À la question « tu es une IA ? », il répond franchement : un compagnon local, pas un modèle de langage connecté.

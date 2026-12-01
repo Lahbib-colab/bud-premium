@@ -214,6 +214,7 @@ enum BudBrain {
             • « coupe la voix », « active la voix », « parle plus lentement »
             • « je m'appelle Lahbib », « tutoie-moi », « j'aime le jazz », « j'habite à Lyon »
             • « que sais-tu de moi ? », « oublie tout ce que tu sais de moi »
+            • « demande à l'IA : … » ou « ? … » si l'IA en renfort est activée (Réglages → IA)
             Et le micro, à côté du champ : je transcris sur votre Mac, \
             sans envoyer votre voix nulle part, et je peux vous répondre à voix haute.
             """
@@ -1123,6 +1124,71 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
     }
 
+    // ═══════════ L'IA en renfort ═══════════
+
+    /// « demande à l'IA : … », « /ia … », « ? … » → la question ; sinon nil.
+    static func aiQuestion(_ text: String) -> String? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for p in ["/ia ", "/ai ", "? "] where t.lowercased().hasPrefix(p) {
+            let q = String(t.dropFirst(p.count)).trimmingCharacters(in: .whitespaces)
+            return q.isEmpty ? nil : q
+        }
+        let markers = ["demande à l'ia", "demande a l'ia", "demande à l’ia", "demande a l’ia", "demande à claude",
+                       "demande a claude", "question pour l'ia", "question pour l’ia"]
+        for m in markers {
+            if let r = t.range(of: m, options: [.caseInsensitive, .diacriticInsensitive, .anchored]) {
+                let q = String(t[r.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " :,-–«»\""))
+                return q.isEmpty ? nil : q
+            }
+        }
+        return nil
+    }
+
+    /// Pose la question au service d'IA, dans une bulle marquée ✦ qui se
+    /// remplit à l'arrivée de la réponse — ou affiche la vraie raison de
+    /// l'échec. La réponse est lue à voix haute comme les autres.
+    private func askAI(_ question: String, byVoice: Bool, explicit: Bool) {
+        let ai = BudAI.shared
+        guard ai.settings.enabled else {
+            budSays("L'IA en renfort est désactivée. Réglages → IA pour l'activer (Claude, ou un modèle local comme Ollama).")
+            return
+        }
+        if let why = ai.missing {
+            budSays(explicit ? AIError.config(why).message
+                             : BudBrain.lostReply + " (L'IA en renfort n'est pas prête : \(why). Réglages → IA.)",
+                    lost: !explicit)
+            return
+        }
+        var m = ChatMsg(fromBud: true, text: "Je réfléchis…", date: Date())
+        m.tool = ToolBubble(icon: "sparkles", tint: TH.accent, phase: .working)
+        let id = m.id
+        append(m)
+        if byVoice { VoiceLoop.shared.set(.thinking) }
+        onMood?(.thinking, 30)
+        onStatus?("Question transmise à l'IA…")
+        ai.ask(question) { [weak self] r in
+            guard let s = self else { return }
+            switch r {
+            case .success(let text):
+                s.update(id) { $0.text = text; $0.tool?.phase = .ok }
+                s.onStatus?("Réponse de l'IA")
+                if let until = s.speakUntil, until > Date(), VoiceSynthesizerManager.shared.mode != .off {
+                    VoiceLoop.shared.confusedTone = false
+                    VoiceLoop.shared.socialMood = nil
+                    VoiceSynthesizerManager.shared.speak(text)
+                } else {
+                    VoiceLoop.shared.settle()
+                    s.onMood?(.happy, 1.5)
+                }
+            case .failure(let e):
+                s.update(id) { $0.text = e.message; $0.tool?.phase = .failed }
+                VoiceLoop.shared.settle()
+                s.onMood?(.confused, 2.5)
+                s.onStatus?("✕ IA indisponible")
+            }
+        }
+    }
+
     /// Les mots qui font taire BUD pendant qu'il parle, sans autre effet.
     private static let hush: Set<String> = ["stop", "chut", "silence", "tais toi", "arrete", "ca suffit",
                                             "stop bud", "merci c est bon", "c est bon"]
@@ -1255,6 +1321,11 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             return
         }
         append(ChatMsg(fromBud: false, text: text, date: Date()))
+        // « Demande à l'IA … », « ? … » : droit au service d'IA, si activé.
+        if let q = Self.aiQuestion(text) {
+            askAI(q, byVoice: byVoice, explicit: true)
+            return
+        }
         // Un outil demandé en toutes lettres passe par le même chemin que
         // la pilule : même confirmation, même bulle, mêmes expressions.
         if let tool = BudToolManager.shared.intent(for: text) {
@@ -1273,6 +1344,12 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // qui la produit, et comparer le début évite qu'un ajout d'exemple
         // à la fin fasse mentir le test.
         let lost = answer.hasPrefix(BudBrain.lostReply)
+        // Une question libre que BUD ne sait pas traiter : l'IA prend le
+        // relais si vous l'avez activée. Sinon, le repli habituel.
+        if lost && BudAI.shared.settings.enabled {
+            askAI(text, byVoice: byVoice, explicit: false)
+            return
+        }
         // L'humeur que la conversation donne à BUD (content qu'on le
         // remercie, fier d'un compliment, triste d'un reproche…).
         let social = Conversation.shared.takeMood()
