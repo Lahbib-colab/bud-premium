@@ -110,7 +110,8 @@ enum FileSearch {
         // Familles et extensions nommées.
         var familyLabels: [String] = []
         var typeWords: Set<String> = []
-        for f in families where f.words.contains(where: has) {
+        // Une extension écrite (« *.dmg ») l'emporte sur la famille (« dmg » → dmg et pkg).
+        for f in families where !explicitExt && f.words.contains(where: has) {
             exts += f.exts
             familyLabels.append(f.label)
             f.words.forEach { typeWords.insert($0) }
