@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.24 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.25 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -771,6 +771,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var monthRow: ToggleRow!
 
     private var statusItem: NSStatusItem!
+    /// La pilule flottante libre, créée à la première utilisation.
+    private var pill: FloatingPillController?
     private var menuItems: [String: NSMenuItem] = [:]
 
     fileprivate var state = BudStore.shared.load()
@@ -861,6 +863,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         wireWakeWord()
         wireSpeech()
         wireAutomations()
+        if state.pillMode {
+            DispatchQueue.main.async { [weak self] in self?.setPillMode(true) }
+        }
 
         animTimer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.animate() }
         RunLoop.main.add(animTimer!, forMode: .common)
@@ -911,6 +916,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func applyTheme() {
         refreshTheme()
+        pill?.applyTheme()
         panel.appearance = NSAppearance(named: TH.dark ? .vibrantDark : .vibrantLight)
         backdrop.isHidden = (TH.glass == 0)
         backdrop.material = TH.glass == 2 ? .underWindowBackground : .hudWindow
@@ -1166,6 +1172,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     // ═══════════════════════════════════════════════════════════
 
     func mood(_ m: BudMood, _ seconds: TimeInterval = 3) {
+        pill?.mood(m, seconds)
         avatar?.sprite.flash(m, for: seconds)
         chrome.sprite.flash(m, for: seconds)
         avatar?.needsDisplay = true
@@ -1274,6 +1281,62 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     //  à l'application. Les actions sensibles n'en font pas partie :
     //  elles passent par l'ApprovalManager.
     // ═══════════════════════════════════════════════════════════
+
+    /// Les rappels d'un chat — celui du tableau de bord comme celui de la
+    /// pilule : même statut, mêmes humeurs.
+    private func wireChatCallbacks(_ c: ChatPanelView) {
+        c.onStatus = { [weak self] msg in self?.setStatus(msg) }
+        c.onOpenVoiceSettings = { [weak self] in self?.openVoiceSettings() }
+        c.onMood = { [weak self] m, hold in self?.mood(m, hold) }
+        c.onSpoke = { [weak self] understood in
+            // Parler quand il a compris, être perplexe sinon. C'est la
+            // seule humeur qui soit déclenchée par une absence de
+            // résultat, et elle vaut mieux qu'un sourire poli devant un
+            // « je n'ai pas saisi ».
+            self?.mood(understood ? .speaking : .confused, understood ? 2.2 : 3.2)
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  Notch ou pilule flottante (26.25)
+    //
+    //  En mode pilule, le notch disparaît ; la pilule porte la
+    //  recherche et la conversation, et le tableau de bord complet
+    //  s'ouvre à la demande (puis se range quand on le replie).
+    // ═══════════════════════════════════════════════════════════
+
+    private func ensurePill() -> FloatingPillController {
+        if let p = pill { return p }
+        let p = FloatingPillController()
+        p.actions = { [weak self] in self?.chatPanel.actions ?? ChatActions() }
+        p.wire = { [weak self] c in self?.wireChatCallbacks(c) }
+        p.onOpenDashboard = { [weak self] in
+            self?.pill?.collapse(animated: true)
+            self?.openPanel()
+            self?.selectTab(self?.tabChat ?? 0)
+        }
+        p.onBackToNotch = { [weak self] in self?.setPillMode(false) }
+        pill = p
+        return p
+    }
+
+    private func setPillMode(_ on: Bool) {
+        state.pillMode = on
+        BudStore.shared.save(state)
+        if on {
+            setState(.collapsed, animated: false)
+            panel.orderOut(nil)
+            ensurePill().show()
+            setStatus("BUD en pilule flottante : glissez-la où vous voulez")
+        } else {
+            pill?.hide()
+            if state.notchEnabled { panel.orderFrontRegardless() }
+            chatPanel.claimVoice()
+        }
+        refreshSettingsUI()
+    }
+
+    @objc private func togglePillMode() { setPillMode(!state.pillMode) }
 
     private func wireAutomations() {
         var h = AutomationHooks()
@@ -1553,6 +1616,12 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                                    title: "", icon: "chevron.up")
         closeBtn.onClick = { [weak self] _ in self?.collapse() }
         content.addSubview(closeBtn)
+        // Détacher BUD en pilule flottante (ou le rattacher au notch).
+        let pillBtn = GlassButton(frame: NSRect(x: W - 84, y: H - 44, width: 32, height: 28),
+                                  title: "", icon: "capsule")
+        pillBtn.toolTip = "Pilule flottante libre : détacher BUD du notch"
+        pillBtn.onClick = { [weak self] _ in self?.togglePillMode() }
+        content.addSubview(pillBtn)
 
         // ── Panneaux ──
         let pf = NSRect(x: sidebarW + 22, y: 20, width: W - sidebarW - 46, height: H - 40)
@@ -1603,16 +1672,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         snippetsPanel.onCapture = { [weak self] in self?.showCapture() }
         cleanPanel.onStatus = { [weak self] msg in self?.setStatus(msg) }
         cleanPanel.onCleaned = { [weak self] in self?.storagePanel.refresh(animated: true) }
-        chatPanel.onStatus = { [weak self] msg in self?.setStatus(msg) }
-        chatPanel.onOpenVoiceSettings = { [weak self] in self?.openVoiceSettings() }
-        chatPanel.onMood = { [weak self] m, hold in self?.mood(m, hold) }
-        chatPanel.onSpoke = { [weak self] understood in
-            // Parler quand il a compris, être perplexe sinon. C'est la
-            // seule humeur qui soit déclenchée par une absence de
-            // résultat, et elle vaut mieux qu'un sourire poli devant un
-            // « je n'ai pas saisi ».
-            self?.mood(understood ? .speaking : .confused, understood ? 2.2 : 3.2)
-        }
+        wireChatCallbacks(chatPanel)
         mailPanel.onStatus = { [weak self] msg in self?.setStatus(msg) }
         // Les opérations réseau réelles du courrier : BUDs au travail pendant,
         // puis content ou déçu selon la réponse du serveur — sur le bureau
@@ -2078,6 +2138,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         mkSection(p, H - 336, W, "Comportement")
         let opts: [(String, String, String)] = [
             ("notch", "Notch actif", "macwindow"),
+            ("pill", "Pilule flottante libre", "capsule.fill"),
             ("follow", "Regard souris", "eye.fill"),
             ("agents", "Alertes agents", "bell.badge.fill"),
             ("agentSound", "Son alertes", "speaker.wave.2.fill"),
@@ -3115,6 +3176,20 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         guard notchState != s else { return }
         let opening = (s == .open)
         notchState = s
+        // En mode pilule, le panneau n'apparaît que déplié, et se range
+        // une fois replié.
+        if state.pillMode {
+            if opening {
+                panel.orderFrontRegardless()
+            } else if s == .collapsed {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
+                    guard let me = self, me.state.pillMode, me.notchState == .collapsed else { return }
+                    me.panel.orderOut(nil)
+                    me.pill?.chat?.claimVoice()
+                }
+            }
+            if opening { chatPanel.claimVoice() }
+        }
         chrome.state = s
         // Le lecteur réduit n'existe que dans l'aperçu. Rouvert plus tard,
         // l'aperçu retrouve ses pastilles, pas un lecteur à demi replié.
@@ -3228,6 +3303,12 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         avatar?.react()
         setStatus(title)
         if state.notifyEnabled && push { notify(title, sub) }
+        // En mode pilule, c'est elle qui annonce.
+        if state.pillMode, let p = pill {
+            p.notice(title, sub, hold: hold)
+            if state.soundEnabled && sound { NSSound(named: NSSound.Name("Glass"))?.play() }
+            return
+        }
         guard state.notchEnabled, notchState != .open, notchState != .approval else { return }
         chrome.greeting = title
         chrome.subtitle = sub
@@ -3334,6 +3415,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         case "hello":     sayHello()
         case "focus":     toggleFocus()
         case "capture":   showCapture()
+        case "voice" where state.pillMode:
+            let p = ensurePill(); p.expand(); p.chat?.startDictation()
+        case "chat" where state.pillMode:
+            ensurePill().focusField()
         case "voice":     openPanel(); selectTab(tabChat); chatPanel.startDictation()
         case "chat":      openPanel(); selectTab(tabChat)
         case "mail":      openPanel(); selectTab(tabMail)
@@ -3368,6 +3453,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         add("focus", "Démarrer / arrêter un focus", #selector(toggleFocus))
         menu.addItem(.separator())
         add("chat", "Parler à BUD…", #selector(openChatTab))
+        add("pill", "Pilule flottante libre", #selector(togglePillMode))
         add("storage", "Stockage", #selector(openStorageTab))
         add("clean", "Nettoyer le Mac…", #selector(openCleanTab))
         add("mail", "Courrier", #selector(openMailTab))
@@ -3384,6 +3470,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         menuItems["toggle"]?.title = notchState == .open ? "Replier le tableau de bord" : "Ouvrir le tableau de bord"
         menuItems["agents"]?.title = pendingAgents > 0 ? "Demandes des agents (\(pendingAgents))" : "Demandes des agents"
         menuItems["keys"]?.isEnabled = false
+        menuItems["pill"]?.state = state.pillMode ? .on : .off
         if let img = NSImage(systemSymbolName: pendingAgents > 0 ? "bell.badge.fill" : "face.smiling",
                              accessibilityDescription: "BUD") {
             img.isTemplate = true
@@ -3408,6 +3495,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func toggleOption(_ key: String) {
         switch key {
+        case "pill":
+            setPillMode(!state.pillMode)
+            return
         case "notch":
             state.notchEnabled.toggle()
             if !state.notchEnabled { setState(.collapsed); panel.orderOut(nil) }
@@ -3490,7 +3580,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         glassSeg?.selected = state.glassLevel
         for (i, sw) in swatches.enumerated() { sw.selected = (i == state.accentIndex) }
         let map: [String: Bool] = [
-            "notch": state.notchEnabled, "follow": state.followMouse,
+            "notch": state.notchEnabled, "follow": state.followMouse, "pill": state.pillMode,
             "agents": state.agentAlerts, "agentSound": state.agentSound,
             "auto": state.autoCoucou, "break": state.breakReminder,
             "fullscreen": state.hideInFullscreen, "paste": state.pasteToFrontApp,
@@ -7631,13 +7721,47 @@ final class ChatBubble: NSView {
     }
 }
 
+// ═══════════════════════════════════════════════════════════
+//  Le fil de conversation, unique
+//
+//  Le chat du tableau de bord et celui de la pilule flottante
+//  montrent la même conversation : les messages vivent ici,
+//  chaque vue s'y abonne et se redessine quand elle est
+//  visible (sinon au moment où elle le redevient).
+// ═══════════════════════════════════════════════════════════
+
+final class ChatStore {
+    static let shared = ChatStore()
+    private(set) var messages: [ChatMsg] = []
+
+    func append(_ m: ChatMsg) {
+        messages.append(m)
+        if messages.count > 60 { messages.removeFirst(messages.count - 60) }
+        NotificationCenter.default.post(name: .budChatChanged, object: nil)
+    }
+
+    func update(_ id: UUID, _ change: (inout ChatMsg) -> Void) {
+        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
+        change(&messages[i])
+        NotificationCenter.default.post(name: .budChatChanged, object: nil)
+    }
+}
+
+extension Notification.Name {
+    static let budChatChanged = Notification.Name("fr.lahbib.bud.chatChanged")
+}
+
 final class ChatPanelView: NSView, NSTextFieldDelegate {
-    private let hero: HeroHeader
     private let scroll = NSScrollView(frame: .zero)
     private let listHost = NSView(frame: .zero)
     private var input: NSTextField!
     private var bubbles: [NSView] = []
-    private var messages: [ChatMsg] = []
+    private var messages: [ChatMsg] { ChatStore.shared.messages }
+    /// Variante de la pilule flottante : pas de champ ni de micro propres
+    /// (ce sont ceux de la pilule), la conversation occupe la hauteur.
+    private let compact: Bool
+    /// Des messages sont arrivés pendant que la vue était cachée.
+    private var stale = false
     private var chips: [GlassButton] = []
     private var mic: MicButton!
     private var pill: ToolPillView!
@@ -7664,12 +7788,17 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     var onOpenVoiceSettings: (() -> Void)?
     /// L'humeur que la conversation donne à BUD, et sa durée.
     var onMood: ((BudMood, TimeInterval) -> Void)?
+    /// Une ligne part du champ (la pilule s'ouvre alors sur la réponse).
+    var onSend: (() -> Void)?
+    /// Le texte du champ change (la pilule annonce ce que fera Entrée).
+    var onInputChange: ((String) -> Void)?
 
     override init(frame: NSRect) {
-        hero = HeroHeader(frame: NSRect(x: 0, y: frame.height - 92, width: frame.width, height: 92),
-                          title: "Chat", subtitle: "Parlez-moi normalement, j'agis sur votre Mac.")
+        compact = false
         super.init(frame: frame)
         build()
+        observeStore()
+        guard ChatStore.shared.messages.isEmpty else { rebuild(); return }
         let g = timeGreeting()
         let who = BudPersona.shared.profile.name
         var hello = ChatMsg(fromBud: true,
@@ -7681,11 +7810,46 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
         append(hello)
     }
+
+    /// Le chat de la pilule flottante : son champ et son micro sont ceux de
+    /// la barre de la pilule ; la conversation est la même que celle du
+    /// tableau de bord.
+    init(frame: NSRect, compactInput: NSTextField, mic: MicButton) {
+        compact = true
+        super.init(frame: frame)
+        input = compactInput
+        self.mic = mic
+        build()
+        observeStore()
+        rebuild()
+    }
     required init?(coder: NSCoder) { fatalError() }
+
+    private func observeStore() {
+        NotificationCenter.default.addObserver(forName: .budChatChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let s = self else { return }
+            if s.window != nil && !s.isHiddenOrHasHiddenAncestor { s.rebuild() } else { s.stale = true }
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil && stale { stale = false; rebuild() }
+    }
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        if stale { stale = false; rebuild() }
+    }
+
+    /// Reprend la dictée pour cette vue (la pilule et le tableau de bord se
+    /// partagent un seul micro).
+    func claimVoice() { wireVoice() }
 
     /// Le haut du dock (champ + pilules) plus la marge qui le sépare de la
     /// conversation.
     private static let dockTop: CGFloat = 94 + 14
+    /// Dans la pilule : seule la rangée des pilules (6–38) est en dessous.
+    private static let compactDockTop: CGFloat = 38 + 10
     /// La hauteur du fondu au bas de la conversation, et la marge laissée
     /// sous la dernière bulle pour qu'elle reste entièrement nette.
     private static let fadeHeight: CGFloat = 10
@@ -7697,7 +7861,10 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // 6–50, rangée des pilules à 62–94) avec 14 pt de marge, et elle est
         // découpée nettement à son cadre : aucune bulle ne peut plus passer
         // sous les pilules ou sur le champ.
-        scroll.frame = NSRect(x: 0, y: Self.dockTop, width: W, height: H - 92 - Self.dockTop - 4)
+        let dock = compact ? Self.compactDockTop : Self.dockTop
+        let rowY: CGFloat = compact ? 6 : 62
+        scroll.frame = compact ? NSRect(x: 8, y: dock, width: W - 16, height: H - dock - 4)
+                               : NSRect(x: 0, y: dock, width: W, height: H - 92 - dock - 4)
         scroll.automaticallyAdjustsContentInsets = false
         scroll.contentInsets = NSEdgeInsetsZero
         scroll.wantsLayer = true
@@ -7724,13 +7891,14 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
 
         // La pilule Outils ouvre la rangée ; les suggestions suivent.
         let pw = ToolPillView.idealWidth()
-        pill = ToolPillView(frame: NSRect(x: 0, y: 62, width: pw, height: 32))
+        let x0: CGFloat = compact ? 8 : 0
+        pill = ToolPillView(frame: NSRect(x: x0, y: rowY, width: pw, height: 32))
         pill.onClick = { [weak self] in self?.toggleToolMenu() }
         addSubview(pill)
         // Le dépôt de fichiers passe par la zone unique de BUD (DropHost).
 
         // Le terminal, toujours à portée : il ouvre le mode Terminal.
-        terminalChip = GlassButton(frame: NSRect(x: pw + 8, y: 62, width: 110, height: 32),
+        terminalChip = GlassButton(frame: NSRect(x: x0 + pw + 8, y: rowY, width: 110, height: 32),
                                    title: "Terminal", icon: "terminal", compact: true)
         terminalChip.frame.size.width = terminalChip.idealWidth()
         terminalChip.toolTip = "Ouvrir le terminal de BUD : lecture seule exécutée, le reste sur votre validation"
@@ -7743,7 +7911,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // Les actions rapides, regroupées dans une seule pilule : une rangée
         // de suggestions finissait coupée au bord (« Q… »). Le menu, lui,
         // tient toujours, et peut grandir sans rien pousser.
-        let quick = GlassButton(frame: NSRect(x: terminalChip.frame.maxX + 8, y: 62, width: 150, height: 32),
+        let quick = GlassButton(frame: NSRect(x: terminalChip.frame.maxX + 8, y: rowY, width: 150, height: 32),
                                 title: "Actions rapides", icon: "bolt.fill", compact: true)
         quick.frame.size.width = min(quick.idealWidth(), W - quick.frame.minX)
         quick.toolTip = "Les demandes les plus courantes, en un clic"
@@ -7754,7 +7922,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // La voix, à droite de la rangée : une pastille-icône qui dit l'état
         // (muet, auto, toujours) et ouvre ses réglages. Une icône seule
         // plutôt qu'un libellé : la rangée ne doit plus jamais déborder.
-        voiceChip = GlassButton(frame: NSRect(x: W - 34, y: 62, width: 34, height: 32),
+        voiceChip = GlassButton(frame: NSRect(x: W - 34 - x0, y: rowY, width: 34, height: 32),
                                 title: "", icon: VoiceSynthesizerManager.shared.mode.icon, compact: true)
         voiceChip.onClick = { [weak self] b in self?.showVoiceMenu(from: b) }
         addSubview(voiceChip)
@@ -7765,6 +7933,15 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         refreshVoiceChip()
         NotificationCenter.default.addObserver(forName: .budVoiceSettingsChanged, object: nil, queue: .main) { [weak self] _ in
             self?.refreshVoiceChip()
+        }
+
+        if compact {
+            // Le champ et le micro appartiennent à la barre de la pilule.
+            input.delegate = self
+            input.target = self
+            input.action = #selector(sendFromField)
+            mic.onClick = { [weak self] in self?.toggleDictation() }
+            return
         }
 
         input = NSTextField(frame: NSRect(x: 0, y: 6, width: W - 158, height: 44))
@@ -7990,6 +8167,8 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         let t = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         input.stringValue = ""
+        onSend?()
+        onInputChange?("")
         if terminalMode {
             if ["exit", "quit", "logout", "fermer"].contains(t.lowercased()) { closeTerminalMode(); return }
             // En mode Terminal, la ligne est une commande, « $ » ou non.
@@ -8065,6 +8244,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     /// Commencer à taper coupe la parole de BUD : on lui répond, il se tait.
     func controlTextDidChange(_ obj: Notification) {
         if VoiceSynthesizerManager.shared.isSpeaking { VoiceSynthesizerManager.shared.stop() }
+        onInputChange?(input.stringValue)
     }
 
     /// Échap dans le champ : quitte le mode Terminal.
@@ -8108,9 +8288,11 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
         append(ChatMsg(fromBud: false, text: text, date: Date()))
         // « Demande à l'IA … », « ? … » : droit au service d'IA, si activé.
+        var text = text
         if let q = Self.aiQuestion(text) {
-            askAI(q, byVoice: byVoice, explicit: true)
-            return
+            if BudAI.shared.settings.enabled { askAI(q, byVoice: byVoice, explicit: true); return }
+            // Sans IA : la question suit le chemin habituel de BUD.
+            text = q
         }
         // Un outil demandé en toutes lettres passe par le même chemin que
         // la pilule : même confirmation, même bulle, mêmes expressions.
@@ -8354,15 +8536,11 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     }
 
     func update(_ id: UUID, _ change: (inout ChatMsg) -> Void) {
-        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
-        change(&messages[i])
-        rebuild()
+        ChatStore.shared.update(id, change)
     }
 
     func append(_ m: ChatMsg) {
-        messages.append(m)
-        if messages.count > 60 { messages.removeFirst(messages.count - 60) }
-        rebuild()
+        ChatStore.shared.append(m)
     }
 
     func rebuild() {
@@ -9650,6 +9828,8 @@ struct BudState: Codable {
     // — Préférences —
     var moodIndex: Int = 0
     var notchEnabled: Bool = true
+    /// 26.25 : BUD en pilule flottante libre au lieu du notch.
+    var pillMode: Bool = false
     var soundEnabled: Bool = true
     var autoCoucou: Bool = true
     var breakReminder: Bool = false
@@ -9745,6 +9925,7 @@ struct BudState: Codable {
         posY = try c.decodeIfPresent(Double.self, forKey: .posY)
         moodIndex = try c.decodeIfPresent(Int.self, forKey: .moodIndex) ?? z.moodIndex
         notchEnabled = try c.decodeIfPresent(Bool.self, forKey: .notchEnabled) ?? z.notchEnabled
+        pillMode = try c.decodeIfPresent(Bool.self, forKey: .pillMode) ?? z.pillMode
         soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? z.soundEnabled
         autoCoucou = try c.decodeIfPresent(Bool.self, forKey: .autoCoucou) ?? z.autoCoucou
         breakReminder = try c.decodeIfPresent(Bool.self, forKey: .breakReminder) ?? z.breakReminder
@@ -10310,7 +10491,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.24"
+let budVersion = "26.25"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -12825,6 +13006,572 @@ final class FileToolkitAgent: BudAgent {
     }
 }
 EOF_BUDFILETOOLKIT_SWIFT
+
+cat << 'EOF_BUDFLOATINGPILL_SWIFT' > "$SRC_DIR/BudFloatingPill.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  La pilule flottante libre
+//
+//  Un second mode d'affichage, en complément du notch : BUD
+//  devient une pilule de verre que l'on pose où l'on veut sur
+//  le bureau.
+//
+//   rétractée (340 × 46)  [BUD●] Rechercher ou discuter…  [🎤][⌄]
+//   déployée  (380 × 440) la même barre + la conversation
+//
+//  • Elle se déploie vers le bas si elle est dans la moitié
+//    haute de l'écran, vers le haut sinon (près du Dock) :
+//    jamais hors de l'écran.
+//  • Glissée n'importe où (par son fond), elle s'aimante aux
+//    bords et aux coins à moins de 18 pt, et sa position est
+//    retenue par écran.
+//  • « Toujours au premier plan » (niveau flottant) ou
+//    « Passer derrière les fenêtres agrandies » (niveau
+//    normal) : menu contextuel, clic droit sur la barre.
+//  • Le champ est le même chemin que le chat : Entrée ouvre
+//    la conversation sur la réponse. Pendant la frappe, une
+//    étiquette annonce ce que fera Entrée (« Météo »,
+//    « Courrier », « IA ✦ »…).
+//  • La conversation est celle du tableau de bord (un seul
+//    fil, deux vues).
+//
+//  Léger : l'avatar ne s'anime (à 20 images/s) que pendant
+//  que la pilule est à l'écran ; la surveillance des clics
+//  extérieurs n'existe que pendant qu'elle est déployée.
+// ═══════════════════════════════════════════════════════════
+
+final class FloatingPillPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: e) { return true }
+        return StandardEditing.perform(e, in: self)
+    }
+}
+
+/// Les réglages de la pilule, dans UserDefaults (ce ne sont que des
+/// préférences d'affichage).
+enum PillPrefs {
+    private static let d = UserDefaults.standard
+    static var alwaysOnTop: Bool {
+        get { d.object(forKey: "pill.onTop") as? Bool ?? true }
+        set { d.set(newValue, forKey: "pill.onTop") }
+    }
+    static var autoCollapse: Bool {
+        get { d.object(forKey: "pill.autoCollapse") as? Bool ?? true }
+        set { d.set(newValue, forKey: "pill.autoCollapse") }
+    }
+    static func screenKey(_ s: NSScreen) -> String {
+        let n = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0
+        return "pill.origin.\(n)"
+    }
+    static func origin(on s: NSScreen) -> NSPoint? {
+        guard let a = d.array(forKey: screenKey(s)) as? [Double], a.count == 2 else { return nil }
+        return NSPoint(x: a[0], y: a[1])
+    }
+    static func save(_ p: NSPoint, on s: NSScreen) { d.set([Double(p.x), Double(p.y)], forKey: screenKey(s)) }
+}
+
+final class FloatingPillController: NSObject, NSWindowDelegate {
+
+    static let collapsedSize = NSSize(width: 340, height: 46)
+    static let expandedSize = NSSize(width: 380, height: 440)
+    static let barH: CGFloat = 46
+
+    let panel: FloatingPillPanel
+    private let glass = NSVisualEffectView()
+    private let tint = NSView()
+    private let bar = NSView()
+    private let avatar: CompanionView
+    private let indicator = NSView()
+    let field = NSTextField()
+    private let hint = NSTextField(labelWithString: "")
+    let mic = MicButton(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+    private var expandBtn: GlassButton!
+    private var chatHost = NSView()
+    private(set) var chat: ChatPanelView?
+
+    private(set) var expanded = false
+    /// Le sens de la dernière ouverture : vers le bas (barre en haut).
+    private var opensDown = true
+    private var animating = false
+    private var clock: Timer?
+    private var snapWork: DispatchWorkItem?
+    private var outsideMonitors: [Any] = []
+    private var noticeUntil = Date.distantPast
+
+    /// Fournis par l'application.
+    var actions: () -> ChatActions = { ChatActions() }
+    var wire: (ChatPanelView) -> Void = { _ in }
+    var onOpenDashboard: (() -> Void)?
+    var onBackToNotch: (() -> Void)?
+
+    override init() {
+        avatar = CompanionView(frame: NSRect(x: 8, y: 8, width: 30, height: 30))
+        panel = FloatingPillPanel(contentRect: NSRect(origin: .zero, size: Self.collapsedSize),
+                                  styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        super.init()
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.delegate = self
+        applyLevel()
+        build()
+    }
+
+    // ═════════════ Construction ═════════════
+
+    private func build() {
+        let root = NSView(frame: NSRect(origin: .zero, size: Self.collapsedSize))
+        root.wantsLayer = true
+        panel.contentView = root
+
+        glass.frame = root.bounds
+        glass.material = .hudWindow
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = Self.barH / 2
+        glass.layer?.masksToBounds = true
+        glass.layer?.borderWidth = 1
+        root.addSubview(glass)
+
+        tint.frame = glass.bounds
+        tint.autoresizingMask = [.width, .height]
+        tint.wantsLayer = true
+        glass.addSubview(tint)
+
+        chatHost.wantsLayer = true
+        glass.addSubview(chatHost)
+
+        bar.frame = NSRect(x: 0, y: 0, width: Self.collapsedSize.width, height: Self.barH)
+        glass.addSubview(bar)
+
+        avatar.onTap = { [weak self] in self?.toggle() }
+        bar.addSubview(avatar)
+        indicator.frame = NSRect(x: 30, y: 8, width: 9, height: 9)
+        indicator.wantsLayer = true
+        indicator.layer?.cornerRadius = 4.5
+        indicator.layer?.borderWidth = 1.5
+        indicator.isHidden = true
+        bar.addSubview(indicator)
+
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+        field.placeholderString = "Rechercher ou discuter avec BUD…"
+        field.cell?.usesSingleLineMode = true
+        field.cell?.lineBreakMode = .byTruncatingTail
+        bar.addSubview(field)
+
+        hint.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        hint.alignment = .center
+        hint.wantsLayer = true
+        hint.layer?.cornerRadius = 9
+        hint.isHidden = true
+        bar.addSubview(hint)
+
+        bar.addSubview(mic)
+        expandBtn = GlassButton(frame: NSRect(x: 0, y: 8, width: 30, height: 30), title: "", icon: "chevron.down", compact: true)
+        expandBtn.toolTip = "Déployer la conversation"
+        expandBtn.onClick = { [weak self] _ in self?.toggle() }
+        bar.addSubview(expandBtn)
+
+        bar.menu = contextMenu()
+        layoutBar(width: Self.collapsedSize.width)
+        applyTheme()
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
+                                               queue: .main) { [weak self] _ in self?.keepOnScreen() }
+    }
+
+    private func layoutBar(width: CGFloat) {
+        let H = Self.barH
+        bar.frame.size.width = width
+        expandBtn.frame = NSRect(x: width - 38, y: (H - 30) / 2, width: 30, height: 30)
+        mic.frame = NSRect(x: expandBtn.frame.minX - 34, y: (H - 30) / 2, width: 30, height: 30)
+        let hw = hint.isHidden ? 0 : min(110, textWidth(hint.stringValue, size: 10.5, weight: .semibold) + 18)
+        hint.frame = NSRect(x: mic.frame.minX - 6 - hw, y: (H - 18) / 2, width: hw, height: 18)
+        let fx: CGFloat = 46
+        let fr = (hint.isHidden ? mic.frame.minX : hint.frame.minX) - 8
+        let fh = ceil(field.font?.boundingRectForFont.height ?? 18)
+        field.frame = NSRect(x: fx, y: (H - fh) / 2, width: max(60, fr - fx), height: fh)
+    }
+
+    func applyTheme() {
+        panel.appearance = NSAppearance(named: TH.dark ? .darkAqua : .aqua)
+        tint.layer?.backgroundColor = (TH.dark ? NSColor(calibratedWhite: 0.05, alpha: 0.55)
+                                               : NSColor(calibratedWhite: 1, alpha: 0.45)).cgColor
+        glass.layer?.borderColor = TH.fill(0.16).cgColor
+        field.textColor = TH.text
+        hint.textColor = TH.accent
+        hint.layer?.backgroundColor = TH.accent.withAlphaComponent(0.16).cgColor
+    }
+
+    private func applyLevel() {
+        panel.level = PillPrefs.alwaysOnTop ? .floating : .normal
+    }
+
+    // ═════════════ Afficher, cacher ═════════════
+
+    func show() {
+        let s = NSScreen.main ?? NSScreen.screens.first
+        if let s = s {
+            let vf = s.visibleFrame
+            let o = PillPrefs.origin(on: s) ?? NSPoint(x: vf.midX - Self.collapsedSize.width / 2, y: vf.maxY - 80)
+            panel.setFrame(clamp(NSRect(origin: o, size: Self.collapsedSize), in: vf), display: true)
+        }
+        expanded = false
+        glass.frame = NSRect(origin: .zero, size: panel.frame.size)
+        layoutBar(width: Self.collapsedSize.width)
+        panel.orderFrontRegardless()
+        startClock()
+    }
+
+    func hide() {
+        if expanded { collapse(animated: false) }
+        stopOutsideWatch()
+        panel.orderOut(nil)
+        clock?.invalidate(); clock = nil
+    }
+
+    var isVisible: Bool { panel.isVisible }
+
+    /// Le champ prend le focus (raccourci « Chat », clic sur la pilule).
+    func focusField() {
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(field)
+    }
+
+    // ═════════════ L'avatar, son indicateur ═════════════
+
+    private func startClock() {
+        guard clock == nil else { return }
+        let t = Timer(timeInterval: 1.0 / 20, repeats: true) { [weak self] _ in
+            guard let s = self, s.panel.isVisible, s.panel.occlusionState.contains(.visible) else { return }
+            s.avatar.step(follow: false)
+        }
+        t.tolerance = 0.02
+        RunLoop.main.add(t, forMode: .common)
+        clock = t
+    }
+
+    /// L'humeur de BUD, aussi dans la pilule.
+    func mood(_ m: BudMood, _ seconds: TimeInterval) {
+        avatar.sprite.flash(m, for: seconds)
+        avatar.needsDisplay = true
+        switch m {
+        case .listening: setIndicator(NSColor.systemRed)
+        case .thinking:  setIndicator(NodeStatus.running.color)
+        default:
+            if Date() > noticeUntil { setIndicator(nil) }
+        }
+    }
+
+    private func setIndicator(_ c: NSColor?) {
+        indicator.isHidden = c == nil
+        indicator.layer?.backgroundColor = c?.cgColor
+        indicator.layer?.borderColor = (TH.dark ? NSColor.black : NSColor.white).withAlphaComponent(0.8).cgColor
+    }
+
+    /// Une notification de BUD : l'avatar réagit, le point passe à l'orange
+    /// et le texte s'affiche quelques secondes à la place de l'invite.
+    func notice(_ title: String, _ sub: String, hold: TimeInterval) {
+        avatar.react()
+        noticeUntil = Date().addingTimeInterval(hold)
+        setIndicator(NodeStatus.warning.color)
+        guard field.stringValue.isEmpty, panel.firstResponder !== field.currentEditor() else { return }
+        field.placeholderString = sub.isEmpty ? title : "\(title) · \(sub)"
+        DispatchQueue.main.asyncAfter(deadline: .now() + hold) { [weak self] in
+            guard let s = self, Date() >= s.noticeUntil else { return }
+            s.field.placeholderString = "Rechercher ou discuter avec BUD…"
+            s.setIndicator(nil)
+        }
+    }
+
+    // ═════════════ L'étiquette « ce que fera Entrée » ═════════════
+
+    private func inputChanged(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespaces)
+        var label = ""
+        if t.isEmpty {
+            label = ""
+        } else if t.hasPrefix("$") {
+            label = "Terminal"
+        } else if ChatPanelView.aiQuestion(t) != nil {
+            label = BudAI.shared.settings.enabled ? "IA ✦" : "Discuter"
+        } else if BudToolManager.shared.intent(for: t) != nil {
+            label = "Outil"
+        } else if let d = IntentRouter.shared.domain(of: t) {
+            switch d {
+            case .weather:  label = "Météo"
+            case .focus:    label = "Focus"
+            case .tasks:    label = "Tâches"
+            case .mail:     label = "Courrier"
+            case .settings: label = "Réglages"
+            case .music:    label = "Musique"
+            case .home:     label = "Maison"
+            case .storage:  label = "Stockage"
+            }
+        } else if t.count > 2 {
+            label = BudAI.shared.ready ? "Discuter · IA ✦" : "Discuter"
+        }
+        hint.stringValue = label.isEmpty ? "" : "↵ " + label
+        hint.isHidden = label.isEmpty
+        layoutBar(width: bar.frame.width)
+    }
+
+    // ═════════════ Déployer, rétracter ═════════════
+
+    func toggle() { expanded ? collapse(animated: true) : expand() }
+
+    private func ensureChat() {
+        guard chat == nil else { return }
+        let size = NSSize(width: Self.expandedSize.width, height: Self.expandedSize.height - Self.barH - 40)
+        let c = ChatPanelView(frame: NSRect(origin: .zero, size: size), compactInput: field, mic: mic)
+        c.actions = actions()
+        wire(c)
+        c.onSend = { [weak self] in if self?.expanded == false { self?.expand() } }
+        c.onInputChange = { [weak self] t in self?.inputChanged(t) }
+        chat = c
+
+        // L'en-tête du tiroir : le nom, le tableau de bord, rétracter.
+        let head = NSView(frame: NSRect(x: 0, y: size.height, width: size.width, height: 40))
+        head.addSubview(mkLabel("BUD", NSRect(x: 16, y: 11, width: 60, height: 18), 13, .bold))
+        let dash = GlassButton(frame: NSRect(x: size.width - 16 - 30 - 8 - 30, y: 6, width: 30, height: 28),
+                               title: "", icon: "square.grid.2x2", compact: true)
+        dash.toolTip = "Ouvrir le tableau de bord"
+        dash.onClick = { [weak self] _ in self?.onOpenDashboard?() }
+        head.addSubview(dash)
+        let shrink = GlassButton(frame: NSRect(x: size.width - 16 - 30, y: 6, width: 30, height: 28),
+                                 title: "", icon: "capsule", compact: true)
+        shrink.toolTip = "Rétracter en pilule"
+        shrink.onClick = { [weak self] _ in self?.collapse(animated: true) }
+        head.addSubview(shrink)
+
+        chatHost.frame = NSRect(origin: .zero, size: NSSize(width: size.width, height: size.height + 40))
+        chatHost.addSubview(c)
+        chatHost.addSubview(head)
+    }
+
+    func expand() {
+        guard !expanded, !animating, let screen = panel.screen ?? NSScreen.main else { return }
+        ensureChat()
+        chat?.claimVoice()
+        let vf = screen.visibleFrame
+        let cur = panel.frame
+        opensDown = cur.midY > vf.midY
+        let E = Self.expandedSize, B = Self.barH
+        var target = NSRect(x: cur.minX - (E.width - cur.width) / 2, y: opensDown ? cur.maxY - E.height : cur.minY,
+                            width: E.width, height: E.height)
+        target = clamp(target, in: vf)
+
+        // La fenêtre prend tout de suite sa taille finale (transparente) ; c'est
+        // le verre qui s'anime à l'intérieur, la barre restant à sa place.
+        let barInWindow = NSRect(x: cur.minX - target.minX, y: cur.minY - target.minY, width: cur.width, height: B)
+        animating = true
+        expanded = true
+        panel.setFrame(target, display: false)
+        glass.frame = barInWindow
+        bar.frame = NSRect(x: 0, y: 0, width: cur.width, height: B)
+        bar.autoresizingMask = opensDown ? [.width, .minYMargin] : [.width, .maxYMargin]
+        // L'hôte du chat est collé à la barre, du côté où l'on s'ouvre : le
+        // verre qui grandit le découvre.
+        let hostH = chatHost.frame.height
+        chatHost.frame.origin = NSPoint(x: 0, y: opensDown ? -hostH : B)
+        chatHost.autoresizingMask = opensDown ? [.minYMargin] : [.maxYMargin]
+        expandBtn.iconName = opensDown ? "chevron.up" : "chevron.down"
+        expandBtn.toolTip = "Rétracter"
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.25
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.9, 0.3, 1.0)
+            glass.animator().frame = NSRect(origin: .zero, size: E)
+            glass.layer?.cornerRadius = 20
+        }, completionHandler: { [weak self] in
+            guard let s = self else { return }
+            s.animating = false
+            // Positions finales, sans dépendre des marges.
+            s.bar.frame = NSRect(x: 0, y: s.opensDown ? E.height - B : 0, width: E.width, height: B)
+            s.chatHost.frame.origin = NSPoint(x: 0, y: s.opensDown ? 0 : B)
+            s.layoutBar(width: E.width)
+            s.chat?.rebuild()
+            s.startOutsideWatch()
+        })
+        layoutBar(width: cur.width)
+    }
+
+    func collapse(animated: Bool) {
+        guard expanded, !animating else { return }
+        stopOutsideWatch()
+        let full = panel.frame
+        let C = Self.collapsedSize, B = Self.barH
+        // La barre reste où elle est : en haut si on s'était ouvert vers le bas.
+        let barY = opensDown ? full.maxY - B : full.minY
+        let target = NSRect(x: full.midX - C.width / 2, y: barY, width: C.width, height: B)
+        let finish = { [weak self] in
+            guard let s = self else { return }
+            s.animating = false
+            s.expanded = false
+            s.panel.setFrame(target, display: true)
+            s.glass.frame = NSRect(origin: .zero, size: C)
+            s.glass.layer?.cornerRadius = B / 2
+            s.bar.autoresizingMask = []
+            s.bar.frame = NSRect(x: 0, y: 0, width: C.width, height: B)
+            s.layoutBar(width: C.width)
+            s.expandBtn.iconName = (target.midY > (s.panel.screen?.visibleFrame.midY ?? 0)) ? "chevron.down" : "chevron.up"
+            s.expandBtn.toolTip = "Déployer la conversation"
+            s.savePosition()
+        }
+        guard animated else { return finish() }
+        animating = true
+        let inWindow = NSRect(x: target.minX - full.minX, y: target.minY - full.minY, width: C.width, height: B)
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.22
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            glass.animator().frame = inWindow
+        }, completionHandler: finish)
+    }
+
+    // ═════════════ Clics extérieurs ═════════════
+
+    private func startOutsideWatch() {
+        guard PillPrefs.autoCollapse, outsideMonitors.isEmpty else { return }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] _ in
+            self?.collapse(animated: true)
+        }) { outsideMonitors.append(g) }
+        if let l = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown], handler: { [weak self] e in
+            // Un clic dans une autre fenêtre de BUD (tableau de bord…).
+            if let s = self, e.window !== s.panel, e.window?.className.contains("Popover") != true {
+                s.collapse(animated: true)
+            }
+            return e
+        }) { outsideMonitors.append(l) }
+    }
+
+    private func stopOutsideWatch() {
+        outsideMonitors.forEach { NSEvent.removeMonitor($0) }
+        outsideMonitors.removeAll()
+    }
+
+    // ═════════════ Déplacement, aimant, mémoire ═════════════
+
+    func windowDidMove(_ notification: Notification) {
+        guard !animating else { return }
+        // On attend la fin du glisser pour aimanter et retenir.
+        snapWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard NSEvent.pressedMouseButtons & 1 == 0 else {
+                self?.windowDidMove(notification); return
+            }
+            self?.snap()
+        }
+        snapWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: w)
+    }
+
+    private func snap() {
+        guard let s = panel.screen, !animating else { return }
+        let vf = s.visibleFrame, f = panel.frame
+        let m: CGFloat = 18, inset: CGFloat = 8
+        var o = f.origin
+        if abs(f.minX - vf.minX) < m + inset { o.x = vf.minX + inset }
+        if abs(vf.maxX - f.maxX) < m + inset { o.x = vf.maxX - inset - f.width }
+        if abs(f.minY - vf.minY) < m + inset { o.y = vf.minY + inset }
+        if abs(vf.maxY - f.maxY) < m + inset { o.y = vf.maxY - inset - f.height }
+        // Jamais à moitié hors de l'écran.
+        let target = clamp(NSRect(origin: o, size: f.size), in: vf)
+        if target.origin != f.origin {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                panel.animator().setFrame(target, display: true)
+            }
+        }
+        if !expanded {
+            expandBtn.iconName = target.midY > vf.midY ? "chevron.down" : "chevron.up"
+        }
+        savePosition(target)
+    }
+
+    private func savePosition(_ f: NSRect? = nil) {
+        guard let s = panel.screen else { return }
+        var r = f ?? panel.frame
+        if expanded {
+            // On retient l'emplacement de la barre, pas celui du tiroir.
+            r = NSRect(x: r.midX - Self.collapsedSize.width / 2, y: opensDown ? r.maxY - Self.barH : r.minY,
+                       width: Self.collapsedSize.width, height: Self.barH)
+        }
+        PillPrefs.save(r.origin, on: s)
+    }
+
+    private func clamp(_ r: NSRect, in vf: NSRect) -> NSRect {
+        var r = r
+        r.origin.x = min(max(r.minX, vf.minX), vf.maxX - r.width)
+        r.origin.y = min(max(r.minY, vf.minY), vf.maxY - r.height)
+        return r
+    }
+
+    private func keepOnScreen() {
+        guard let s = panel.screen ?? NSScreen.main else { return }
+        panel.setFrame(clamp(panel.frame, in: s.visibleFrame), display: true)
+    }
+
+    // ═════════════ Menu contextuel ═════════════
+
+    private func contextMenu() -> NSMenu {
+        let m = NSMenu()
+        m.delegate = self
+        return m
+    }
+
+    fileprivate func fillMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func add(_ title: String, _ icon: String, on: Bool? = nil, _ f: @escaping () -> Void) {
+            let t = MenuTarget(f)
+            let i = NSMenuItem(title: title, action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+            i.target = t; i.representedObject = t
+            i.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+            if let o = on { i.state = o ? .on : .off }
+            menu.addItem(i)
+        }
+        add(expanded ? "Rétracter" : "Déployer la conversation", expanded ? "capsule" : "text.bubble") { [weak self] in
+            self?.toggle()
+        }
+        menu.addItem(.separator())
+        add("Toujours au premier plan", "pin.fill", on: PillPrefs.alwaysOnTop) { [weak self] in
+            PillPrefs.alwaysOnTop = true; self?.applyLevel()
+        }
+        add("Passer derrière les fenêtres agrandies", "rectangle.stack", on: !PillPrefs.alwaysOnTop) { [weak self] in
+            PillPrefs.alwaysOnTop = false; self?.applyLevel()
+        }
+        menu.addItem(.separator())
+        add("Rétracter quand on clique en dehors", "cursorarrow.click", on: PillPrefs.autoCollapse) { [weak self] in
+            PillPrefs.autoCollapse.toggle()
+            if !PillPrefs.autoCollapse { self?.stopOutsideWatch() } else if self?.expanded == true { self?.startOutsideWatch() }
+        }
+        add("Recentrer en haut de l'écran", "arrow.up.to.line") { [weak self] in
+            guard let s = self, let sc = s.panel.screen ?? NSScreen.main else { return }
+            if s.expanded { s.collapse(animated: false) }
+            let vf = sc.visibleFrame
+            s.panel.setFrame(NSRect(x: vf.midX - Self.collapsedSize.width / 2, y: vf.maxY - 80,
+                                    width: Self.collapsedSize.width, height: Self.barH), display: true)
+            s.savePosition()
+        }
+        menu.addItem(.separator())
+        add("Ouvrir le tableau de bord", "square.grid.2x2") { [weak self] in self?.onOpenDashboard?() }
+        add("Revenir au notch", "rectangle.topthird.inset.filled") { [weak self] in self?.onBackToNotch?() }
+    }
+}
+
+extension FloatingPillController: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) { fillMenu(menu) }
+}
+EOF_BUDFLOATINGPILL_SWIFT
 
 cat << 'EOF_BUDFLOW_SWIFT' > "$SRC_DIR/BudFlow.swift"
 import Cocoa

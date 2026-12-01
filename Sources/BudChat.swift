@@ -854,13 +854,47 @@ final class ChatBubble: NSView {
     }
 }
 
+// ═══════════════════════════════════════════════════════════
+//  Le fil de conversation, unique
+//
+//  Le chat du tableau de bord et celui de la pilule flottante
+//  montrent la même conversation : les messages vivent ici,
+//  chaque vue s'y abonne et se redessine quand elle est
+//  visible (sinon au moment où elle le redevient).
+// ═══════════════════════════════════════════════════════════
+
+final class ChatStore {
+    static let shared = ChatStore()
+    private(set) var messages: [ChatMsg] = []
+
+    func append(_ m: ChatMsg) {
+        messages.append(m)
+        if messages.count > 60 { messages.removeFirst(messages.count - 60) }
+        NotificationCenter.default.post(name: .budChatChanged, object: nil)
+    }
+
+    func update(_ id: UUID, _ change: (inout ChatMsg) -> Void) {
+        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
+        change(&messages[i])
+        NotificationCenter.default.post(name: .budChatChanged, object: nil)
+    }
+}
+
+extension Notification.Name {
+    static let budChatChanged = Notification.Name("fr.lahbib.bud.chatChanged")
+}
+
 final class ChatPanelView: NSView, NSTextFieldDelegate {
-    private let hero: HeroHeader
     private let scroll = NSScrollView(frame: .zero)
     private let listHost = NSView(frame: .zero)
     private var input: NSTextField!
     private var bubbles: [NSView] = []
-    private var messages: [ChatMsg] = []
+    private var messages: [ChatMsg] { ChatStore.shared.messages }
+    /// Variante de la pilule flottante : pas de champ ni de micro propres
+    /// (ce sont ceux de la pilule), la conversation occupe la hauteur.
+    private let compact: Bool
+    /// Des messages sont arrivés pendant que la vue était cachée.
+    private var stale = false
     private var chips: [GlassButton] = []
     private var mic: MicButton!
     private var pill: ToolPillView!
@@ -887,12 +921,17 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     var onOpenVoiceSettings: (() -> Void)?
     /// L'humeur que la conversation donne à BUD, et sa durée.
     var onMood: ((BudMood, TimeInterval) -> Void)?
+    /// Une ligne part du champ (la pilule s'ouvre alors sur la réponse).
+    var onSend: (() -> Void)?
+    /// Le texte du champ change (la pilule annonce ce que fera Entrée).
+    var onInputChange: ((String) -> Void)?
 
     override init(frame: NSRect) {
-        hero = HeroHeader(frame: NSRect(x: 0, y: frame.height - 92, width: frame.width, height: 92),
-                          title: "Chat", subtitle: "Parlez-moi normalement, j'agis sur votre Mac.")
+        compact = false
         super.init(frame: frame)
         build()
+        observeStore()
+        guard ChatStore.shared.messages.isEmpty else { rebuild(); return }
         let g = timeGreeting()
         let who = BudPersona.shared.profile.name
         var hello = ChatMsg(fromBud: true,
@@ -904,11 +943,46 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
         append(hello)
     }
+
+    /// Le chat de la pilule flottante : son champ et son micro sont ceux de
+    /// la barre de la pilule ; la conversation est la même que celle du
+    /// tableau de bord.
+    init(frame: NSRect, compactInput: NSTextField, mic: MicButton) {
+        compact = true
+        super.init(frame: frame)
+        input = compactInput
+        self.mic = mic
+        build()
+        observeStore()
+        rebuild()
+    }
     required init?(coder: NSCoder) { fatalError() }
+
+    private func observeStore() {
+        NotificationCenter.default.addObserver(forName: .budChatChanged, object: nil, queue: .main) { [weak self] _ in
+            guard let s = self else { return }
+            if s.window != nil && !s.isHiddenOrHasHiddenAncestor { s.rebuild() } else { s.stale = true }
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil && stale { stale = false; rebuild() }
+    }
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        if stale { stale = false; rebuild() }
+    }
+
+    /// Reprend la dictée pour cette vue (la pilule et le tableau de bord se
+    /// partagent un seul micro).
+    func claimVoice() { wireVoice() }
 
     /// Le haut du dock (champ + pilules) plus la marge qui le sépare de la
     /// conversation.
     private static let dockTop: CGFloat = 94 + 14
+    /// Dans la pilule : seule la rangée des pilules (6–38) est en dessous.
+    private static let compactDockTop: CGFloat = 38 + 10
     /// La hauteur du fondu au bas de la conversation, et la marge laissée
     /// sous la dernière bulle pour qu'elle reste entièrement nette.
     private static let fadeHeight: CGFloat = 10
@@ -920,7 +994,10 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // 6–50, rangée des pilules à 62–94) avec 14 pt de marge, et elle est
         // découpée nettement à son cadre : aucune bulle ne peut plus passer
         // sous les pilules ou sur le champ.
-        scroll.frame = NSRect(x: 0, y: Self.dockTop, width: W, height: H - 92 - Self.dockTop - 4)
+        let dock = compact ? Self.compactDockTop : Self.dockTop
+        let rowY: CGFloat = compact ? 6 : 62
+        scroll.frame = compact ? NSRect(x: 8, y: dock, width: W - 16, height: H - dock - 4)
+                               : NSRect(x: 0, y: dock, width: W, height: H - 92 - dock - 4)
         scroll.automaticallyAdjustsContentInsets = false
         scroll.contentInsets = NSEdgeInsetsZero
         scroll.wantsLayer = true
@@ -947,13 +1024,14 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
 
         // La pilule Outils ouvre la rangée ; les suggestions suivent.
         let pw = ToolPillView.idealWidth()
-        pill = ToolPillView(frame: NSRect(x: 0, y: 62, width: pw, height: 32))
+        let x0: CGFloat = compact ? 8 : 0
+        pill = ToolPillView(frame: NSRect(x: x0, y: rowY, width: pw, height: 32))
         pill.onClick = { [weak self] in self?.toggleToolMenu() }
         addSubview(pill)
         // Le dépôt de fichiers passe par la zone unique de BUD (DropHost).
 
         // Le terminal, toujours à portée : il ouvre le mode Terminal.
-        terminalChip = GlassButton(frame: NSRect(x: pw + 8, y: 62, width: 110, height: 32),
+        terminalChip = GlassButton(frame: NSRect(x: x0 + pw + 8, y: rowY, width: 110, height: 32),
                                    title: "Terminal", icon: "terminal", compact: true)
         terminalChip.frame.size.width = terminalChip.idealWidth()
         terminalChip.toolTip = "Ouvrir le terminal de BUD : lecture seule exécutée, le reste sur votre validation"
@@ -966,7 +1044,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // Les actions rapides, regroupées dans une seule pilule : une rangée
         // de suggestions finissait coupée au bord (« Q… »). Le menu, lui,
         // tient toujours, et peut grandir sans rien pousser.
-        let quick = GlassButton(frame: NSRect(x: terminalChip.frame.maxX + 8, y: 62, width: 150, height: 32),
+        let quick = GlassButton(frame: NSRect(x: terminalChip.frame.maxX + 8, y: rowY, width: 150, height: 32),
                                 title: "Actions rapides", icon: "bolt.fill", compact: true)
         quick.frame.size.width = min(quick.idealWidth(), W - quick.frame.minX)
         quick.toolTip = "Les demandes les plus courantes, en un clic"
@@ -977,7 +1055,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // La voix, à droite de la rangée : une pastille-icône qui dit l'état
         // (muet, auto, toujours) et ouvre ses réglages. Une icône seule
         // plutôt qu'un libellé : la rangée ne doit plus jamais déborder.
-        voiceChip = GlassButton(frame: NSRect(x: W - 34, y: 62, width: 34, height: 32),
+        voiceChip = GlassButton(frame: NSRect(x: W - 34 - x0, y: rowY, width: 34, height: 32),
                                 title: "", icon: VoiceSynthesizerManager.shared.mode.icon, compact: true)
         voiceChip.onClick = { [weak self] b in self?.showVoiceMenu(from: b) }
         addSubview(voiceChip)
@@ -988,6 +1066,15 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         refreshVoiceChip()
         NotificationCenter.default.addObserver(forName: .budVoiceSettingsChanged, object: nil, queue: .main) { [weak self] _ in
             self?.refreshVoiceChip()
+        }
+
+        if compact {
+            // Le champ et le micro appartiennent à la barre de la pilule.
+            input.delegate = self
+            input.target = self
+            input.action = #selector(sendFromField)
+            mic.onClick = { [weak self] in self?.toggleDictation() }
+            return
         }
 
         input = NSTextField(frame: NSRect(x: 0, y: 6, width: W - 158, height: 44))
@@ -1213,6 +1300,8 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         let t = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         input.stringValue = ""
+        onSend?()
+        onInputChange?("")
         if terminalMode {
             if ["exit", "quit", "logout", "fermer"].contains(t.lowercased()) { closeTerminalMode(); return }
             // En mode Terminal, la ligne est une commande, « $ » ou non.
@@ -1288,6 +1377,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     /// Commencer à taper coupe la parole de BUD : on lui répond, il se tait.
     func controlTextDidChange(_ obj: Notification) {
         if VoiceSynthesizerManager.shared.isSpeaking { VoiceSynthesizerManager.shared.stop() }
+        onInputChange?(input.stringValue)
     }
 
     /// Échap dans le champ : quitte le mode Terminal.
@@ -1331,9 +1421,11 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
         append(ChatMsg(fromBud: false, text: text, date: Date()))
         // « Demande à l'IA … », « ? … » : droit au service d'IA, si activé.
+        var text = text
         if let q = Self.aiQuestion(text) {
-            askAI(q, byVoice: byVoice, explicit: true)
-            return
+            if BudAI.shared.settings.enabled { askAI(q, byVoice: byVoice, explicit: true); return }
+            // Sans IA : la question suit le chemin habituel de BUD.
+            text = q
         }
         // Un outil demandé en toutes lettres passe par le même chemin que
         // la pilule : même confirmation, même bulle, mêmes expressions.
@@ -1577,15 +1669,11 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     }
 
     func update(_ id: UUID, _ change: (inout ChatMsg) -> Void) {
-        guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
-        change(&messages[i])
-        rebuild()
+        ChatStore.shared.update(id, change)
     }
 
     func append(_ m: ChatMsg) {
-        messages.append(m)
-        if messages.count > 60 { messages.removeFirst(messages.count - 60) }
-        rebuild()
+        ChatStore.shared.append(m)
     }
 
     func rebuild() {

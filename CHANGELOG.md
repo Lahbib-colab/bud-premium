@@ -2,6 +2,18 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.25 — La pilule flottante libre
+
+Un second mode d'affichage, en complément du notch : **BUD devient une pilule de verre** que l'on pose où l'on veut. Activable depuis le bouton ⬭ de l'en-tête du tableau de bord, *Réglages → Pilule flottante libre*, ou le menu de la barre des menus ; « Revenir au notch » dans son menu contextuel.
+
+- **Rétractée (340 × 46)** : l'avatar de BUD (avec un point d'état : rouge en écoute, bleu en réflexion, orange pour une notification), le champ *« Rechercher ou discuter avec BUD… »*, le micro, et le bouton de déploiement.
+- **Déployée (380 × 440)** : la conversation — la même que celle du tableau de bord, un seul fil pour deux vues —, les pilules Outils, Terminal, Actions rapides et Voix, et en haut à droite *Rétracter en pilule* et *Tableau de bord*. Entrée dans le champ déploie la pilule sur la réponse.
+- **Sens d'ouverture intelligent** : vers le bas dans la moitié haute de l'écran, vers le haut dans la moitié basse (près du Dock) ; jamais hors de l'écran. Transition de 0,25 s, la barre reste en place.
+- **Où vous voulez** : glissée par son fond, aimantée aux bords et aux coins (18 pt), position retenue **par écran**. Clic droit : *Toujours au premier plan* ou *Passer derrière les fenêtres agrandies*, *Rétracter quand on clique en dehors*, *Recentrer*.
+- **Recherche unifiée** : pendant la frappe, une étiquette annonce ce que fera Entrée — *Météo*, *Courrier*, *Maison*, *Musique*, *Stockage*, *Tâches*, *Focus*, *Outil*, *Terminal*, *IA ✦* ou *Discuter*. L'action locale s'exécute et son résultat s'affiche dans le tiroir ; une question libre (ou précédée de `?`) part dans la conversation, avec l'IA en renfort si elle est activée — sinon BUD répond lui-même.
+- **Raccourcis** : en mode pilule, ⌘⌥K donne le focus au champ, ⌘⌥V déploie et dicte. Les notifications de BUD s'affichent dans la pilule.
+- **Léger** : l'avatar ne s'anime qu'à 20 images/s et seulement quand la pilule est visible ; la surveillance des clics extérieurs n'existe que pendant qu'elle est déployée ; le tableau de bord se range quand on le replie.
+
 ## 26.24 — Automatisations dans le Flux
 
 Le Flux a deux visages : **Agents** (le graphe Sources → Agents → BUDs, inchangé) et **Automatisations**. Chaque automatisation est une chaîne de trois nœuds reliés par des courbes : **déclencheur** (horloge ou éclair, point vert si active) → **condition** (pointillée s'il n'y en a pas) → **action** (cadenas si elle passe par votre validation).
