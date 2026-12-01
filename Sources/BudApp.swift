@@ -2637,33 +2637,12 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func openPanel() {
         holdUntil = .distantPast
-        // Le tableau de bord sous l'icône de la barre des menus : un popover
-        // natif, ancré, refermé au premier clic ailleurs. Jamais une fenêtre
-        // flottante détachée.
-        if state.dashboardInMenuBar, let mb = menuBar, mb.canAnchor(size: sizeOpen) {
-            if notchState != .collapsed { setState(.collapsed, animated: false) }
-            mb.showDashboard(content)
-            if pendingAgents > 0 { selectTab(tabAgents) }
-            return
-        }
         setState(.open)
         if pendingAgents > 0 { selectTab(tabAgents) }
     }
 
-    /// Le tableau de bord est-il à l'écran (sous le notch ou sous l'icône) ?
-    private var dashboardShown: Bool { notchState == .open || (menuBar?.dashboardShown ?? false) }
-
-    @objc private func collapse() {
-        if menuBar?.dashboardShown == true { menuBar?.close(); return }
-        setState(.collapsed)
-    }
-    @objc private func togglePanel() { dashboardShown ? collapse() : openPanel() }
-
-    @objc private func toggleDashboardAnchor() {
-        state.dashboardInMenuBar.toggle()
-        BudStore.shared.save(state)
-        if !state.dashboardInMenuBar { menuBar?.close() }
-    }
+    @objc private func collapse() { setState(.collapsed) }
+    @objc private func togglePanel() { notchState == .open ? collapse() : openPanel() }
 
     private func coucou(_ title: String, _ sub: String, hold: TimeInterval = 4.0,
                         sound: Bool = true, push: Bool = false) {
@@ -2821,7 +2800,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         menu.addItem(.separator())
         add("chat", "Parler à BUD…", #selector(openChatTab))
         add("pill", "Pilule flottante libre", #selector(togglePillMode))
-        add("anchor", "Tableau de bord sous cette icône", #selector(toggleDashboardAnchor))
         add("storage", "Stockage", #selector(openStorageTab))
         add("clean", "Nettoyer le Mac…", #selector(openCleanTab))
         add("mail", "Courrier", #selector(openMailTab))
@@ -2858,7 +2836,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         c.openChat = { [weak self] prompt in
             guard let s = self else { return }
             if s.state.pillMode {
-                s.menuBar?.close()
                 let p = s.ensurePill()
                 p.expand()
                 if let t = prompt { p.field.stringValue = t; p.focusField() }
@@ -2869,20 +2846,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             }
         }
         mb.context = c
-        // Le tableau de bord rendu au notch quand le popover se ferme.
-        mb.onDashboardClosed = { [weak self] in
-            guard let s = self else { return }
-            s.content.isHidden = s.notchState != .open
-        }
         menuBar = mb
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        menuItems["toggle"]?.title = notchState == .open ? "Replier le tableau de bord" : "Ouvrir le tableau de bord"
         menuItems["agents"]?.title = pendingAgents > 0 ? "Demandes des agents (\(pendingAgents))" : "Demandes des agents"
         menuItems["keys"]?.isEnabled = false
         menuItems["pill"]?.state = state.pillMode ? .on : .off
-        menuItems["anchor"]?.state = state.dashboardInMenuBar ? .on : .off
-        menuItems["toggle"]?.title = dashboardShown ? "Replier le tableau de bord" : "Ouvrir le tableau de bord"
         menuBar?.setBadge(pendingAgents)
     }
 
@@ -3006,7 +2977,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     @objc private func animate() {
         chrome.step(follow: state.followMouse)
-        if dashboardShown {
+        if notchState == .open {
             avatar.step(follow: state.followMouse)
             storagePanel.stepRing()
         }
@@ -3029,7 +3000,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         if phase != .idle, let end = phaseEnd {
             if now >= end { phaseFinished() }
-            if dashboardShown { updateFocusUI() }
+            if notchState == .open { updateFocusUI() }
         }
 
         if notchState != .open && notchState != .collapsed && now > holdUntil
@@ -3061,7 +3032,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         if notchState != .collapsed || ticks % 5 == 0 { refreshChips() }
         if ticks % 60 == 0 { checkLowDisk(); normalizeSessions() }
-        guard dashboardShown else { return }
+        guard notchState == .open else { return }
         if currentTab == tabStorage && ticks % 5 == 0 { storagePanel.refresh() }
     }
 

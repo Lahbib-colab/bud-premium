@@ -22,9 +22,6 @@ struct BudState: Codable {
     var notchEnabled: Bool = true
     /// 26.25 : BUD en pilule flottante libre au lieu du notch.
     var pillMode: Bool = false
-    /// 26.28 : le tableau de bord s'ouvre dans un popover sous l'icône de
-    /// la barre des menus (sinon : sous le notch, comme avant).
-    var dashboardInMenuBar: Bool = true
     var soundEnabled: Bool = true
     var autoCoucou: Bool = true
     var breakReminder: Bool = false
@@ -121,7 +118,6 @@ struct BudState: Codable {
         moodIndex = try c.decodeIfPresent(Int.self, forKey: .moodIndex) ?? z.moodIndex
         notchEnabled = try c.decodeIfPresent(Bool.self, forKey: .notchEnabled) ?? z.notchEnabled
         pillMode = try c.decodeIfPresent(Bool.self, forKey: .pillMode) ?? z.pillMode
-        dashboardInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .dashboardInMenuBar) ?? z.dashboardInMenuBar
         soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? z.soundEnabled
         autoCoucou = try c.decodeIfPresent(Bool.self, forKey: .autoCoucou) ?? z.autoCoucou
         breakReminder = try c.decodeIfPresent(Bool.self, forKey: .breakReminder) ?? z.breakReminder
@@ -687,7 +683,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.28"
+let budVersion = "26.29"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
