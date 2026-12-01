@@ -2,6 +2,16 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.26 — La pastille Mini
+
+La pilule flottante peut se réduire encore : **une pastille ronde de 56 pt** qui ne garde que l'avatar animé de BUD.
+
+- **Trois états, en fondu (0,25 s)** : pastille Mini ↔ pilule ↔ conversation. Pour réduire : le bouton ⊙ à droite de la pilule, un **double-clic** sur son fond, ou *Réduire en pastille* (clic droit). En Mini, **un clic** rouvre la pilule (elle s'étire du côté libre de l'écran), **un double-clic** ouvre directement la conversation ; ⌘⌥K et ⌘⌥V la rouvrent aussi.
+- **Collée au bord** : glissée n'importe où, la pastille revient se coller au bord d'écran le plus proche — gauche, droite, haut ou bas — avec 8 pt de marge.
+- **Mémoire** : l'état choisi (mini, pilule, conversation) et les positions de la pilule et de la pastille sont retenus, **par écran**. Écran débranché ou résolution changée : la fenêtre revient à l'écran, la pastille contre son bord.
+- **Indicateurs conservés** : le point d'état (rouge écoute, bleu réflexion, orange notification) reste dans le cercle, jamais rogné ; l'avatar réagit aux notifications.
+- La pilule se déplace désormais par sa barre elle-même (glisser natif), ce qui permet de reconnaître le double-clic.
+
 ## 26.25 — La pilule flottante libre
 
 Un second mode d'affichage, en complément du notch : **BUD devient une pilule de verre** que l'on pose où l'on veut. Activable depuis le bouton ⬭ de l'en-tête du tableau de bord, *Réglages → Pilule flottante libre*, ou le menu de la barre des menus ; « Revenir au notch » dans son menu contextuel.

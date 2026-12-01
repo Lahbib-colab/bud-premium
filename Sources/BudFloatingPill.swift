@@ -26,6 +26,16 @@ import Cocoa
 //  • La conversation est celle du tableau de bord (un seul
 //    fil, deux vues).
 //
+//  Et plus petit encore, l'état « Mini » : une pastille ronde
+//  de 56 pt qui ne garde que l'avatar (et son point d'état),
+//  collée au bord d'écran le plus proche. Un clic rouvre la
+//  pilule, un double-clic la conversation ; on la glisse où
+//  l'on veut, elle se recolle au bord. Double-cliquer sur le
+//  fond de la pilule, ou son bouton ⊙, la réduit en pastille.
+//  L'état (mini, pilule, conversation) et les positions sont
+//  retenus, par écran, et ramenés à l'écran si la résolution
+//  ou l'écran change.
+//
 //  Léger : l'avatar ne s'anime (à 20 images/s) que pendant
 //  que la pilule est à l'écran ; la surveillance des clics
 //  extérieurs n'existe que pendant qu'elle est déployée.
@@ -61,6 +71,73 @@ enum PillPrefs {
         return NSPoint(x: a[0], y: a[1])
     }
     static func save(_ p: NSPoint, on s: NSScreen) { d.set([Double(p.x), Double(p.y)], forKey: screenKey(s)) }
+
+    /// L'état retenu : pastille, pilule ou conversation.
+    static var state: PillState {
+        get { PillState(rawValue: d.string(forKey: "pill.state") ?? "") ?? .pill }
+        set { d.set(newValue.rawValue, forKey: "pill.state") }
+    }
+    private static func miniKey(_ s: NSScreen) -> String { screenKey(s).replacingOccurrences(of: "origin", with: "mini") }
+    static func miniOrigin(on s: NSScreen) -> NSPoint? {
+        guard let a = d.array(forKey: miniKey(s)) as? [Double], a.count == 2 else { return nil }
+        return NSPoint(x: a[0], y: a[1])
+    }
+    static func saveMini(_ p: NSPoint, on s: NSScreen) { d.set([Double(p.x), Double(p.y)], forKey: miniKey(s)) }
+}
+
+enum PillState: String { case mini, pill, expanded }
+
+/// La barre de la pilule : on la glisse par son fond, un double-clic la
+/// réduit en pastille.
+final class PillBarView: NSView {
+    var onDoubleClick: (() -> Void)?
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseDown(with e: NSEvent) {
+        if e.clickCount == 2 { onDoubleClick?(); return }
+        window?.performDrag(with: e)
+    }
+}
+
+/// La surface de la pastille Mini : un clic rouvre la pilule, un double-clic
+/// la conversation, un glisser déplace la pastille (puis elle se recolle
+/// au bord le plus proche).
+final class MiniHandleView: NSView {
+    var onClick: (() -> Void)?
+    var onDoubleClick: (() -> Void)?
+    private var downEvent: NSEvent?
+    private var dragged = false
+    private var pending: DispatchWorkItem?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    override func mouseDown(with e: NSEvent) {
+        downEvent = e
+        dragged = false
+    }
+
+    override func mouseDragged(with e: NSEvent) {
+        guard !dragged, let d = downEvent else { return }
+        let a = d.locationInWindow, b = e.locationInWindow
+        guard hypot(b.x - a.x, b.y - a.y) > 3 else { return }
+        dragged = true
+        pending?.cancel()
+        // Le glisser natif de la fenêtre : fluide, et l'aimant suit au lâcher.
+        window?.performDrag(with: d)
+    }
+
+    override func mouseUp(with e: NSEvent) {
+        guard !dragged else { return }
+        if e.clickCount >= 2 {
+            pending?.cancel()
+            onDoubleClick?()
+            return
+        }
+        // Un clic simple attend de savoir s'il en vient un second.
+        let w = DispatchWorkItem { [weak self] in self?.onClick?() }
+        pending = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(0.3, NSEvent.doubleClickInterval), execute: w)
+    }
 }
 
 final class FloatingPillController: NSObject, NSWindowDelegate {
@@ -72,7 +149,9 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
     let panel: FloatingPillPanel
     private let glass = NSVisualEffectView()
     private let tint = NSView()
-    private let bar = NSView()
+    private let bar = PillBarView()
+    private let miniHandle = MiniHandleView()
+    private var miniBtn: GlassButton!
     private let avatar: CompanionView
     private let indicator = NSView()
     let field = NSTextField()
@@ -83,6 +162,9 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
     private(set) var chat: ChatPanelView?
 
     private(set) var expanded = false
+    /// La pastille ronde, avatar seul.
+    private(set) var mini = false
+    static let miniSize: CGFloat = 56
     /// Le sens de la dernière ouverture : vers le bas (barre en haut).
     private var opensDown = true
     private var animating = false
@@ -105,7 +187,9 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
+        // Le déplacement passe par la barre et la pastille elles-mêmes
+        // (performDrag) : un double-clic doit pouvoir y être reconnu.
+        panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.delegate = self
@@ -171,8 +255,20 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
         expandBtn.toolTip = "Déployer la conversation"
         expandBtn.onClick = { [weak self] _ in self?.toggle() }
         bar.addSubview(expandBtn)
+        miniBtn = GlassButton(frame: NSRect(x: 0, y: 8, width: 26, height: 30), title: "",
+                              icon: "smallcircle.filled.circle", compact: true)
+        miniBtn.toolTip = "Réduire en pastille (ou double-clic sur la pilule)"
+        miniBtn.onClick = { [weak self] _ in self?.minimize() }
+        bar.addSubview(miniBtn)
+        bar.onDoubleClick = { [weak self] in self?.minimize() }
+
+        miniHandle.isHidden = true
+        miniHandle.onClick = { [weak self] in self?.restorePill() }
+        miniHandle.onDoubleClick = { [weak self] in self?.restorePill(thenExpand: true) }
+        bar.addSubview(miniHandle)
 
         bar.menu = contextMenu()
+        miniHandle.menu = bar.menu
         layoutBar(width: Self.collapsedSize.width)
         applyTheme()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
@@ -182,7 +278,8 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
     private func layoutBar(width: CGFloat) {
         let H = Self.barH
         bar.frame.size.width = width
-        expandBtn.frame = NSRect(x: width - 38, y: (H - 30) / 2, width: 30, height: 30)
+        miniBtn.frame = NSRect(x: width - 32, y: (H - 30) / 2, width: 26, height: 30)
+        expandBtn.frame = NSRect(x: miniBtn.frame.minX - 32, y: (H - 30) / 2, width: 30, height: 30)
         mic.frame = NSRect(x: expandBtn.frame.minX - 34, y: (H - 30) / 2, width: 30, height: 30)
         let hw = hint.isHidden ? 0 : min(110, textWidth(hint.stringValue, size: 10.5, weight: .semibold) + 18)
         hint.frame = NSRect(x: mic.frame.minX - 6 - hw, y: (H - 18) / 2, width: hw, height: 18)
@@ -210,20 +307,42 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
 
     func show() {
         let s = NSScreen.main ?? NSScreen.screens.first
+        let remembered = PillPrefs.state
         if let s = s {
             let vf = s.visibleFrame
             let o = PillPrefs.origin(on: s) ?? NSPoint(x: vf.midX - Self.collapsedSize.width / 2, y: vf.maxY - 80)
             panel.setFrame(clamp(NSRect(origin: o, size: Self.collapsedSize), in: vf), display: true)
         }
         expanded = false
+        if mini {
+            // Repartir d'une pilule propre ; l'état retenu est réappliqué après.
+            mini = false
+            miniHandle.isHidden = true
+            for v in barControls where v !== hint { v.isHidden = false; v.alphaValue = 1 }
+            avatar.frame = NSRect(x: 8, y: 8, width: 30, height: 30)
+            indicator.frame = NSRect(x: 30, y: 8, width: 9, height: 9)
+            indicator.layer?.cornerRadius = 4.5
+        }
+        glass.autoresizingMask = []
         glass.frame = NSRect(origin: .zero, size: panel.frame.size)
+        glass.layer?.cornerRadius = Self.barH / 2
+        bar.autoresizingMask = []
+        bar.frame = NSRect(x: 0, y: 0, width: Self.collapsedSize.width, height: Self.barH)
         layoutBar(width: Self.collapsedSize.width)
         panel.orderFrontRegardless()
         startClock()
+        // L'état d'avant : la pastille, ou la conversation ouverte.
+        switch remembered {
+        case .mini:     minimize(animated: false)
+        case .expanded: DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.expand() }
+        case .pill:     break
+        }
     }
 
     func hide() {
+        let keep = PillPrefs.state
         if expanded { collapse(animated: false) }
+        PillPrefs.state = keep      // l'état choisi survit au retour au notch
         stopOutsideWatch()
         panel.orderOut(nil)
         clock?.invalidate(); clock = nil
@@ -233,6 +352,11 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
 
     /// Le champ prend le focus (raccourci « Chat », clic sur la pilule).
     func focusField() {
+        if mini {
+            restorePill()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.focusField() }
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(field)
@@ -275,7 +399,7 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
         avatar.react()
         noticeUntil = Date().addingTimeInterval(hold)
         setIndicator(NodeStatus.warning.color)
-        guard field.stringValue.isEmpty, panel.firstResponder !== field.currentEditor() else { return }
+        guard !mini, field.stringValue.isEmpty, panel.firstResponder !== field.currentEditor() else { return }
         field.placeholderString = sub.isEmpty ? title : "\(title) · \(sub)"
         DispatchQueue.main.asyncAfter(deadline: .now() + hold) { [weak self] in
             guard let s = self, Date() >= s.noticeUntil else { return }
@@ -318,7 +442,132 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
 
     // ═════════════ Déployer, rétracter ═════════════
 
-    func toggle() { expanded ? collapse(animated: true) : expand() }
+    func toggle() {
+        if mini { return restorePill() }
+        expanded ? collapse(animated: true) : expand()
+    }
+
+    // ═════════════ La pastille Mini ═════════════
+
+    /// Ce qui disparaît en pastille : tout sauf l'avatar et son point.
+    private var barControls: [NSView] { [field, hint, mic, expandBtn, miniBtn] }
+
+    /// Le bord d'écran le plus proche, avec une marge confortable.
+    private func edgeSnap(_ r: NSRect, in vf: NSRect) -> NSRect {
+        let m: CGFloat = 8
+        var r = clamp(r, in: vf.insetBy(dx: m, dy: m))
+        let dl = r.minX - vf.minX, dr = vf.maxX - r.maxX, db = r.minY - vf.minY, dt = vf.maxY - r.maxY
+        let nearest = min(dl, dr, db, dt)
+        if nearest == dl { r.origin.x = vf.minX + m }
+        else if nearest == dr { r.origin.x = vf.maxX - m - r.width }
+        else if nearest == db { r.origin.y = vf.minY + m }
+        else { r.origin.y = vf.maxY - m - r.height }
+        return r
+    }
+
+    /// Pilule → pastille : les commandes s'effacent, la fenêtre se resserre
+    /// autour de l'avatar et va se coller au bord le plus proche.
+    func minimize(animated: Bool = true) {
+        guard !mini, !animating else { return }
+        if expanded { collapse(animated: false) }
+        guard let s = panel.screen ?? NSScreen.main else { return }
+        stopOutsideWatch()
+        savePosition()                      // la pilule retrouvera sa place
+        let vf = s.visibleFrame, cur = panel.frame, M = Self.miniSize
+        let start = PillPrefs.miniOrigin(on: s) ?? NSPoint(x: cur.minX, y: cur.midY - M / 2)
+        let target = edgeSnap(NSRect(origin: start, size: NSSize(width: M, height: M)), in: vf)
+        mini = true
+        PillPrefs.state = .mini
+        if panel.firstResponder === field.currentEditor() { panel.makeFirstResponder(nil) }
+
+        let finish = { [weak self] in
+            guard let me = self else { return }
+            me.animating = false
+            me.panel.setFrame(target, display: true)
+            me.glass.autoresizingMask = []
+            me.glass.frame = NSRect(x: 0, y: 0, width: M, height: M)
+            me.glass.layer?.cornerRadius = M / 2
+            me.bar.autoresizingMask = []
+            me.bar.frame = me.glass.bounds
+            me.barControls.forEach { $0.isHidden = true; $0.alphaValue = 1 }
+            me.avatar.frame = NSRect(x: 8, y: 8, width: M - 16, height: M - 16)
+            // Le point d'état reste dans le cercle, jamais rogné.
+            me.indicator.frame = NSRect(x: M - 19, y: M - 19, width: 10, height: 10)
+            me.indicator.layer?.cornerRadius = 5
+            me.miniHandle.frame = me.bar.bounds
+            me.miniHandle.isHidden = false
+            me.panel.invalidateCursorRects(for: me.miniHandle)
+            me.saveMini(target)
+        }
+        guard animated else { return finish() }
+        animating = true
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.12
+            barControls.forEach { $0.animator().alphaValue = 0 }
+        }, completionHandler: { [weak self] in
+            guard let me = self else { return }
+            me.barControls.forEach { $0.isHidden = true }
+            me.glass.autoresizingMask = [.width, .height]
+            me.bar.autoresizingMask = [.width, .height]
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.25
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.9, 0.3, 1.0)
+                me.panel.animator().setFrame(target, display: true)
+                me.avatar.animator().frame = NSRect(x: 8, y: 8, width: M - 16, height: M - 16)
+                me.indicator.animator().frame = NSRect(x: M - 19, y: M - 19, width: 10, height: 10)
+            }, completionHandler: finish)
+        })
+    }
+
+    /// Pastille → pilule. La pilule s'étire du côté libre : vers la gauche
+    /// si la pastille est à droite de l'écran, vers la droite sinon.
+    func restorePill(thenExpand: Bool = false) {
+        guard mini, !animating, let s = panel.screen ?? NSScreen.main else { return }
+        let vf = s.visibleFrame, cur = panel.frame, C = Self.collapsedSize, B = Self.barH
+        let x = cur.midX > vf.midX ? cur.maxX - C.width : cur.minX
+        let target = clamp(NSRect(x: x, y: cur.midY - B / 2, width: C.width, height: B), in: vf)
+        miniHandle.isHidden = true
+        animating = true
+        glass.autoresizingMask = [.width, .height]
+        bar.autoresizingMask = [.width, .height]
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.25
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.9, 0.3, 1.0)
+            panel.animator().setFrame(target, display: true)
+            avatar.animator().frame = NSRect(x: 8, y: 8, width: 30, height: 30)
+            indicator.animator().frame = NSRect(x: 30, y: 8, width: 9, height: 9)
+        }, completionHandler: { [weak self] in
+            guard let me = self else { return }
+            me.animating = false
+            me.mini = false
+            me.glass.autoresizingMask = []
+            me.glass.frame = NSRect(origin: .zero, size: C)
+            me.glass.layer?.cornerRadius = B / 2
+            me.bar.autoresizingMask = []
+            me.bar.frame = NSRect(x: 0, y: 0, width: C.width, height: B)
+            me.indicator.layer?.cornerRadius = 4.5
+            for v in me.barControls where v !== me.hint {
+                v.alphaValue = 0
+                v.isHidden = false
+            }
+            me.hint.isHidden = me.hint.stringValue.isEmpty
+            me.layoutBar(width: C.width)
+            me.expandBtn.iconName = target.midY > vf.midY ? "chevron.down" : "chevron.up"
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                me.barControls.forEach { $0.animator().alphaValue = 1 }
+            }
+            PillPrefs.state = .pill
+            me.savePosition()
+            if thenExpand { me.expand() }
+        })
+    }
+
+    private func saveMini(_ r: NSRect) {
+        guard let s = panel.screen ?? NSScreen.main else { return }
+        PillPrefs.saveMini(r.origin, on: s)
+    }
+
 
     private func ensureChat() {
         guard chat == nil else { return }
@@ -350,7 +599,9 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
     }
 
     func expand() {
+        if mini { return restorePill(thenExpand: true) }
         guard !expanded, !animating, let screen = panel.screen ?? NSScreen.main else { return }
+        PillPrefs.state = .expanded
         ensureChat()
         chat?.claimVoice()
         let vf = screen.visibleFrame
@@ -417,6 +668,7 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
             s.expandBtn.iconName = (target.midY > (s.panel.screen?.visibleFrame.midY ?? 0)) ? "chevron.down" : "chevron.up"
             s.expandBtn.toolTip = "Déployer la conversation"
             s.savePosition()
+            PillPrefs.state = .pill
         }
         guard animated else { return finish() }
         animating = true
@@ -468,6 +720,19 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
     private func snap() {
         guard let s = panel.screen, !animating else { return }
         let vf = s.visibleFrame, f = panel.frame
+        if mini {
+            // La pastille se recolle toujours au bord le plus proche.
+            let target = edgeSnap(f, in: vf)
+            if target.origin != f.origin {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.2
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.9, 0.3, 1.0)
+                    panel.animator().setFrame(target, display: true)
+                }
+            }
+            saveMini(target)
+            return
+        }
         let m: CGFloat = 18, inset: CGFloat = 8
         var o = f.origin
         if abs(f.minX - vf.minX) < m + inset { o.x = vf.minX + inset }
@@ -489,7 +754,7 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
     }
 
     private func savePosition(_ f: NSRect? = nil) {
-        guard let s = panel.screen else { return }
+        guard let s = panel.screen, !mini else { return }
         var r = f ?? panel.frame
         if expanded {
             // On retient l'emplacement de la barre, pas celui du tiroir.
@@ -506,9 +771,13 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
         return r
     }
 
+    /// Écran débranché, résolution changée : la fenêtre revient à l'écran
+    /// (la pastille, contre son bord).
     private func keepOnScreen() {
         guard let s = panel.screen ?? NSScreen.main else { return }
-        panel.setFrame(clamp(panel.frame, in: s.visibleFrame), display: true)
+        let r = mini ? edgeSnap(panel.frame, in: s.visibleFrame) : clamp(panel.frame, in: s.visibleFrame)
+        panel.setFrame(r, display: true)
+        if mini { saveMini(r) }
     }
 
     // ═════════════ Menu contextuel ═════════════
@@ -529,8 +798,14 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
             if let o = on { i.state = o ? .on : .off }
             menu.addItem(i)
         }
-        add(expanded ? "Rétracter" : "Déployer la conversation", expanded ? "capsule" : "text.bubble") { [weak self] in
-            self?.toggle()
+        if mini {
+            add("Afficher la pilule", "capsule") { [weak self] in self?.restorePill() }
+            add("Ouvrir la conversation", "text.bubble") { [weak self] in self?.restorePill(thenExpand: true) }
+        } else {
+            add(expanded ? "Rétracter" : "Déployer la conversation", expanded ? "capsule" : "text.bubble") { [weak self] in
+                self?.toggle()
+            }
+            add("Réduire en pastille", "smallcircle.filled.circle") { [weak self] in self?.minimize() }
         }
         menu.addItem(.separator())
         add("Toujours au premier plan", "pin.fill", on: PillPrefs.alwaysOnTop) { [weak self] in
@@ -546,6 +821,7 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
         }
         add("Recentrer en haut de l'écran", "arrow.up.to.line") { [weak self] in
             guard let s = self, let sc = s.panel.screen ?? NSScreen.main else { return }
+            if s.mini { return s.restorePill() }
             if s.expanded { s.collapse(animated: false) }
             let vf = sc.visibleFrame
             s.panel.setFrame(NSRect(x: vf.midX - Self.collapsedSize.width / 2, y: vf.maxY - 80,
