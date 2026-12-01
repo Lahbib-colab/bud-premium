@@ -2,6 +2,15 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.28 — Le tableau de bord, ancré sous l'icône de la barre des menus
+
+- **Plus aucune fenêtre flottante au clic.** Le tableau de bord complet (barre latérale et onglets) s'ouvre désormais dans un **`NSPopover` natif attaché à l'icône de BUD**, `behavior = .transient` : placé par macOS sous l'icône (encoche comprise), refermé au premier clic ailleurs — y compris dans une autre application — ou avec Échap. Le système gère la superposition ; rien ne reste par-dessus vos fenêtres.
+- **Un seul popover, deux contenus** : clic sur l'icône → le profil ; *Tableau de bord*, *Parler*, *Courrier*, *Tâches*, *Flux*, *Agents* ou *Réglages* → le tableau de bord **remplace le profil sur place**, sans fermer ni rouvrir. L'icône reste en surbrillance tant que le popover est ouvert, comme les apps de barre des menus de macOS.
+- **Tout passe par là** : ⌘⌥B, « Ouvrir le tableau de bord », un clic sur le notch, une demande à valider, les onglets demandés par les agents — le tableau de bord s'ancre sous l'icône.
+- **Dimensionné sur son contenu**, sur un verre sombre calibré ; le profil prend sa hauteur mesurée.
+- **Repli** : si l'icône est masquée par l'encoche ou si l'écran est trop petit pour le tableau de bord, il s'ouvre sous le notch comme avant. Clic droit sur l'icône → *Tableau de bord sous cette icône* pour choisir.
+- Les animations et rafraîchissements du tableau de bord (avatar, anneau de stockage, focus) tournent aussi quand il est dans le popover, et seulement alors.
+
 ## 26.27 — BUD dans la barre des menus
 
 **L'icône est BUD.** Son visage, dessiné à la taille de la barre des menus (cadre de 22 × 18 pt, jamais rogné, encoche ou pas), remplace le smiley générique. Un point d'état apparaît pendant l'**écoute** (rouge) et la **réflexion** (bleu), et une **pastille chiffrée** compte les demandes à valider. L'image ne se redessine qu'à un changement d'humeur ou d'état ; elle ne s'anime (6 images/s) que pendant l'écoute, la réflexion ou la parole.

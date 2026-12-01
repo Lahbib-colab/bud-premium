@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.27 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.28 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -3295,12 +3295,33 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func openPanel() {
         holdUntil = .distantPast
+        // Le tableau de bord sous l'icône de la barre des menus : un popover
+        // natif, ancré, refermé au premier clic ailleurs. Jamais une fenêtre
+        // flottante détachée.
+        if state.dashboardInMenuBar, let mb = menuBar, mb.canAnchor(size: sizeOpen) {
+            if notchState != .collapsed { setState(.collapsed, animated: false) }
+            mb.showDashboard(content)
+            if pendingAgents > 0 { selectTab(tabAgents) }
+            return
+        }
         setState(.open)
         if pendingAgents > 0 { selectTab(tabAgents) }
     }
 
-    @objc private func collapse() { setState(.collapsed) }
-    @objc private func togglePanel() { notchState == .open ? collapse() : openPanel() }
+    /// Le tableau de bord est-il à l'écran (sous le notch ou sous l'icône) ?
+    private var dashboardShown: Bool { notchState == .open || (menuBar?.dashboardShown ?? false) }
+
+    @objc private func collapse() {
+        if menuBar?.dashboardShown == true { menuBar?.close(); return }
+        setState(.collapsed)
+    }
+    @objc private func togglePanel() { dashboardShown ? collapse() : openPanel() }
+
+    @objc private func toggleDashboardAnchor() {
+        state.dashboardInMenuBar.toggle()
+        BudStore.shared.save(state)
+        if !state.dashboardInMenuBar { menuBar?.close() }
+    }
 
     private func coucou(_ title: String, _ sub: String, hold: TimeInterval = 4.0,
                         sound: Bool = true, push: Bool = false) {
@@ -3458,6 +3479,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         menu.addItem(.separator())
         add("chat", "Parler à BUD…", #selector(openChatTab))
         add("pill", "Pilule flottante libre", #selector(togglePillMode))
+        add("anchor", "Tableau de bord sous cette icône", #selector(toggleDashboardAnchor))
         add("storage", "Stockage", #selector(openStorageTab))
         add("clean", "Nettoyer le Mac…", #selector(openCleanTab))
         add("mail", "Courrier", #selector(openMailTab))
@@ -3494,6 +3516,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         c.openChat = { [weak self] prompt in
             guard let s = self else { return }
             if s.state.pillMode {
+                s.menuBar?.close()
                 let p = s.ensurePill()
                 p.expand()
                 if let t = prompt { p.field.stringValue = t; p.focusField() }
@@ -3504,14 +3527,20 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             }
         }
         mb.context = c
+        // Le tableau de bord rendu au notch quand le popover se ferme.
+        mb.onDashboardClosed = { [weak self] in
+            guard let s = self else { return }
+            s.content.isHidden = s.notchState != .open
+        }
         menuBar = mb
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        menuItems["toggle"]?.title = notchState == .open ? "Replier le tableau de bord" : "Ouvrir le tableau de bord"
         menuItems["agents"]?.title = pendingAgents > 0 ? "Demandes des agents (\(pendingAgents))" : "Demandes des agents"
         menuItems["keys"]?.isEnabled = false
         menuItems["pill"]?.state = state.pillMode ? .on : .off
+        menuItems["anchor"]?.state = state.dashboardInMenuBar ? .on : .off
+        menuItems["toggle"]?.title = dashboardShown ? "Replier le tableau de bord" : "Ouvrir le tableau de bord"
         menuBar?.setBadge(pendingAgents)
     }
 
@@ -3635,7 +3664,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     @objc private func animate() {
         chrome.step(follow: state.followMouse)
-        if notchState == .open {
+        if dashboardShown {
             avatar.step(follow: state.followMouse)
             storagePanel.stepRing()
         }
@@ -3658,7 +3687,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         if phase != .idle, let end = phaseEnd {
             if now >= end { phaseFinished() }
-            if notchState == .open { updateFocusUI() }
+            if dashboardShown { updateFocusUI() }
         }
 
         if notchState != .open && notchState != .collapsed && now > holdUntil
@@ -3690,7 +3719,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         if notchState != .collapsed || ticks % 5 == 0 { refreshChips() }
         if ticks % 60 == 0 { checkLowDisk(); normalizeSessions() }
-        guard notchState == .open else { return }
+        guard dashboardShown else { return }
         if currentTab == tabStorage && ticks % 5 == 0 { storagePanel.refresh() }
     }
 
@@ -9874,6 +9903,9 @@ struct BudState: Codable {
     var notchEnabled: Bool = true
     /// 26.25 : BUD en pilule flottante libre au lieu du notch.
     var pillMode: Bool = false
+    /// 26.28 : le tableau de bord s'ouvre dans un popover sous l'icône de
+    /// la barre des menus (sinon : sous le notch, comme avant).
+    var dashboardInMenuBar: Bool = true
     var soundEnabled: Bool = true
     var autoCoucou: Bool = true
     var breakReminder: Bool = false
@@ -9970,6 +10002,7 @@ struct BudState: Codable {
         moodIndex = try c.decodeIfPresent(Int.self, forKey: .moodIndex) ?? z.moodIndex
         notchEnabled = try c.decodeIfPresent(Bool.self, forKey: .notchEnabled) ?? z.notchEnabled
         pillMode = try c.decodeIfPresent(Bool.self, forKey: .pillMode) ?? z.pillMode
+        dashboardInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .dashboardInMenuBar) ?? z.dashboardInMenuBar
         soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? z.soundEnabled
         autoCoucou = try c.decodeIfPresent(Bool.self, forKey: .autoCoucou) ?? z.autoCoucou
         breakReminder = try c.decodeIfPresent(Bool.self, forKey: .breakReminder) ?? z.breakReminder
@@ -10535,7 +10568,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.27"
+let budVersion = "26.28"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -25269,7 +25302,14 @@ import Cocoa
 //    referme seul au premier clic ailleurs (comportement
 //    « transient »). Clic droit ou ⌃-clic : le menu classique.
 //
-//  • Le popover montre le profil, complet et structuré :
+//  • Le tableau de bord lui-même s'ouvre dans ce même popover,
+//    ancré sous l'icône : sa vue (barre latérale, onglets) est
+//    confiée au popover le temps de l'affichage, puis rendue à
+//    sa place. Aucune fenêtre flottante n'est créée au clic : le
+//    système gère la superposition, et le popover disparaît dès
+//    qu'on clique ailleurs.
+//
+//  • Le popover montre aussi le profil, complet et structuré :
 //    identité et état de BUD, ce qu'il sait de vous (vos mots),
 //    « en ce moment » (météo, focus, courrier, validations), et
 //    les accès rapides. La hauteur suit le contenu, mesuré :
@@ -25299,6 +25339,25 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private var dot: NSColor?
     private var badge = 0
     var context = MenuBarContext()
+    /// Le tableau de bord vient d'être rendu à sa place d'origine.
+    var onDashboardClosed: (() -> Void)?
+
+    /// La vue du tableau de bord confiée au popover, et d'où elle vient.
+    private weak var hostedDashboard: NSView?
+    private weak var dashboardHome: NSView?
+    private var dashboardFrame: NSRect = .zero
+    private var dashboardIndex = 0
+    private var outsideMonitor: Any?
+
+    var dashboardShown: Bool { popover.isShown && hostedDashboard != nil }
+
+    /// Le popover peut-il s'ancrer, à cette taille, sous l'icône ? (icône
+    /// visible — pas masquée par l'encoche — et écran assez haut.)
+    func canAnchor(size: NSSize) -> Bool {
+        guard let b = item.button, let w = b.window, w.isVisible,
+              let screen = w.screen else { return false }
+        return screen.visibleFrame.height >= size.height + 16 && screen.visibleFrame.width >= size.width + 16
+    }
 
     init(item: NSStatusItem, menu: NSMenu) {
         self.item = item
@@ -25401,22 +25460,77 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         popover.isShown ? popover.performClose(nil) : show()
     }
 
+    /// Le profil, sous l'icône.
     func show() {
-        guard let b = item.button, b.window != nil else {
-            // L'icône est masquée (encoche saturée d'icônes) : le tableau de
-            // bord prend le relais plutôt qu'un popover sans ancre.
-            context.openDashboard(nil); return
-        }
+        returnDashboard()
         let vc = ProfilePanelController(context: context) { [weak self] in self?.popover.performClose(nil) }
-        popover.contentViewController = vc
-        popover.appearance = NSAppearance(named: TH.dark ? .darkAqua : .aqua)
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        present(vc)
         sprite.poke()
         redraw()
     }
 
+    /// Le tableau de bord, sous l'icône. Si le popover est déjà ouvert (sur le
+    /// profil), son contenu change sur place, sans se refermer.
+    func showDashboard(_ content: NSView) {
+        if hostedDashboard !== content {
+            dashboardHome = content.superview
+            dashboardFrame = content.frame
+            dashboardIndex = content.superview?.subviews.firstIndex(of: content) ?? 0
+        }
+        let vc = DashboardPopoverController(content: content)
+        hostedDashboard = content
+        present(vc)
+    }
+
+    private func present(_ vc: NSViewController) {
+        guard let b = item.button else { return }
+        popover.appearance = NSAppearance(named: TH.dark ? .darkAqua : .aqua)
+        if popover.isShown {
+            // Le popover reste ancré ; seul son contenu (et sa taille) change.
+            popover.contentViewController = vc
+            popover.contentSize = vc.preferredContentSize
+            return
+        }
+        popover.contentViewController = vc
+        popover.contentSize = vc.preferredContentSize
+        // Actif pour recevoir le clavier ; le popover transitoire se ferme au
+        // premier clic ailleurs, y compris dans une autre application.
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        b.highlight(true)
+        // Filet de sécurité : un clic dans une autre application ferme aussi
+        // le popover quand BUD n'a pas pu devenir l'application active.
+        if outsideMonitor == nil {
+            outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                self?.popover.performClose(nil)
+            }
+        }
+    }
+
     func close() { popover.performClose(nil) }
+
+    func popoverDidClose(_ notification: Notification) {
+        item.button?.highlight(false)
+        if let m = outsideMonitor { NSEvent.removeMonitor(m); outsideMonitor = nil }
+        returnDashboard()
+        popover.contentViewController = nil
+    }
+
+    /// Rend la vue du tableau de bord à sa place d'origine (le notch).
+    private func returnDashboard() {
+        guard let content = hostedDashboard else { return }
+        hostedDashboard = nil
+        guard let home = dashboardHome else { return }
+        content.removeFromSuperview()
+        content.frame = dashboardFrame
+        if dashboardIndex < home.subviews.count {
+            home.addSubview(content, positioned: .below, relativeTo: home.subviews[dashboardIndex])
+        } else {
+            home.addSubview(content)
+        }
+        content.isHidden = true
+        onDashboardClosed?()
+    }
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -25577,7 +25691,7 @@ final class ProfilePanelController: NSViewController {
             let b = GlassButton(frame: NSRect(x: pad, y: y, width: 160, height: 28), title: "Me présenter",
                                 icon: "hand.wave.fill", compact: true)
             b.frame.size.width = b.idealWidth()
-            b.onClick = { [weak self] _ in self?.go { self?.ctx.openChat("Je m'appelle ") } }
+            b.onClick = { [weak self] _ in self?.ctx.openChat("Je m'appelle ") }
             v.addSubview(b)
             y += 36
             return
@@ -25625,6 +25739,8 @@ final class ProfilePanelController: NSViewController {
             ("Agents", "hand.raised.fill", { [weak self] in self?.ctx.openDashboard("agents") }),
             ("Réglages", "gearshape.fill", { [weak self] in self?.ctx.openDashboard("settings") })
         ]
+        // Le tableau de bord remplace le profil dans le même popover : pas de
+        // fermeture, pas de fenêtre ailleurs.
         let cols = 3, gap: CGFloat = 8
         let cw = (W - pad * 2 - gap * CGFloat(cols - 1)) / CGFloat(cols)
         for (i, it) in items.enumerated() {
@@ -25632,7 +25748,7 @@ final class ProfilePanelController: NSViewController {
             let b = GlassButton(frame: NSRect(x: pad + CGFloat(c) * (cw + gap), y: y + CGFloat(r) * 38, width: cw, height: 32),
                                 title: it.0, icon: it.1, compact: true)
             let act = it.2
-            b.onClick = { [weak self] _ in self?.go(act) }
+            b.onClick = { _ in act() }
             v.addSubview(b)
         }
         y += CGFloat((items.count + cols - 1) / cols) * 38 + 4
@@ -25643,7 +25759,7 @@ final class ProfilePanelController: NSViewController {
         let half = (W - pad * 2 - 8) / 2
         let dash = GlassButton(frame: NSRect(x: pad, y: y, width: half, height: 34),
                                title: "Tableau de bord", icon: "square.grid.2x2.fill", prominent: true)
-        dash.onClick = { [weak self] _ in self?.go { self?.ctx.openDashboard(nil) } }
+        dash.onClick = { [weak self] _ in self?.ctx.openDashboard(nil) }
         v.addSubview(dash)
         let pill = GlassButton(frame: NSRect(x: pad + half + 8, y: y, width: half, height: 34),
                                title: ctx.pillMode() ? "Revenir au notch" : "Pilule flottante",
@@ -25687,6 +25803,46 @@ final class StatusChipView: NSView {
         drawSymbol(icon, center: NSPoint(x: 13, y: bounds.midY), size: 10, weight: .semibold, color: tint)
         drawString(text, in: NSRect(x: 23, y: (bounds.height - 13) / 2, width: bounds.width - 27, height: 13),
                    size: 10.5, weight: .semibold, color: TH.text.withAlphaComponent(0.88))
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Le tableau de bord, dans le popover
+// ═══════════════════════════════════════════════════════════
+
+/// Héberge la vue du tableau de bord (barre latérale et onglets) sur un
+/// verre sombre calibré. La taille est celle de la vue, mesurée : rien
+/// n'est rogné.
+final class DashboardPopoverController: NSViewController {
+    private let content: NSView
+
+    init(content: NSView) {
+        self.content = content
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func loadView() {
+        let size = content.frame.size
+        let root = NSView(frame: NSRect(origin: .zero, size: size))
+        let glass = NSVisualEffectView(frame: root.bounds)
+        glass.material = .hudWindow
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.autoresizingMask = [.width, .height]
+        root.addSubview(glass)
+        let tint = NSView(frame: root.bounds)
+        tint.wantsLayer = true
+        tint.layer?.backgroundColor = (TH.dark ? NSColor(calibratedWhite: 0.03, alpha: 0.50)
+                                               : NSColor(calibratedWhite: 1, alpha: 0.40)).cgColor
+        tint.autoresizingMask = [.width, .height]
+        root.addSubview(tint)
+        content.removeFromSuperview()
+        content.frame = NSRect(origin: .zero, size: size)
+        content.isHidden = false
+        root.addSubview(content)
+        view = root
+        preferredContentSize = size
     }
 }
 EOF_BUDMENUBAR_SWIFT
