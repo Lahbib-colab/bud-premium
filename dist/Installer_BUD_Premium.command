@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.23 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.24 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -860,6 +860,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         wireWakeWord()
         wireSpeech()
+        wireAutomations()
 
         animTimer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.animate() }
         RunLoop.main.add(animTimer!, forMode: .common)
@@ -1121,6 +1122,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                     s.chrome.alertCount = max(s.chrome.alertCount, 1)
                 }
                 s.coucou(title, what.isEmpty ? who : "\(who) · \(what)", hold: 7, push: true)
+                // Les automatisations « mail prioritaire » regardent chaque arrivée.
+                AutomationEngine.shared.mailArrived(sender: who, subject: what)
             }
         }
     }
@@ -1263,6 +1266,72 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                 }
             }
             last = p
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  Les automatisations (26.24) : ce que le moteur peut demander
+    //  à l'application. Les actions sensibles n'en font pas partie :
+    //  elles passent par l'ApprovalManager.
+    // ═══════════════════════════════════════════════════════════
+
+    private func wireAutomations() {
+        var h = AutomationHooks()
+        h.notify = { [weak self] title, text in
+            guard let s = self else { return }
+            s.coucou(title, text, hold: 6, sound: s.state.soundEnabled)
+            if s.state.notifyEnabled { notify(title, text) }
+        }
+        h.say = { [weak self] text in self?.chatPanel.announce(text) }
+        h.startFocus = { [weak self] minutes in self?.chatPanel.actions.startFocus(minutes) ?? "" }
+        h.isFocusActive = { [weak self] in (self?.phase ?? .idle) != .idle }
+        h.emptyTrash = { [weak self] done in self?.chatPanel.actions.emptyTrash(done) }
+        h.briefing = { [weak self] done in self?.buildBriefing(done) }
+        AutomationEngine.shared.hooks = h
+        AutomationEngine.shared.start()
+    }
+
+    /// Le briefing : la météo (relevée si elle date de plus d'une heure),
+    /// les mails non lus, les tâches et les rappels du jour. Chaque partie
+    /// indisponible est simplement omise ; rien n'est inventé.
+    private func buildBriefing(_ done: @escaping (String) -> Void) {
+        let w = WeatherService.shared
+        let compose: () -> Void = { [weak self] in
+            guard let s = self else { return }
+            var parts: [String] = []
+            let g = timeGreeting().0
+            let name = BudPersona.shared.profile.name
+            parts.append("\(g)\(name.isEmpty ? "" : " " + name) ! Voici le point.")
+            if w.report != nil && w.trouble.isEmpty { parts.append(w.summary()) }
+            if MailRouter.gmailReady || MailBridge.mailRunning() {
+                let snap = MailRouter.snapshot(3)
+                if snap.error == nil {
+                    if snap.unread <= 0 { parts.append("Aucun mail non lu.") }
+                    else {
+                        let who = snap.msgs.prefix(2).map { $0.shortSender }.joined(separator: " et ")
+                        parts.append("\(snap.unread) mail\(snap.unread > 1 ? "s" : "") non lu\(snap.unread > 1 ? "s" : "")"
+                                     + (who.isEmpty ? "." : ", dont \(who)."))
+                    }
+                }
+            }
+            let items = ReminderStore.shared.items
+            let open = items.filter { $0.status != .done }
+            if !open.isEmpty {
+                let today = items.filter { $0.isAlarm && Calendar.current.isDateInToday($0.date) && $0.status != .done }
+                var line = "\(open.count) tâche\(open.count > 1 ? "s" : "") en cours ou à faire"
+                if !today.isEmpty { line += ", dont \(today.count) rappel\(today.count > 1 ? "s" : "") aujourd'hui" }
+                parts.append(line + ".")
+            }
+            _ = s
+            done(parts.count > 1 ? parts.joined(separator: " ") : "")
+        }
+        if let r = w.report, Date().timeIntervalSince(r.fetchedAt) < 3600 { return compose() }
+        let before = w.report?.fetchedAt
+        w.refresh(city: state.weatherCity, force: true)
+        var tries = 0
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { tm in
+            tries += 1
+            if w.report?.fetchedAt != before || !w.trouble.isEmpty || tries > 20 { tm.invalidate(); compose() }
         }
     }
 
@@ -5005,6 +5074,1549 @@ enum SystemAudio {
 }
 EOF_BUDAUDIO_SWIFT
 
+cat << 'EOF_BUDAUTOMATIONS_SWIFT' > "$SRC_DIR/BudAutomations.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  Les automatisations
+//
+//  Une règle = un déclencheur → une condition (facultative) →
+//  une action. Tout est local, enregistré dans
+//  automations.json (dossier de support de BUD).
+//
+//  Léger, pour un Mac Intel sous Monterey :
+//
+//  • aucun sondage serré. Les règles horaires et périodiques
+//    partagent UN minuteur, réglé sur la prochaine échéance
+//    (avec une tolérance, que macOS regroupe avec ses propres
+//    réveils) ; les événements système arrivent par
+//    notification ; l'espace disque se lit toutes les dix
+//    minutes, et seulement si une règle le demande.
+//  • une échéance manquée pendant la veille (le Mac dormait à
+//    8 h) est rattrapée au réveil si elle date de moins d'une
+//    heure — pas au-delà : un briefing du matin à 15 h n'a
+//    plus de sens.
+//
+//  Zéro confiance :
+//
+//  • les actions passives (notification BUD, briefing, état
+//    interne de BUD) s'exécutent directement ;
+//  • tout ce qui touche le système ou le monde extérieur
+//    (commande Terminal, scène domotique, corbeille) ne
+//    s'exécute JAMAIS seul : la règle dépose une demande dans
+//    l'ApprovalManager — section Agents, et notification —
+//    et c'est votre validation qui lance l'opération. Une
+//    commande que l'analyseur du Terminal refuse n'est même
+//    pas proposée.
+//  • l'historique dit ce qui s'est réellement passé :
+//    exécuté, en attente d'approbation, rejeté, échoué.
+// ═══════════════════════════════════════════════════════════
+
+// ─────────────────────────────────────────────────────────
+//  Modèle
+// ─────────────────────────────────────────────────────────
+
+enum TriggerType: String, Codable, CaseIterable {
+    case schedule, interval, wake, unlock, appLaunch, appQuit, priorityMail, diskLow
+
+    var title: String {
+        switch self {
+        case .schedule:     return "À heure fixe"
+        case .interval:     return "Périodiquement"
+        case .wake:         return "Au réveil du Mac"
+        case .unlock:       return "Au déverrouillage"
+        case .appLaunch:    return "Quand une app s'ouvre"
+        case .appQuit:      return "Quand une app se ferme"
+        case .priorityMail: return "Mail prioritaire reçu"
+        case .diskLow:      return "Espace disque bas"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .schedule:     return "clock.fill"
+        case .interval:     return "arrow.triangle.2.circlepath"
+        case .wake:         return "sunrise.fill"
+        case .unlock:       return "lock.open.fill"
+        case .appLaunch:    return "app.badge"
+        case .appQuit:      return "xmark.app"
+        case .priorityMail: return "envelope.badge.fill"
+        case .diskLow:      return "internaldrive.fill"
+        }
+    }
+    /// Horloge pour le temps, éclair pour l'événement.
+    var isTimed: Bool { self == .schedule || self == .interval }
+}
+
+struct TriggerSpec: Codable {
+    var type: TriggerType = .schedule
+    var hour = 8
+    var minute = 0
+    /// Jours de la semaine (Calendar : 1 = dimanche … 7 = samedi) ; vide = tous.
+    var weekdays: [Int] = []
+    var intervalMinutes = 60
+    /// L'app (nom ou identifiant), ou les mots-clés d'un mail prioritaire.
+    var text = ""
+    var thresholdGB = 20.0
+
+    init(type: TriggerType = .schedule) { self.type = type }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        type = try c.decodeIfPresent(TriggerType.self, forKey: .type) ?? .schedule
+        hour = try c.decodeIfPresent(Int.self, forKey: .hour) ?? 8
+        minute = try c.decodeIfPresent(Int.self, forKey: .minute) ?? 0
+        weekdays = try c.decodeIfPresent([Int].self, forKey: .weekdays) ?? []
+        intervalMinutes = try c.decodeIfPresent(Int.self, forKey: .intervalMinutes) ?? 60
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        thresholdGB = try c.decodeIfPresent(Double.self, forKey: .thresholdGB) ?? 20
+    }
+
+    /// « 08:00 · Lun–Ven », « Toutes les 30 min », « Safari s'ouvre »…
+    var summary: String {
+        switch type {
+        case .schedule:
+            return String(format: "%02d:%02d", hour, minute) + (weekdays.isEmpty ? " · tous les jours" : " · " + Weekdays.label(weekdays))
+        case .interval:
+            return intervalMinutes % 60 == 0 && intervalMinutes >= 60
+                ? "Toutes les \(intervalMinutes / 60) h" : "Toutes les \(intervalMinutes) min"
+        case .wake:         return "Sortie de veille"
+        case .unlock:       return "Session déverrouillée"
+        case .appLaunch:    return text.isEmpty ? "App à choisir" : "\(text) s'ouvre"
+        case .appQuit:      return text.isEmpty ? "App à choisir" : "\(text) se ferme"
+        case .priorityMail: return text.isEmpty ? "Urgent, important…" : "Mots : \(text)"
+        case .diskLow:      return "Moins de \(Int(thresholdGB)) Go libres"
+        }
+    }
+}
+
+enum ConditionKind: String, Codable, CaseIterable {
+    case none, weekdays, weekend, workHours, focusActive, focusInactive, batteryBelow
+
+    var title: String {
+        switch self {
+        case .none:          return "Toujours"
+        case .weekdays:      return "En semaine (Lun–Ven)"
+        case .weekend:       return "Le week-end"
+        case .workHours:     return "Heures de bureau (Lun–Ven, 8 h–18 h)"
+        case .focusActive:   return "Si un focus BUD est actif"
+        case .focusInactive: return "Si aucun focus n'est actif"
+        case .batteryBelow:  return "Si la batterie est basse"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .none:                         return "infinity"
+        case .weekdays, .weekend:           return "calendar"
+        case .workHours:                    return "briefcase.fill"
+        case .focusActive, .focusInactive:  return "timer"
+        case .batteryBelow:                 return "battery.25"
+        }
+    }
+}
+
+struct ConditionRule: Codable {
+    var kind: ConditionKind = .none
+    var batteryPercent = 30
+
+    init(_ kind: ConditionKind = .none) { self.kind = kind }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        kind = try c.decodeIfPresent(ConditionKind.self, forKey: .kind) ?? .none
+        batteryPercent = try c.decodeIfPresent(Int.self, forKey: .batteryPercent) ?? 30
+    }
+
+    var summary: String {
+        switch kind {
+        case .weekdays:     return "Lun–Ven"
+        case .weekend:      return "Sam–Dim"
+        case .workHours:    return "Lun–Ven · 8 h–18 h"
+        case .batteryBelow: return "Batterie < \(batteryPercent) %"
+        default:            return kind.title
+        }
+    }
+}
+
+enum ActionKind: String, Codable, CaseIterable {
+    case notify, briefing, workMode, voiceOn, voiceOff, startFocus, terminal, homeScene, emptyTrash
+
+    var title: String {
+        switch self {
+        case .notify:     return "Notification BUD"
+        case .briefing:   return "Briefing vocal (météo, mails, tâches)"
+        case .workMode:   return "Mode travail (voix en texte seul)"
+        case .voiceOn:    return "Activer la voix de BUD"
+        case .voiceOff:   return "Couper la voix de BUD"
+        case .startFocus: return "Lancer un focus BUD"
+        case .terminal:   return "Commande Terminal"
+        case .homeScene:  return "Scène domotique"
+        case .emptyTrash: return "Vider la corbeille"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .notify:     return "bell.fill"
+        case .briefing:   return "sun.max.fill"
+        case .workMode:   return "briefcase.fill"
+        case .voiceOn:    return "speaker.wave.2.fill"
+        case .voiceOff:   return "speaker.slash.fill"
+        case .startFocus: return "timer"
+        case .terminal:   return "terminal.fill"
+        case .homeScene:  return "house.fill"
+        case .emptyTrash: return "trash.fill"
+        }
+    }
+    /// Ce qui touche le système ou la maison passe par vous, toujours.
+    var requiresApproval: Bool { self == .terminal || self == .homeScene || self == .emptyTrash }
+}
+
+struct AutomationAction: Codable {
+    var kind: ActionKind = .notify
+    /// Le message, la commande ou le nom de la scène.
+    var text = ""
+    var minutes = 25
+
+    init(_ kind: ActionKind = .notify, text: String = "") { self.kind = kind; self.text = text }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        kind = try c.decodeIfPresent(ActionKind.self, forKey: .kind) ?? .notify
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        minutes = try c.decodeIfPresent(Int.self, forKey: .minutes) ?? 25
+    }
+
+    var summary: String {
+        switch kind {
+        case .notify:     return text.isEmpty ? "Notification" : "« \(text) »"
+        case .terminal:   return text.isEmpty ? "Commande à saisir" : "$ " + text
+        case .homeScene:  return text.isEmpty ? "Scène à choisir" : "Scène « \(text) »"
+        case .startFocus: return "Focus \(minutes) min"
+        default:          return kind.title
+        }
+    }
+}
+
+enum RunStatus: String, Codable {
+    case executed, pending, rejected, failed, skipped
+
+    var label: String {
+        switch self {
+        case .executed: return "Exécuté"
+        case .pending:  return "En attente d'approbation"
+        case .rejected: return "Rejeté"
+        case .failed:   return "Échec"
+        case .skipped:  return "Ignoré"
+        }
+    }
+    var color: NSColor {
+        switch self {
+        case .executed: return NodeStatus.success.color
+        case .pending:  return NodeStatus.needsApproval.color
+        case .rejected: return NodeStatus.idle.color
+        case .failed:   return NodeStatus.failure.color
+        case .skipped:  return NodeStatus.warning.color
+        }
+    }
+}
+
+struct RunRecord: Codable {
+    var id = UUID().uuidString
+    var date = Date()
+    var status: RunStatus
+    var detail: String
+    var test = false
+}
+
+struct AutomationRule: Codable {
+    var id = UUID().uuidString
+    var name: String
+    var enabled = true
+    var trigger: TriggerSpec
+    var condition: ConditionRule
+    var action: AutomationAction
+    /// Délai minimal entre deux déclenchements automatiques (0 : aucun).
+    var cooldownMinutes = 0
+    var lastFired: Date?
+    var history: [RunRecord] = []
+
+    init(name: String, trigger: TriggerSpec, condition: ConditionRule = ConditionRule(),
+         action: AutomationAction, cooldownMinutes: Int = 0) {
+        self.name = name
+        self.trigger = trigger
+        self.condition = condition
+        self.action = action
+        self.cooldownMinutes = cooldownMinutes
+    }
+}
+
+enum Weekdays {
+    /// L'ordre français : lundi d'abord.
+    static let order = [2, 3, 4, 5, 6, 7, 1]
+    static let short = [1: "Dim", 2: "Lun", 3: "Mar", 4: "Mer", 5: "Jeu", 6: "Ven", 7: "Sam"]
+
+    static func label(_ days: [Int]) -> String {
+        let s = Set(days)
+        if s == [2, 3, 4, 5, 6] { return "Lun–Ven" }
+        if s == [1, 7] { return "Sam–Dim" }
+        if s.count == 7 { return "tous les jours" }
+        return order.filter { s.contains($0) }.compactMap { short[$0] }.joined(separator: ", ")
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Les modèles prêts à l'emploi
+// ─────────────────────────────────────────────────────────
+
+enum AutomationTemplates {
+    static func morningBriefing() -> AutomationRule {
+        var t = TriggerSpec(type: .schedule)
+        t.hour = 8; t.minute = 0
+        return AutomationRule(name: "Briefing du matin", trigger: t, condition: ConditionRule(.weekdays),
+                              action: AutomationAction(.briefing))
+    }
+    static func diskAlert() -> AutomationRule {
+        var t = TriggerSpec(type: .diskLow)
+        t.thresholdGB = 20
+        return AutomationRule(name: "Alerte espace disque", trigger: t,
+                              action: AutomationAction(.notify, text: "L'espace disque passe sous 20 Go : un nettoyage s'impose."),
+                              cooldownMinutes: 720)
+    }
+    static func workOnUnlock() -> AutomationRule {
+        AutomationRule(name: "Mode Travail au déverrouillage", trigger: TriggerSpec(type: .unlock),
+                       condition: ConditionRule(.workHours), action: AutomationAction(.workMode),
+                       cooldownMinutes: 240)
+    }
+    static let all: [(String, String, () -> AutomationRule)] = [
+        ("Briefing du matin", "sun.max.fill", morningBriefing),
+        ("Alerte espace disque", "internaldrive.fill", diskAlert),
+        ("Mode Travail au déverrouillage", "briefcase.fill", workOnUnlock)
+    ]
+}
+
+// ─────────────────────────────────────────────────────────
+//  Ce que l'application fournit au moteur
+// ─────────────────────────────────────────────────────────
+
+struct AutomationHooks {
+    /// Une notification BUD (notch + centre de notifications).
+    var notify: (String, String) -> Void = { _, _ in }
+    /// Un message de BUD dans le chat, lu à voix haute si la voix n'est pas coupée.
+    var say: (String) -> Void = { _ in }
+    /// Le texte du briefing (météo, mails, tâches), éventuellement après un relevé.
+    var briefing: (@escaping (String) -> Void) -> Void = { $0("") }
+    var startFocus: (Int) -> String = { _ in "" }
+    var isFocusActive: () -> Bool = { false }
+    var emptyTrash: (@escaping (String) -> Void) -> Void = { $0("") }
+}
+
+extension Notification.Name {
+    static let budAutomationsChanged = Notification.Name("fr.lahbib.bud.automationsChanged")
+}
+
+// ─────────────────────────────────────────────────────────
+//  Le moteur
+// ─────────────────────────────────────────────────────────
+
+final class AutomationEngine {
+
+    static let shared = AutomationEngine()
+
+    private(set) var rules: [AutomationRule] = []
+    var hooks = AutomationHooks()
+
+    private let url = budSupportDir.appendingPathComponent("automations.json")
+    private var timer: Timer?
+    private var diskTimer: Timer?
+    private var diskArmed: [String: Bool] = [:]
+    private var started = false
+    private let startedAt = Date()
+    private var lastUnlock = Date.distantPast
+    /// Les demandes d'approbation déposées : identifiant → (règle, exécutée ?).
+    private var awaiting: [String: (rule: String, record: String, performed: Bool)] = [:]
+
+    private init() { load() }
+
+    // ── Persistance ──
+
+    private struct File: Codable { var version = 1; var rules: [AutomationRule] }
+
+    private func load() {
+        guard let d = try? Data(contentsOf: url) else { return }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        if let f = try? dec.decode(File.self, from: d) { rules = f.rules }
+    }
+
+    private func save() {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        if let d = try? enc.encode(File(rules: rules)) { try? d.write(to: url, options: .atomic) }
+        NotificationCenter.default.post(name: .budAutomationsChanged, object: nil)
+    }
+
+    // ── Édition ──
+
+    func add(_ r: AutomationRule) { rules.append(r); save(); reschedule() }
+
+    func replace(_ r: AutomationRule) {
+        guard let i = rules.firstIndex(where: { $0.id == r.id }) else { return add(r) }
+        var r = r
+        r.history = rules[i].history
+        r.lastFired = rules[i].lastFired
+        rules[i] = r
+        save(); reschedule()
+    }
+
+    func remove(_ id: String) {
+        rules.removeAll { $0.id == id }
+        diskArmed[id] = nil
+        save(); reschedule()
+    }
+
+    func setEnabled(_ id: String, _ on: Bool) {
+        guard let i = rules.firstIndex(where: { $0.id == id }) else { return }
+        rules[i].enabled = on
+        save(); reschedule()
+    }
+
+    func rule(_ id: String) -> AutomationRule? { rules.first { $0.id == id } }
+
+    // ── Démarrage : les sources d'événements ──
+
+    func start() {
+        guard !started else { return }
+        started = true
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.reschedule(catchUp: true)
+            self?.event(.wake)
+        }
+        ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.unlocked()
+        }
+        // Le déverrouillage de l'écran n'a pas de notification NSWorkspace :
+        // c'est une notification distribuée du système.
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"),
+                                                            object: nil, queue: .main) { [weak self] _ in
+            self?.unlocked()
+        }
+        ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.event(.appLaunch, app: app)
+        }
+        ws.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.event(.appQuit, app: app)
+        }
+        NotificationCenter.default.addObserver(forName: .budApprovalResolved, object: nil, queue: .main) { [weak self] n in
+            guard let id = n.object as? String else { return }
+            self?.approvalResolved(id)
+        }
+        reschedule(catchUp: true)
+    }
+
+    private func unlocked() {
+        // Les deux notifications peuvent arriver ensemble : une seule fois.
+        guard Date().timeIntervalSince(lastUnlock) > 5 else { return }
+        lastUnlock = Date()
+        event(.unlock)
+    }
+
+    /// Un mail vient d'arriver : prioritaire si son sujet ou son expéditeur
+    /// contient un des mots-clés de la règle (par défaut : urgent,
+    /// important, prioritaire, asap).
+    func mailArrived(sender: String, subject: String) {
+        let hay = BudToolManager.normalize(sender + " " + subject)
+        for r in rules where r.enabled && r.trigger.type == .priorityMail {
+            let words = r.trigger.text.isEmpty ? ["urgent", "important", "prioritaire", "asap", "urgence"]
+                : r.trigger.text.split(separator: ",").map { BudToolManager.normalize(String($0)) }.filter { !$0.isEmpty }
+            if words.contains(where: { hay.contains($0) }) {
+                fire(r.id, detail: "\(sender) · \(subject)")
+            }
+        }
+    }
+
+    private func event(_ type: TriggerType, app: NSRunningApplication? = nil) {
+        for r in rules where r.enabled && r.trigger.type == type {
+            if type == .appLaunch || type == .appQuit {
+                guard let a = app else { continue }
+                let want = BudToolManager.normalize(r.trigger.text)
+                guard !want.isEmpty else { continue }
+                let name = BudToolManager.normalize(a.localizedName ?? "")
+                let bid = (a.bundleIdentifier ?? "").lowercased()
+                guard name == want || name.contains(want) || bid == r.trigger.text.lowercased() else { continue }
+                fire(r.id, detail: a.localizedName ?? "")
+            } else {
+                fire(r.id, detail: type.title)
+            }
+        }
+    }
+
+    // ── Le temps : un seul minuteur, réglé sur la prochaine échéance ──
+
+    /// La prochaine échéance d'une règle horaire ou périodique.
+    func nextFire(_ r: AutomationRule, after now: Date = Date()) -> Date? {
+        guard r.enabled else { return nil }
+        let cal = Calendar.current
+        switch r.trigger.type {
+        case .schedule:
+            for d in 0...8 {
+                guard let day = cal.date(byAdding: .day, value: d, to: now),
+                      let at = cal.date(bySettingHour: r.trigger.hour, minute: r.trigger.minute, second: 0, of: day),
+                      at > now else { continue }
+                if r.trigger.weekdays.isEmpty || r.trigger.weekdays.contains(cal.component(.weekday, from: at)) {
+                    return at
+                }
+            }
+            return nil
+        case .interval:
+            let every = TimeInterval(max(5, r.trigger.intervalMinutes) * 60)
+            let anchor = max(r.lastFired ?? startedAt, startedAt.addingTimeInterval(-every))
+            var next = anchor.addingTimeInterval(every)
+            if next <= now { next = now.addingTimeInterval(every) }
+            return next
+        default:
+            return nil
+        }
+    }
+
+    func reschedule(catchUp: Bool = false) {
+        timer?.invalidate(); timer = nil
+        let now = Date()
+        let cal = Calendar.current
+
+        // Une échéance horaire manquée pendant la veille, de moins d'une
+        // heure, et pas encore tenue aujourd'hui : on la tient maintenant.
+        if catchUp {
+            for r in rules where r.enabled && r.trigger.type == .schedule {
+                guard let due = cal.date(bySettingHour: r.trigger.hour, minute: r.trigger.minute, second: 0, of: now),
+                      due <= now, now.timeIntervalSince(due) < 3600,
+                      r.trigger.weekdays.isEmpty || r.trigger.weekdays.contains(cal.component(.weekday, from: due)),
+                      (r.lastFired ?? .distantPast) < due else { continue }
+                fire(r.id, detail: "rattrapé après la veille")
+            }
+        }
+
+        let upcoming = rules.compactMap { nextFire($0, after: now) }
+        if let soonest = upcoming.min() {
+            let delay = max(1, soonest.timeIntervalSince(now))
+            let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in self?.tick() }
+            // Une tolérance : macOS regroupe ce réveil avec les siens.
+            t.tolerance = min(60, delay * 0.1)
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        }
+        scheduleDiskWatch()
+    }
+
+    private func tick() {
+        let now = Date()
+        for r in rules where r.enabled && r.trigger.isTimed {
+            // Ce qui était dû dans la dernière minute.
+            if let due = nextFire(r, after: now.addingTimeInterval(-61)), due <= now.addingTimeInterval(1) {
+                fire(r.id, detail: r.trigger.summary)
+            }
+        }
+        reschedule()
+    }
+
+    // ── L'espace disque : dix minutes, et seulement si une règle le veut ──
+
+    private func scheduleDiskWatch() {
+        let wanted = rules.contains { $0.enabled && $0.trigger.type == .diskLow }
+        if !wanted { diskTimer?.invalidate(); diskTimer = nil; return }
+        guard diskTimer == nil else { return }
+        let t = Timer(timeInterval: 600, repeats: true) { [weak self] _ in self?.checkDisk() }
+        t.tolerance = 60
+        RunLoop.main.add(t, forMode: .common)
+        diskTimer = t
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.checkDisk() }
+    }
+
+    private func freeGB() -> Double? {
+        let u = URL(fileURLWithPath: "/")
+        guard let v = try? u.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+              let b = v.volumeAvailableCapacityForImportantUsage else { return nil }
+        return Double(b) / 1_000_000_000
+    }
+
+    private func checkDisk() {
+        guard let free = freeGB() else { return }
+        for r in rules where r.enabled && r.trigger.type == .diskLow {
+            let armed = diskArmed[r.id] ?? true
+            if free < r.trigger.thresholdGB && armed {
+                diskArmed[r.id] = false
+                fire(r.id, detail: String(format: "%.1f Go libres", free))
+            } else if free > r.trigger.thresholdGB + 1 {
+                // Repasser au-dessus du seuil (avec une marge) réarme l'alerte.
+                diskArmed[r.id] = true
+            }
+        }
+    }
+
+    // ── Les conditions ──
+
+    /// nil si la condition est remplie, sinon pourquoi elle ne l'est pas.
+    func conditionFails(_ c: ConditionRule, at now: Date = Date()) -> String? {
+        let cal = Calendar.current
+        let wd = cal.component(.weekday, from: now)
+        let h = cal.component(.hour, from: now)
+        let weekday = (2...6).contains(wd)
+        switch c.kind {
+        case .none:          return nil
+        case .weekdays:      return weekday ? nil : "on est le week-end"
+        case .weekend:       return weekday ? "on est en semaine" : nil
+        case .workHours:     return weekday && (8..<18).contains(h) ? nil : "hors des heures de bureau"
+        case .focusActive:   return hooks.isFocusActive() ? nil : "aucun focus actif"
+        case .focusInactive: return hooks.isFocusActive() ? "un focus est en cours" : nil
+        case .batteryBelow:
+            let b = macBattery()
+            if !b.has { return "ce Mac n'a pas de batterie" }
+            return b.percent < c.batteryPercent ? nil : "batterie à \(b.percent) %"
+        }
+    }
+
+    // ── Déclencher ──
+
+    /// Le déclencheur s'est produit : délai, condition, puis action.
+    private func fire(_ id: String, detail: String) {
+        guard let i = rules.firstIndex(where: { $0.id == id }), rules[i].enabled else { return }
+        let r = rules[i]
+        if r.cooldownMinutes > 0, let last = r.lastFired,
+           Date().timeIntervalSince(last) < TimeInterval(r.cooldownMinutes * 60) { return }
+        rules[i].lastFired = Date()
+        // Une condition non remplie n'encombre pas l'historique : elle est
+        // normale (le briefing du samedi, par exemple).
+        if conditionFails(r.condition) != nil { save(); return }
+        perform(r, detail: detail, test: false)
+    }
+
+    /// « Tester maintenant » : l'action tout de suite, condition ignorée — mais
+    /// les actions sensibles passent quand même par l'approbation.
+    func test(_ id: String) {
+        guard let r = rule(id) else { return }
+        perform(r, detail: "test manuel", test: true)
+    }
+
+    private func record(_ ruleID: String, _ status: RunStatus, _ detail: String, test: Bool) -> String {
+        let rec = RunRecord(status: status, detail: detail, test: test)
+        if let i = rules.firstIndex(where: { $0.id == ruleID }) {
+            rules[i].history.insert(rec, at: 0)
+            rules[i].history = Array(rules[i].history.prefix(8))
+        }
+        save()
+        return rec.id
+    }
+
+    private func update(_ ruleID: String, record: String, _ status: RunStatus, _ detail: String) {
+        guard let i = rules.firstIndex(where: { $0.id == ruleID }),
+              let j = rules[i].history.firstIndex(where: { $0.id == record }) else { return }
+        rules[i].history[j].status = status
+        rules[i].history[j].detail = detail
+        rules[i].history[j].date = Date()
+        save()
+    }
+
+    private func perform(_ r: AutomationRule, detail: String, test: Bool) {
+        let a = r.action
+        let h = hooks
+        if a.kind.requiresApproval {
+            requestApproval(r, detail: detail, test: test)
+            return
+        }
+        switch a.kind {
+        case .notify:
+            let msg = a.text.isEmpty ? detail : a.text
+            h.notify(r.name, msg)
+            _ = record(r.id, .executed, "Notification : \(msg)", test: test)
+        case .briefing:
+            let rec = record(r.id, .executed, "Briefing en préparation…", test: test)
+            h.briefing { [weak self] text in
+                guard let s = self else { return }
+                if text.isEmpty {
+                    s.update(r.id, record: rec, .failed, "Briefing vide : aucune source disponible")
+                } else {
+                    h.say(text)
+                    h.notify(r.name, "Briefing prêt dans le chat")
+                    s.update(r.id, record: rec, .executed, "Briefing lu")
+                }
+            }
+        case .workMode:
+            VoiceSynthesizerManager.shared.mode = .off
+            h.notify("Mode travail", "Voix en texte seul. Bonne journée !")
+            _ = record(r.id, .executed, "Voix passée en texte seul", test: test)
+        case .voiceOn:
+            VoiceSynthesizerManager.shared.mode = .always
+            h.notify(r.name, "Voix activée pour toutes les réponses")
+            _ = record(r.id, .executed, "Voix activée", test: test)
+        case .voiceOff:
+            VoiceSynthesizerManager.shared.mode = .off
+            h.notify(r.name, "Voix coupée")
+            _ = record(r.id, .executed, "Voix coupée", test: test)
+        case .startFocus:
+            let msg = h.startFocus(a.minutes)
+            h.notify(r.name, msg)
+            _ = record(r.id, .executed, msg, test: test)
+        case .terminal, .homeScene, .emptyTrash:
+            break
+        }
+    }
+
+    // ── Les actions sensibles : jamais sans vous ──
+
+    private func requestApproval(_ r: AutomationRule, detail: String, test: Bool) {
+        let a = r.action
+        var item: ApprovalItem
+        var message: String
+        var icon = a.kind.icon
+        var tint = warnColor
+        var asRoot = false
+        var command = a.text
+
+        switch a.kind {
+        case .terminal:
+            guard !a.text.trimmingCharacters(in: .whitespaces).isEmpty else {
+                _ = record(r.id, .failed, "Aucune commande saisie", test: test); return
+            }
+            let assess = CommandAnalyzer.assess(a.text)
+            if assess.risk == .refused {
+                // Une commande que BUD refuserait au Terminal n'est même pas proposée.
+                _ = record(r.id, .failed, "Commande refusée par l'analyseur : " + assess.reasons.joined(separator: " ; "),
+                           test: test)
+                hooks.notify(r.name, "Commande refusée : elle ne sera pas proposée.")
+                return
+            }
+            asRoot = assess.risk == .root
+            command = asRoot ? assess.effective : a.text
+            tint = asRoot ? dangerColor : warnColor
+            icon = asRoot ? "lock.shield.fill" : "terminal.fill"
+            let risks = assess.reasons.isEmpty ? "Lecture seule d'après l'analyse." : assess.reasons.joined(separator: " ; ")
+            message = "L'automatisation « \(r.name) » veut exécuter :\n$ \(a.text)\n\(risks)"
+                + (asRoot ? "\nPrivilèges administrateur : macOS demandera votre mot de passe." : "")
+            item = ApprovalItem(id: "cmd", label: "$ " + a.text, detail: risks, icon: "terminal", selected: true)
+        case .homeScene:
+            message = "L'automatisation « \(r.name) » veut lancer la scène « \(a.text) »."
+            item = ApprovalItem(id: "scene", label: "Scène « \(a.text) »", detail: "Domotique", icon: "house", selected: true)
+        case .emptyTrash:
+            message = "L'automatisation « \(r.name) » veut vider la corbeille. C'est définitif."
+            tint = dangerColor
+            item = ApprovalItem(id: "trash", label: "Vider la corbeille", detail: "Suppression définitive",
+                                icon: "trash", selected: true)
+        default:
+            return
+        }
+
+        let approvalID = "auto:\(r.id):\(Int(Date().timeIntervalSince1970))"
+        let rec = record(r.id, .pending, "En attente de votre validation (\(detail))", test: test)
+        awaiting[approvalID] = (rule: r.id, record: rec, performed: false)
+        let ruleID = r.id, name = r.name, kind = a.kind, sceneName = a.text, root = asRoot, cmd = command
+
+        let req = ApprovalRequest(title: name, message: message, items: [item],
+                                  confirmLabel: kind == .terminal ? "Exécuter" : (kind == .emptyTrash ? "Vider" : "Lancer"),
+                                  destructive: kind != .homeScene) { [weak self] _, finish in
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.awaiting[approvalID]?.performed = true
+                let end: (Bool, String) -> Void = { ok, text in
+                    s.update(ruleID, record: rec, ok ? .executed : .failed, text)
+                    s.awaiting[approvalID] = nil
+                    finish(AgentResult(status: ok ? .success : .failure, expression: ok ? .happy : .sad,
+                                       headline: "\(name) : \(text)"))
+                }
+                switch kind {
+                case .terminal:
+                    var out = ""
+                    _ = TerminalManager.shared.run(cmd, asRoot: root, output: { out += $0 }) { status, note in
+                        let tail = out.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n").suffix(2)
+                            .joined(separator: " ⏎ ")
+                        if root && out.contains("(-128)") { return end(false, "élévation annulée, rien n'a été exécuté") }
+                        end(status == 0 && note == nil,
+                            (status == 0 ? "terminée" : "code \(status)") + (tail.isEmpty ? "" : " — " + String(tail.prefix(120))))
+                    }
+                case .homeScene:
+                    let want = BudToolManager.normalize(sceneName)
+                    guard let sc = SmartHomeHub.shared.scenes.first(where: {
+                        BudToolManager.normalize($0.title) == want || BudToolManager.normalize($0.title).contains(want)
+                    }) else { return end(false, "scène « \(sceneName) » introuvable") }
+                    SmartHomeHub.shared.play(sc) { msg, ok in end(ok, msg) }
+                case .emptyTrash:
+                    s.hooks.emptyTrash { msg in end(true, msg) }
+                default:
+                    end(false, "action inconnue")
+                }
+            }
+        }
+        ApprovalManager.shared.submit(id: approvalID, node: "automations", source: "Automatisation", title: name,
+                                      message: message, icon: icon, tint: tint, request: req)
+    }
+
+    /// La demande a quitté la file. Si elle n'a pas été exécutée dans la
+    /// seconde, c'est qu'elle a été refusée.
+    private func approvalResolved(_ id: String) {
+        guard awaiting[id] != nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let s = self, let w = s.awaiting[id], !w.performed else { return }
+            s.awaiting[id] = nil
+            s.update(w.rule, record: w.record, .rejected, "Rejeté : rien n'a été exécuté")
+        }
+    }
+}
+EOF_BUDAUTOMATIONS_SWIFT
+
+cat << 'EOF_BUDAUTOMATIONSVIEW_SWIFT' > "$SRC_DIR/BudAutomationsView.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  Flux → Automatisations
+//
+//  Chaque règle est une chaîne de trois nœuds reliés par des
+//  courbes, comme dans n8n :
+//
+//     [⏱ Déclencheur] ⌒ [◇ Condition] ⌒ [▶ Action 🔒]
+//
+//  • le déclencheur porte une horloge (temps) ou un éclair
+//    (événement), et un point vert quand la règle est active ;
+//  • la condition est pointillée quand il n'y en a pas
+//    (« Toujours ») ;
+//  • l'action porte un cadenas quand elle passe par votre
+//    validation (ApprovalManager).
+//
+//  Sous la chaîne : les dernières exécutions, en pastilles
+//  (exécuté, en attente d'approbation, rejeté, échec), et à
+//  droite l'interrupteur, « Tester » et le menu de la règle.
+//
+//  Rien ne s'anime en continu : seuls les survols (0,16 s).
+// ═══════════════════════════════════════════════════════════
+
+final class AutomationsView: NSView {
+
+    private let scroll = NSScrollView()
+    private let list = FlippedView()
+    private var observer: Any?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        scroll.frame = bounds
+        scroll.autoresizingMask = [.width, .height]
+        scroll.drawsBackground = false
+        // Pas de barre (elle passait sur le contenu) : on défile au pavé.
+        scroll.hasVerticalScroller = false
+        scroll.hasHorizontalScroller = false
+        scroll.documentView = list
+        addSubview(scroll)
+        observer = NotificationCenter.default.addObserver(forName: .budAutomationsChanged, object: nil,
+                                                          queue: .main) { [weak self] _ in self?.reload() }
+        reload()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    deinit { if let o = observer { NotificationCenter.default.removeObserver(o) } }
+
+    func reload() {
+        list.subviews.forEach { $0.removeFromSuperview() }
+        let W = bounds.width
+        let rules = AutomationEngine.shared.rules
+        guard !rules.isEmpty else { return emptyState() }
+        var y: CGFloat = 2
+        for r in rules {
+            let row = AutomationRowView(frame: NSRect(x: 0, y: y, width: W, height: AutomationRowView.height), rule: r)
+            list.addSubview(row)
+            y += AutomationRowView.height + 10
+        }
+        list.frame = NSRect(x: 0, y: 0, width: W, height: max(bounds.height, y))
+    }
+
+    private func emptyState() {
+        let W = bounds.width, H = bounds.height
+        list.frame = NSRect(x: 0, y: 0, width: W, height: H)
+        let card = NSView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        _ = mkCard(card, card.bounds, radius: Radius.l, alpha: 0.05)
+        list.addSubview(card)
+        let top = H / 2 - 92
+        let icon = NSImageView(frame: NSRect(x: W / 2 - 18, y: top, width: 36, height: 36))
+        icon.image = NSImage(systemSymbolName: "bolt.horizontal.circle.fill", accessibilityDescription: nil)
+        icon.symbolConfiguration = .init(pointSize: 28, weight: .semibold)
+        icon.contentTintColor = TH.accent
+        list.addSubview(icon)
+        list.addSubview(mkLabel("Aucune automatisation", NSRect(x: 0, y: top + 44, width: W, height: 22), 15, .bold,
+                                alpha: 1, .center))
+        list.addSubview(mkLabel("Un déclencheur, une condition, une action. Les actions sensibles attendent votre validation.",
+                                NSRect(x: 20, y: top + 68, width: W - 40, height: 18), 11.5, .medium, alpha: 0.55, .center))
+        var x: CGFloat = 0
+        var buttons: [GlassButton] = []
+        for (title, ic, make) in AutomationTemplates.all {
+            let b = GlassButton(frame: NSRect(x: 0, y: top + 100, width: 100, height: 32), title: title, icon: ic, compact: true)
+            b.frame.size.width = b.idealWidth()
+            b.onClick = { _ in AutomationEngine.shared.add(make()) }
+            buttons.append(b)
+            x += b.frame.width + 8
+        }
+        var bx = max(12, (W - (x - 8)) / 2)
+        for b in buttons {
+            b.frame.origin.x = bx
+            list.addSubview(b)
+            bx += b.frame.width + 8
+        }
+    }
+
+    /// Le menu « + Nouvelle automatisation » : les modèles, puis l'éditeur.
+    static func showNewMenu(from b: NSView) {
+        let menu = NSMenu()
+        for (title, icon, make) in AutomationTemplates.all {
+            let t = MenuTarget { AutomationEngine.shared.add(make()) }
+            let i = NSMenuItem(title: title, action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+            i.target = t; i.representedObject = t
+            i.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+            menu.addItem(i)
+        }
+        menu.addItem(.separator())
+        let t = MenuTarget { AutomationEditor.show(from: b, rule: nil) }
+        let custom = NSMenuItem(title: "Personnalisée…", action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+        custom.target = t; custom.representedObject = t
+        custom.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
+        menu.addItem(custom)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Une règle
+// ─────────────────────────────────────────────────────────
+
+final class AutomationRowView: NSView {
+
+    static let height: CGFloat = 138
+
+    private let rule: AutomationRule
+    private var nodes: [AutoNodeView] = []
+    private var hover: CGFloat = 0
+    private var hoverTarget: CGFloat = 0
+    private var anim: Timer?
+    private var tracking: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    init(frame: NSRect, rule: AutomationRule) {
+        self.rule = rule
+        super.init(frame: frame)
+        build()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func build() {
+        let W = bounds.width
+        let r = rule
+
+        // ── Le titre, l'interrupteur ──
+        addSubview(mkLabel(r.name, NSRect(x: 16, y: 10, width: W - 150, height: 20), 14, .bold))
+        let state = r.enabled ? "Active" : "En pause"
+        let next: String
+        if r.enabled, let d = AutomationEngine.shared.nextFire(r) {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "fr_FR")
+            f.dateFormat = Calendar.current.isDateInToday(d) ? "'aujourd’hui à' HH:mm" : "EEEE 'à' HH:mm"
+            next = " · prochaine : " + f.string(from: d)
+        } else { next = "" }
+        addSubview(mkLabel(state + next, NSRect(x: 16, y: 30, width: W - 150, height: 15), 10.5, .medium, alpha: 0.5))
+
+        let sw = NSSwitch(frame: NSRect(x: W - 58, y: 12, width: 42, height: 24))
+        sw.state = r.enabled ? .on : .off
+        sw.controlSize = .small
+        sw.target = self
+        sw.action = #selector(toggled(_:))
+        sw.toolTip = r.enabled ? "Mettre en pause" : "Activer"
+        addSubview(sw)
+
+        // ── La chaîne ──
+        let chainY: CGFloat = 52
+        let gap: CGFloat = 34
+        let nw = (W - 32 - gap * 2) / 3
+        let t = r.trigger
+        let trigger = AutoNodeView(frame: NSRect(x: 16, y: chainY, width: nw, height: 44),
+                                   role: "DÉCLENCHEUR", icon: t.type.isTimed ? "clock.fill" : "bolt.fill",
+                                   title: t.summary, tint: NSColor(calibratedRed: 0.38, green: 0.66, blue: 1, alpha: 1))
+        trigger.badge = r.enabled ? .active : .inactive
+        trigger.toolTip = t.type.title
+        let cond = AutoNodeView(frame: NSRect(x: 16 + nw + gap, y: chainY + 10, width: nw, height: 44),
+                                role: "CONDITION", icon: r.condition.kind.icon, title: r.condition.summary,
+                                tint: NSColor(calibratedRed: 1, green: 0.72, blue: 0.25, alpha: 1))
+        cond.dashed = r.condition.kind == .none
+        cond.toolTip = r.condition.kind.title
+        let act = AutoNodeView(frame: NSRect(x: 16 + (nw + gap) * 2, y: chainY, width: nw, height: 44),
+                               role: r.action.kind.requiresApproval ? "ACTION · VALIDATION" : "ACTION",
+                               icon: r.action.kind.icon, title: r.action.summary,
+                               tint: r.action.kind.requiresApproval ? NodeStatus.needsApproval.color : NodeStatus.success.color)
+        act.badge = r.action.kind.requiresApproval ? .lock : .none
+        act.toolTip = r.action.kind.requiresApproval
+            ? "\(r.action.kind.title) — soumis à votre validation (section Agents)" : r.action.kind.title
+        nodes = [trigger, cond, act]
+        for n in nodes {
+            n.onClick = { [weak self] in
+                guard let s = self else { return }
+                AutomationEditor.show(from: n, rule: s.rule)
+            }
+            addSubview(n)
+        }
+
+        // ── L'historique, et les commandes ──
+        let rowY: CGFloat = 106
+        let more = GlassButton(frame: NSRect(x: W - 16 - 30, y: rowY, width: 30, height: 24),
+                               title: "", icon: "ellipsis", compact: true)
+        more.toolTip = "Modifier, dupliquer, supprimer"
+        more.onClick = { [weak self] b in self?.showMenu(from: b) }
+        addSubview(more)
+        let test = GlassButton(frame: NSRect(x: 0, y: rowY, width: 100, height: 24),
+                               title: "Tester maintenant", icon: "play.fill", compact: true)
+        test.frame.size.width = test.idealWidth()
+        test.frame.origin.x = more.frame.minX - 8 - test.frame.width
+        test.toolTip = r.action.kind.requiresApproval
+            ? "Crée une vraie demande de validation : rien ne s'exécute sans vous." : "Exécute l'action maintenant."
+        let id = r.id
+        test.onClick = { _ in AutomationEngine.shared.test(id) }
+        addSubview(test)
+
+        var x: CGFloat = 16
+        let maxX = test.frame.minX - 8
+        if r.history.isEmpty {
+            addSubview(mkLabel("Jamais exécutée", NSRect(x: x, y: rowY + 5, width: maxX - x, height: 15), 11, .medium, alpha: 0.4))
+        }
+        for rec in r.history.prefix(4) {
+            let pill = RunPillView(record: rec)
+            pill.frame.origin = NSPoint(x: x, y: rowY + 1)
+            guard pill.frame.maxX <= maxX else { break }
+            addSubview(pill)
+            x += pill.frame.width + 6
+        }
+    }
+
+    @objc private func toggled(_ s: NSSwitch) {
+        AutomationEngine.shared.setEnabled(rule.id, s.state == .on)
+    }
+
+    private func showMenu(from b: NSView) {
+        let menu = NSMenu()
+        let r = rule
+        func add(_ title: String, _ icon: String, _ f: @escaping () -> Void) {
+            let t = MenuTarget(f)
+            let i = NSMenuItem(title: title, action: #selector(MenuTarget.fire(_:)), keyEquivalent: "")
+            i.target = t; i.representedObject = t
+            i.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+            menu.addItem(i)
+        }
+        add("Modifier…", "slider.horizontal.3") { AutomationEditor.show(from: b, rule: r) }
+        add("Dupliquer", "plus.square.on.square") {
+            var c = r
+            c.id = UUID().uuidString
+            c.name = r.name + " (copie)"
+            c.history = []
+            c.lastFired = nil
+            c.enabled = false
+            AutomationEngine.shared.add(c)
+        }
+        if !r.history.isEmpty {
+            menu.addItem(.separator())
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "fr_FR")
+            f.dateFormat = "d MMM HH:mm"
+            for rec in r.history {
+                let i = NSMenuItem(title: "\(f.string(from: rec.date)) — \(rec.status.label)\(rec.test ? " (test)" : "") : \(rec.detail)",
+                                   action: nil, keyEquivalent: "")
+                i.isEnabled = false
+                menu.addItem(i)
+            }
+        }
+        menu.addItem(.separator())
+        add("Supprimer", "trash") { AutomationEngine.shared.remove(r.id) }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
+    }
+
+    // ── Survol ──
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+    override func mouseEntered(with e: NSEvent) { animate(to: 1) }
+    override func mouseExited(with e: NSEvent) { animate(to: 0) }
+
+    private func animate(to v: CGFloat) {
+        hoverTarget = v
+        guard anim == nil else { return }
+        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] tm in
+            guard let s = self else { tm.invalidate(); return }
+            let step: CGFloat = 1.0 / (0.16 * 60)
+            s.hover = s.hover < s.hoverTarget ? min(s.hoverTarget, s.hover + step) : max(s.hoverTarget, s.hover - step)
+            s.needsDisplay = true
+            if s.hover == s.hoverTarget { tm.invalidate(); s.anim = nil }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        anim = t
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { anim?.invalidate(); anim = nil }
+    }
+
+    // ── Dessin : la carte, puis les liens ──
+
+    override func draw(_ dirty: NSRect) {
+        let k = 1 - pow(1 - hover, 3)
+        let card = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: card, xRadius: Radius.l, yRadius: Radius.l)
+        let base = TH.fill(0.05)
+        (base.blended(withFraction: k * 0.5, of: TH.fill(0.12)) ?? base).setFill()
+        path.fill()
+        let edge = TH.fill(0.10)
+        (edge.blended(withFraction: k, of: TH.accent.withAlphaComponent(0.45)) ?? edge).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+
+        // Les liens : une courbe de Bézier de la sortie d'un nœud à l'entrée
+        // du suivant, pleine et colorée si la règle est active.
+        guard nodes.count == 3 else { return }
+        for i in 0..<2 {
+            let a = nodes[i].frame, b = nodes[i + 1].frame
+            let p0 = NSPoint(x: a.maxX, y: a.midY), p3 = NSPoint(x: b.minX, y: b.midY)
+            let dx = (p3.x - p0.x) * 0.6
+            let link = NSBezierPath()
+            link.move(to: p0)
+            link.curve(to: p3, controlPoint1: NSPoint(x: p0.x + dx, y: p0.y), controlPoint2: NSPoint(x: p3.x - dx, y: p3.y))
+            link.lineWidth = 2
+            if rule.enabled {
+                TH.accent.withAlphaComponent(0.55 + 0.35 * k).setStroke()
+            } else {
+                TH.fill(0.28).setStroke()
+                link.setLineDash([4, 4], count: 2, phase: 0)
+            }
+            link.stroke()
+            // Les ports : un point à chaque bout.
+            for (p, c) in [(p0, nodes[i].tint), (p3, nodes[i + 1].tint)] {
+                let dot = NSBezierPath(ovalIn: NSRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7))
+                (rule.enabled ? c : TH.fill(0.35)).setFill()
+                dot.fill()
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Un nœud de la chaîne
+// ─────────────────────────────────────────────────────────
+
+final class AutoNodeView: NSView {
+
+    enum Badge { case none, active, inactive, lock }
+
+    let role: String, icon: String, title: String, tint: NSColor
+    var badge: Badge = .none { didSet { needsDisplay = true } }
+    var dashed = false { didSet { needsDisplay = true } }
+    var onClick: (() -> Void)?
+
+    private var hover: CGFloat = 0
+    private var target: CGFloat = 0
+    private var anim: Timer?
+    private var tracking: NSTrackingArea?
+
+    init(frame: NSRect, role: String, icon: String, title: String, tint: NSColor) {
+        self.role = role; self.icon = icon; self.title = title; self.tint = tint
+        super.init(frame: frame)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+    override func mouseEntered(with e: NSEvent) { animate(to: 1) }
+    override func mouseExited(with e: NSEvent) { animate(to: 0) }
+    override func mouseUp(with e: NSEvent) {
+        if bounds.contains(convert(e.locationInWindow, from: nil)) { onClick?() }
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { anim?.invalidate(); anim = nil }
+    }
+
+    private func animate(to v: CGFloat) {
+        target = v
+        guard anim == nil else { return }
+        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] tm in
+            guard let s = self else { tm.invalidate(); return }
+            let step: CGFloat = 1.0 / (0.16 * 60)
+            s.hover = s.hover < s.target ? min(s.target, s.hover + step) : max(s.target, s.hover - step)
+            s.needsDisplay = true
+            if s.hover == s.target { tm.invalidate(); s.anim = nil }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        anim = t
+    }
+
+    override func draw(_ dirty: NSRect) {
+        let k = 1 - pow(1 - hover, 3)
+        let r = bounds.insetBy(dx: 1, dy: 1)
+        let path = NSBezierPath(roundedRect: r, xRadius: 11, yRadius: 11)
+        let fill = TH.fill(0.07)
+        (fill.blended(withFraction: k, of: tint.withAlphaComponent(0.20)) ?? fill).setFill()
+        path.fill()
+        let edge = dashed ? TH.fill(0.22) : tint.withAlphaComponent(0.45)
+        (edge.blended(withFraction: k, of: tint.withAlphaComponent(0.85)) ?? edge).setStroke()
+        path.lineWidth = 1.2
+        if dashed { path.setLineDash([4, 3], count: 2, phase: 0) }
+        path.stroke()
+
+        // L'icône, dans sa pastille.
+        let ic = NSRect(x: 8, y: (bounds.height - 26) / 2, width: 26, height: 26)
+        tint.withAlphaComponent(dashed ? 0.10 : 0.20).setFill()
+        NSBezierPath(roundedRect: ic, xRadius: 8, yRadius: 8).fill()
+        drawSymbol(icon, center: NSPoint(x: ic.midX, y: ic.midY), size: 12, weight: .semibold,
+                   color: dashed ? TH.dim(0.55) : tint)
+
+        let x = ic.maxX + 8
+        let w = bounds.width - x - (badge == .none ? 8 : 22)
+        drawString(role, in: NSRect(x: x, y: bounds.height / 2 + 2, width: w, height: 12), size: 8.5, weight: .bold,
+                   color: TH.dim(0.5))
+        drawString(title, in: NSRect(x: x, y: bounds.height / 2 - 15, width: w, height: 15), size: 11.5, weight: .semibold,
+                   color: TH.text.withAlphaComponent(dashed ? 0.6 : 0.92))
+
+        // Le badge : actif (point vert), inactif (point gris), validation (cadenas).
+        let bc = NSPoint(x: bounds.width - 12, y: bounds.height - 12)
+        switch badge {
+        case .active, .inactive:
+            let col = badge == .active ? NodeStatus.success.color : NodeStatus.idle.color
+            if badge == .active {
+                col.withAlphaComponent(0.25).setFill()
+                NSBezierPath(ovalIn: NSRect(x: bc.x - 6, y: bc.y - 6, width: 12, height: 12)).fill()
+            }
+            col.setFill()
+            NSBezierPath(ovalIn: NSRect(x: bc.x - 3.5, y: bc.y - 3.5, width: 7, height: 7)).fill()
+        case .lock:
+            drawSymbol("lock.fill", center: bc, size: 10, weight: .bold, color: NodeStatus.needsApproval.color)
+        case .none:
+            break
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Une exécution, en pastille
+// ─────────────────────────────────────────────────────────
+
+final class RunPillView: NSView {
+    private let record: RunRecord
+    private let text: String
+
+    init(record: RunRecord) {
+        self.record = record
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "fr_FR")
+        f.unitsStyle = .short
+        let when = f.localizedString(for: record.date, relativeTo: Date())
+        text = record.status.label + " · " + when + (record.test ? " · test" : "")
+        let w = textWidth(text, size: 10, weight: .semibold) + 24
+        super.init(frame: NSRect(x: 0, y: 0, width: w, height: 22))
+        toolTip = record.detail
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirty: NSRect) {
+        let c = record.status.color
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let p = NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2)
+        c.withAlphaComponent(0.14).setFill()
+        p.fill()
+        c.withAlphaComponent(0.4).setStroke()
+        p.stroke()
+        c.setFill()
+        NSBezierPath(ovalIn: NSRect(x: 8, y: bounds.midY - 3, width: 6, height: 6)).fill()
+        drawString(text, in: NSRect(x: 18, y: (bounds.height - 13) / 2, width: bounds.width - 22, height: 13),
+                   size: 10, weight: .semibold, color: TH.text.withAlphaComponent(0.85))
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  L'éditeur
+// ═══════════════════════════════════════════════════════════
+
+final class AutomationEditor: NSViewController, NSTextFieldDelegate {
+
+    private static var popover: NSPopover?
+
+    static func show(from anchor: NSView, rule: AutomationRule?) {
+        popover?.close()
+        let p = NSPopover()
+        p.contentViewController = AutomationEditor(rule: rule)
+        p.behavior = .transient
+        p.appearance = NSAppearance(named: TH.dark ? .darkAqua : .aqua)
+        p.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        popover = p
+    }
+
+    private var draft: AutomationRule
+    private let isNew: Bool
+    private let W: CGFloat = 420
+    private var root: FlippedView!
+
+    private var nameField: NSTextField?
+    private var hourField: NSTextField?
+    private var paramField: NSTextField?
+    private var condField: NSTextField?
+    private var actionField: NSTextField?
+    private var cooldownField: NSTextField?
+    private var note: NSTextField?
+
+    init(rule: AutomationRule?) {
+        isNew = rule == nil
+        draft = rule ?? AutomationRule(name: "Nouvelle automatisation", trigger: TriggerSpec(type: .schedule),
+                                       action: AutomationAction(.notify, text: "C'est l'heure !"))
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func loadView() {
+        root = FlippedView(frame: NSRect(x: 0, y: 0, width: W, height: 400))
+        view = root
+        rebuild()
+    }
+
+    /// Relit les champs dans le brouillon (avant une reconstruction).
+    private func collect() {
+        if let f = nameField { draft.name = f.stringValue.trimmingCharacters(in: .whitespaces) }
+        if let f = hourField {
+            let parts = f.stringValue.split(whereSeparator: { ":hH. ".contains($0) }).compactMap { Int($0) }
+            if let h = parts.first, (0...23).contains(h) { draft.trigger.hour = h }
+            draft.trigger.minute = parts.count > 1 && (0...59).contains(parts[1]) ? parts[1] : 0
+        }
+        if let f = paramField {
+            let v = f.stringValue.trimmingCharacters(in: .whitespaces)
+            switch draft.trigger.type {
+            case .interval: draft.trigger.intervalMinutes = max(5, Int(v) ?? 60)
+            case .diskLow:  draft.trigger.thresholdGB = max(1, Double(v.replacingOccurrences(of: ",", with: ".")) ?? 20)
+            default:        draft.trigger.text = v
+            }
+        }
+        if let f = condField { draft.condition.batteryPercent = min(95, max(5, Int(f.stringValue) ?? 30)) }
+        if let f = actionField {
+            let v = f.stringValue.trimmingCharacters(in: .whitespaces)
+            if draft.action.kind == .startFocus { draft.action.minutes = min(120, max(5, Int(v) ?? 25)) }
+            else { draft.action.text = v }
+        }
+        if let f = cooldownField { draft.cooldownMinutes = max(0, Int(f.stringValue) ?? 0) }
+    }
+
+    private func rebuild() {
+        root.subviews.forEach { $0.removeFromSuperview() }
+        nameField = nil; hourField = nil; paramField = nil; condField = nil; actionField = nil; cooldownField = nil
+        var y: CGFloat = 16
+
+        root.addSubview(mkLabel(isNew ? "Nouvelle automatisation" : "Modifier l'automatisation",
+                                NSRect(x: 18, y: y, width: W - 36, height: 22), 15, .semibold))
+        y += 32
+        nameField = field(at: &y, label: "Nom", value: draft.name)
+
+        // ── Déclencheur ──
+        section("DÉCLENCHEUR", &y)
+        let tp = popup(at: &y, label: "Quand", items: TriggerType.allCases.map { ($0.title, $0.icon) },
+                       selected: TriggerType.allCases.firstIndex(of: draft.trigger.type) ?? 0)
+        tp.action = #selector(triggerChanged(_:))
+        switch draft.trigger.type {
+        case .schedule:
+            hourField = field(at: &y, label: "Heure", value: String(format: "%02d:%02d", draft.trigger.hour, draft.trigger.minute),
+                              width: 80)
+            dayChips(&y)
+        case .interval:
+            paramField = field(at: &y, label: "Minutes", value: String(draft.trigger.intervalMinutes), width: 80)
+        case .appLaunch, .appQuit:
+            paramField = field(at: &y, label: "App", value: draft.trigger.text, placeholder: "Safari, Xcode…")
+        case .priorityMail:
+            paramField = field(at: &y, label: "Mots-clés", value: draft.trigger.text,
+                               placeholder: "urgent, important (par défaut)")
+        case .diskLow:
+            paramField = field(at: &y, label: "Seuil (Go)", value: String(Int(draft.trigger.thresholdGB)), width: 80)
+        case .wake, .unlock:
+            break
+        }
+
+        // ── Condition ──
+        section("CONDITION", &y)
+        let cp = popup(at: &y, label: "Si", items: ConditionKind.allCases.map { ($0.title, $0.icon) },
+                       selected: ConditionKind.allCases.firstIndex(of: draft.condition.kind) ?? 0)
+        cp.action = #selector(conditionChanged(_:))
+        if draft.condition.kind == .batteryBelow {
+            condField = field(at: &y, label: "Sous (%)", value: String(draft.condition.batteryPercent), width: 80)
+        }
+
+        // ── Action ──
+        section("ACTION", &y)
+        let ap = popup(at: &y, label: "Faire", items: ActionKind.allCases.map {
+            ($0.title + ($0.requiresApproval ? "  🔒" : ""), $0.icon)
+        }, selected: ActionKind.allCases.firstIndex(of: draft.action.kind) ?? 0)
+        ap.action = #selector(actionChanged(_:))
+        switch draft.action.kind {
+        case .notify:
+            actionField = field(at: &y, label: "Message", value: draft.action.text, placeholder: "Le texte de la notification")
+        case .terminal:
+            actionField = field(at: &y, label: "Commande", value: draft.action.text, placeholder: "ex. brew update")
+            actionField?.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        case .homeScene:
+            actionField = field(at: &y, label: "Scène", value: draft.action.text, placeholder: "Départ, Retour, Nuit…")
+        case .startFocus:
+            actionField = field(at: &y, label: "Minutes", value: String(draft.action.minutes), width: 80)
+        default:
+            break
+        }
+        if draft.action.kind.requiresApproval {
+            let n = mkLabel("🔒 Ne s'exécute jamais seule : chaque déclenchement crée une demande dans Agents, que vous "
+                            + "validez ou refusez.", NSRect(x: 18, y: y, width: W - 36, height: 30), 10.5, .medium, alpha: 0.6)
+            n.maximumNumberOfLines = 2
+            n.lineBreakMode = .byWordWrapping
+            n.cell?.usesSingleLineMode = false
+            root.addSubview(n)
+            y += 34
+        }
+
+        section("OPTIONS", &y)
+        cooldownField = field(at: &y, label: "Délai (min)", value: String(draft.cooldownMinutes), width: 80,
+                              hint: "entre deux déclenchements, 0 : aucun")
+
+        // ── Boutons ──
+        y += 6
+        let save = GlassButton(frame: NSRect(x: W - 18 - 130, y: y, width: 130, height: 32),
+                               title: isNew ? "Créer" : "Enregistrer", icon: "checkmark", prominent: true)
+        save.onClick = { [weak self] _ in self?.commit() }
+        root.addSubview(save)
+        let cancel = GlassButton(frame: NSRect(x: save.frame.minX - 10 - 100, y: y, width: 100, height: 32),
+                                 title: "Annuler", icon: "xmark")
+        cancel.onClick = { [weak self] _ in self?.close() }
+        root.addSubview(cancel)
+        note = mkLabel("", NSRect(x: 18, y: y + 8, width: cancel.frame.minX - 26, height: 16), 11, .medium, alpha: 0.7)
+        root.addSubview(note!)
+        y += 46
+
+        root.frame.size = NSSize(width: W, height: y)
+        preferredContentSize = root.frame.size
+    }
+
+    // ── Petits constructeurs ──
+
+    private func section(_ title: String, _ y: inout CGFloat) {
+        y += 4
+        root.addSubview(mkLabel(title, NSRect(x: 18, y: y, width: W - 36, height: 13), 9.5, .bold, alpha: 0.45))
+        y += 18
+    }
+
+    private func field(at y: inout CGFloat, label: String, value: String, placeholder: String = "",
+                       width: CGFloat? = nil, hint: String = "") -> NSTextField {
+        root.addSubview(mkLabel(label, NSRect(x: 18, y: y + 4, width: 90, height: 18), 12, .medium))
+        let f = NSTextField(frame: NSRect(x: 112, y: y, width: width ?? (W - 130), height: 24))
+        f.stringValue = value
+        f.placeholderString = placeholder
+        f.delegate = self
+        root.addSubview(f)
+        if !hint.isEmpty, let w = width {
+            root.addSubview(mkLabel(hint, NSRect(x: 112 + w + 8, y: y + 5, width: W - 112 - w - 26, height: 15),
+                                    10.5, .medium, alpha: 0.5))
+        }
+        y += 32
+        return f
+    }
+
+    private func popup(at y: inout CGFloat, label: String, items: [(String, String)], selected: Int) -> NSPopUpButton {
+        root.addSubview(mkLabel(label, NSRect(x: 18, y: y + 4, width: 90, height: 18), 12, .medium))
+        let p = NSPopUpButton(frame: NSRect(x: 110, y: y - 1, width: W - 126, height: 26), pullsDown: false)
+        for (t, ic) in items {
+            p.addItem(withTitle: t)
+            p.lastItem?.image = NSImage(systemSymbolName: ic, accessibilityDescription: nil)
+        }
+        p.selectItem(at: selected)
+        p.target = self
+        root.addSubview(p)
+        y += 34
+        return p
+    }
+
+    /// Les jours, en pastilles à cocher (aucune cochée : tous les jours).
+    private func dayChips(_ y: inout CGFloat) {
+        root.addSubview(mkLabel("Jours", NSRect(x: 18, y: y + 5, width: 90, height: 18), 12, .medium))
+        var x: CGFloat = 112
+        let w: CGFloat = (W - 130 - 6 * 5) / 7
+        for d in Weekdays.order {
+            let on = draft.trigger.weekdays.contains(d)
+            let b = GlassButton(frame: NSRect(x: x, y: y, width: w, height: 26), title: Weekdays.short[d] ?? "",
+                                compact: true)
+            b.selected = on
+            b.onClick = { [weak self] btn in
+                guard let s = self else { return }
+                s.collect()
+                if let i = s.draft.trigger.weekdays.firstIndex(of: d) { s.draft.trigger.weekdays.remove(at: i) }
+                else { s.draft.trigger.weekdays.append(d) }
+                (btn as? GlassButton)?.selected = s.draft.trigger.weekdays.contains(d)
+            }
+            root.addSubview(b)
+            x += w + 5
+        }
+        y += 30
+        root.addSubview(mkLabel(draft.trigger.weekdays.isEmpty ? "Aucun jour coché : tous les jours." : "",
+                                NSRect(x: 112, y: y - 2, width: W - 130, height: 14), 10, .medium, alpha: 0.45))
+        y += 14
+    }
+
+    // ── Réactions ──
+
+    @objc private func triggerChanged(_ p: NSPopUpButton) {
+        collect()
+        let t = TriggerType.allCases[max(0, p.indexOfSelectedItem)]
+        if t != draft.trigger.type {
+            let keepDays = draft.trigger.weekdays
+            draft.trigger = TriggerSpec(type: t)
+            draft.trigger.weekdays = keepDays
+        }
+        rebuild()
+    }
+
+    @objc private func conditionChanged(_ p: NSPopUpButton) {
+        collect()
+        draft.condition.kind = ConditionKind.allCases[max(0, p.indexOfSelectedItem)]
+        rebuild()
+    }
+
+    @objc private func actionChanged(_ p: NSPopUpButton) {
+        collect()
+        let k = ActionKind.allCases[max(0, p.indexOfSelectedItem)]
+        if k != draft.action.kind { draft.action = AutomationAction(k) }
+        rebuild()
+    }
+
+    private func commit() {
+        collect()
+        if draft.name.isEmpty { draft.name = draft.action.kind.title }
+        // Ce qui manque se dit avant d'enregistrer, pas au premier déclenchement.
+        var missing: String?
+        if (draft.trigger.type == .appLaunch || draft.trigger.type == .appQuit) && draft.trigger.text.isEmpty {
+            missing = "Indiquez l'app à surveiller."
+        }
+        if draft.action.kind == .terminal {
+            if draft.action.text.isEmpty { missing = "Saisissez la commande." }
+            else if CommandAnalyzer.assess(draft.action.text).risk == .refused {
+                missing = "Cette commande est refusée par l'analyseur du Terminal."
+            }
+        }
+        if draft.action.kind == .homeScene && draft.action.text.isEmpty { missing = "Indiquez la scène." }
+        if let m = missing { note?.stringValue = m; note?.textColor = dangerColor; return }
+        if isNew { AutomationEngine.shared.add(draft) } else { AutomationEngine.shared.replace(draft) }
+        close()
+    }
+
+    private func close() { Self.popover?.close() }
+}
+EOF_BUDAUTOMATIONSVIEW_SWIFT
+
 cat << 'EOF_BUDCAPTURE_SWIFT' > "$SRC_DIR/BudCapture.swift"
 import Foundation
 import AppKit
@@ -6286,6 +7898,15 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             VoiceSynthesizerManager.shared.speak(text, interrupt: !queued)
         } else {
             VoiceLoop.shared.settle()
+        }
+    }
+
+    /// Un message que BUD prend l'initiative de dire (automatisation) :
+    /// écrit dans le fil, et lu à voix haute si la voix n'est pas coupée.
+    func announce(_ text: String) {
+        append(ChatMsg(fromBud: true, text: text, date: Date()))
+        if VoiceSynthesizerManager.shared.mode != .off {
+            VoiceSynthesizerManager.shared.speak(text, force: true)
         }
     }
 
@@ -8689,7 +10310,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.23"
+let budVersion = "26.24"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -13598,6 +15219,12 @@ final class FlowPanelView: NSView {
     private var inputAgent: String?
     private let dropGlow = DropGlowView()
     private var sheet: ApprovalSheetView?
+    /// Le second visage du Flux : les automatisations.
+    private var automations: AutomationsView!
+    private var modeBar: SegmentedBar!
+    private var agentButtons: [NSView] = []
+    private var newAutomation: GlassButton!
+    private var glassCards: [NSView] = []
 
     override init(frame: NSRect) {
         let W = frame.width, H = frame.height
@@ -13607,8 +15234,13 @@ final class FlowPanelView: NSView {
         super.init(frame: frame)
 
         addSubview(mkLabel("Flux", NSRect(x: 0, y: H - 34, width: 120, height: 28), 22, .bold))
-        addSubview(mkLabel("Sources  →  Agents  →  BUDs", NSRect(x: 70, y: H - 30, width: 220, height: 18),
-                           12, .medium, alpha: 0.5))
+        // Agents (le graphe Sources → Agents → BUDs) ou Automatisations
+        // (déclencheur → condition → action).
+        modeBar = SegmentedBar(frame: NSRect(x: 66, y: H - 37, width: 250, height: 30),
+                               items: [.init(title: "Agents", icon: "point.3.connected.trianglepath.dotted"),
+                                       .init(title: "Automatisations", icon: "bolt.horizontal.fill")],
+                               selected: 0)
+        addSubview(modeBar)
 
         let pick = GlassButton(frame: NSRect(x: W - 254, y: H - 36, width: 132, height: 28),
                                title: "Fichiers…", icon: "tray.and.arrow.down.fill", compact: true)
@@ -13617,15 +15249,22 @@ final class FlowPanelView: NSView {
             if FileToolkitAgent.shared.choose() { self?.select(.agent(FileToolkitAgent.shared.id)) }
         }
         addSubview(pick)
+        agentButtons.append(pick)
         let all = GlassButton(frame: NSRect(x: W - 114, y: H - 36, width: 114, height: 28),
                               title: "Tout lancer", icon: "play.fill", prominent: true, compact: true)
         all.onClick = { _ in
             for a in BudAgentManager.shared.agents { BudAgentManager.shared.run(a.id) }
         }
         addSubview(all)
+        agentButtons.append(all)
+        newAutomation = GlassButton(frame: NSRect(x: W - 224, y: H - 36, width: 224, height: 28),
+                                    title: "Nouvelle automatisation", icon: "plus", prominent: true, compact: true)
+        newAutomation.onClick = { b in AutomationsView.showNewMenu(from: b) }
+        newAutomation.isHidden = true
+        addSubview(newAutomation)
 
         // Le plan de travail, dans son cadre de verre.
-        _ = mkCard(self, canvasScroll.frame, radius: Radius.l, alpha: 0.04)
+        glassCards.append(mkCard(self, canvasScroll.frame, radius: Radius.l, alpha: 0.04))
         canvasScroll.drawsBackground = false
         // Le canevas tient dans son cadre (nœuds resserrés) : pas de barre.
         canvasScroll.hasVerticalScroller = false
@@ -13634,7 +15273,7 @@ final class FlowPanelView: NSView {
         addSubview(canvasScroll)
 
         inspector.frame = NSRect(x: 0, y: 0, width: W, height: canvasScroll.frame.minY - 10)
-        _ = mkCard(self, inspector.frame, radius: Radius.l, alpha: 0.06)
+        glassCards.append(mkCard(self, inspector.frame, radius: Radius.l, alpha: 0.06))
         addSubview(inspector)
 
         canvas.onSelect = { [weak self] s in
@@ -13652,6 +15291,11 @@ final class FlowPanelView: NSView {
         addSubview(dropGlow)
         canvas.selection = .bud
 
+        automations = AutomationsView(frame: NSRect(x: 0, y: 0, width: W, height: H - 46))
+        automations.isHidden = true
+        addSubview(automations)
+        modeBar.onSelect = { [weak self] i in self?.showMode(automations: i == 1) }
+
         BudAgentManager.shared.observe { [weak self] id in
             guard let s = self else { return }
             s.resizeCanvas()
@@ -13662,6 +15306,18 @@ final class FlowPanelView: NSView {
         rebuildInspector()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Bascule entre le graphe des agents et les automatisations.
+    func showMode(automations on: Bool) {
+        modeBar.selected = on ? 1 : 0
+        automations.isHidden = !on
+        if on { automations.reload() }
+        // Le graphe, l'inspecteur et leurs cadres de verre cèdent la place.
+        for v in [canvasScroll, inspector] + glassCards + agentButtons { v.isHidden = on }
+        newAutomation.isHidden = !on
+        canvas.updateClock()
+        dropGlow.isHidden = true
+    }
 
     func refresh() {
         resizeCanvas()

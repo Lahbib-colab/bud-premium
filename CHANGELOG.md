@@ -2,6 +2,22 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.24 — Automatisations dans le Flux
+
+Le Flux a deux visages : **Agents** (le graphe Sources → Agents → BUDs, inchangé) et **Automatisations**. Chaque automatisation est une chaîne de trois nœuds reliés par des courbes : **déclencheur** (horloge ou éclair, point vert si active) → **condition** (pointillée s'il n'y en a pas) → **action** (cadenas si elle passe par votre validation).
+
+**Déclencheurs** : à heure fixe (jours au choix), périodiquement, au réveil du Mac, au déverrouillage, à l'ouverture ou à la fermeture d'une app, à l'arrivée d'un mail prioritaire (mots-clés : urgent, important… modifiables), quand l'espace disque passe sous un seuil (une seule alerte par franchissement).
+
+**Conditions** : en semaine, le week-end, heures de bureau, focus BUD actif ou non, batterie sous un seuil.
+
+**Actions directes** : notification BUD, briefing vocal (météo, mails non lus, tâches et rappels du jour — chaque partie indisponible est omise, rien n'est inventé), mode travail (voix en texte seul), activer ou couper la voix, lancer un focus.
+
+**Actions sous validation — jamais seules** : commande Terminal, scène domotique, vider la corbeille. Chaque déclenchement dépose une demande dans l'ApprovalManager (section Agents + notification) ; c'est votre clic qui exécute. Une commande que l'analyseur du Terminal refuse n'est même pas proposée ; une commande `sudo` passe par la fenêtre d'authentification de macOS.
+
+**Gestion** : *Nouvelle automatisation* avec trois modèles (*Briefing du matin* 8 h Lun–Ven, *Alerte espace disque* 20 Go, *Mode Travail au déverrouillage* aux heures de bureau) ou *Personnalisée…* ; clic sur un nœud pour modifier ; interrupteur par règle ; *Tester maintenant* (condition ignorée, validation toujours exigée) ; historique en pastilles — *Exécuté*, *En attente d'approbation*, *Rejeté*, *Échec* — détaillé dans le menu « … » (dupliquer, supprimer). Délai minimal entre deux déclenchements réglable.
+
+**Léger** : un seul minuteur réglé sur la prochaine échéance, avec tolérance ; événements système par notification ; disque lu toutes les dix minutes et seulement si une règle le demande ; une échéance manquée pendant la veille est rattrapée au réveil si elle date de moins d'une heure. L'animation du graphe des agents s'arrête quand il est masqué. Règles enregistrées dans `automations.json` (dossier de support de BUD).
+
 ## 26.23 — L'IA en renfort (facultative)
 
 BUD continue de répondre lui-même à tout ce qu'il sait faire. Nouveau : *Réglages → IA…* permet d'activer un service d'IA qui prend le relais **uniquement** pour les questions libres qu'il ne comprend pas (« explique-moi… », « aide-moi à formuler… »), ou sur demande : « demande à l'IA : … », « /ia … », « ? … ».

@@ -202,6 +202,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         wireWakeWord()
         wireSpeech()
+        wireAutomations()
 
         animTimer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.animate() }
         RunLoop.main.add(animTimer!, forMode: .common)
@@ -463,6 +464,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                     s.chrome.alertCount = max(s.chrome.alertCount, 1)
                 }
                 s.coucou(title, what.isEmpty ? who : "\(who) · \(what)", hold: 7, push: true)
+                // Les automatisations « mail prioritaire » regardent chaque arrivée.
+                AutomationEngine.shared.mailArrived(sender: who, subject: what)
             }
         }
     }
@@ -605,6 +608,72 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                 }
             }
             last = p
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  Les automatisations (26.24) : ce que le moteur peut demander
+    //  à l'application. Les actions sensibles n'en font pas partie :
+    //  elles passent par l'ApprovalManager.
+    // ═══════════════════════════════════════════════════════════
+
+    private func wireAutomations() {
+        var h = AutomationHooks()
+        h.notify = { [weak self] title, text in
+            guard let s = self else { return }
+            s.coucou(title, text, hold: 6, sound: s.state.soundEnabled)
+            if s.state.notifyEnabled { notify(title, text) }
+        }
+        h.say = { [weak self] text in self?.chatPanel.announce(text) }
+        h.startFocus = { [weak self] minutes in self?.chatPanel.actions.startFocus(minutes) ?? "" }
+        h.isFocusActive = { [weak self] in (self?.phase ?? .idle) != .idle }
+        h.emptyTrash = { [weak self] done in self?.chatPanel.actions.emptyTrash(done) }
+        h.briefing = { [weak self] done in self?.buildBriefing(done) }
+        AutomationEngine.shared.hooks = h
+        AutomationEngine.shared.start()
+    }
+
+    /// Le briefing : la météo (relevée si elle date de plus d'une heure),
+    /// les mails non lus, les tâches et les rappels du jour. Chaque partie
+    /// indisponible est simplement omise ; rien n'est inventé.
+    private func buildBriefing(_ done: @escaping (String) -> Void) {
+        let w = WeatherService.shared
+        let compose: () -> Void = { [weak self] in
+            guard let s = self else { return }
+            var parts: [String] = []
+            let g = timeGreeting().0
+            let name = BudPersona.shared.profile.name
+            parts.append("\(g)\(name.isEmpty ? "" : " " + name) ! Voici le point.")
+            if w.report != nil && w.trouble.isEmpty { parts.append(w.summary()) }
+            if MailRouter.gmailReady || MailBridge.mailRunning() {
+                let snap = MailRouter.snapshot(3)
+                if snap.error == nil {
+                    if snap.unread <= 0 { parts.append("Aucun mail non lu.") }
+                    else {
+                        let who = snap.msgs.prefix(2).map { $0.shortSender }.joined(separator: " et ")
+                        parts.append("\(snap.unread) mail\(snap.unread > 1 ? "s" : "") non lu\(snap.unread > 1 ? "s" : "")"
+                                     + (who.isEmpty ? "." : ", dont \(who)."))
+                    }
+                }
+            }
+            let items = ReminderStore.shared.items
+            let open = items.filter { $0.status != .done }
+            if !open.isEmpty {
+                let today = items.filter { $0.isAlarm && Calendar.current.isDateInToday($0.date) && $0.status != .done }
+                var line = "\(open.count) tâche\(open.count > 1 ? "s" : "") en cours ou à faire"
+                if !today.isEmpty { line += ", dont \(today.count) rappel\(today.count > 1 ? "s" : "") aujourd'hui" }
+                parts.append(line + ".")
+            }
+            _ = s
+            done(parts.count > 1 ? parts.joined(separator: " ") : "")
+        }
+        if let r = w.report, Date().timeIntervalSince(r.fetchedAt) < 3600 { return compose() }
+        let before = w.report?.fetchedAt
+        w.refresh(city: state.weatherCity, force: true)
+        var tries = 0
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { tm in
+            tries += 1
+            if w.report?.fetchedAt != before || !w.trouble.isEmpty || tries > 20 { tm.invalidate(); compose() }
         }
     }
 

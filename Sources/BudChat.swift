@@ -1124,6 +1124,15 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
     }
 
+    /// Un message que BUD prend l'initiative de dire (automatisation) :
+    /// écrit dans le fil, et lu à voix haute si la voix n'est pas coupée.
+    func announce(_ text: String) {
+        append(ChatMsg(fromBud: true, text: text, date: Date()))
+        if VoiceSynthesizerManager.shared.mode != .off {
+            VoiceSynthesizerManager.shared.speak(text, force: true)
+        }
+    }
+
     // ═══════════ L'IA en renfort ═══════════
 
     /// « demande à l'IA : … », « /ia … », « ? … » → la question ; sinon nil.

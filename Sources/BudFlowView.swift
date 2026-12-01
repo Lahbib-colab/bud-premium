@@ -768,6 +768,12 @@ final class FlowPanelView: NSView {
     private var inputAgent: String?
     private let dropGlow = DropGlowView()
     private var sheet: ApprovalSheetView?
+    /// Le second visage du Flux : les automatisations.
+    private var automations: AutomationsView!
+    private var modeBar: SegmentedBar!
+    private var agentButtons: [NSView] = []
+    private var newAutomation: GlassButton!
+    private var glassCards: [NSView] = []
 
     override init(frame: NSRect) {
         let W = frame.width, H = frame.height
@@ -777,8 +783,13 @@ final class FlowPanelView: NSView {
         super.init(frame: frame)
 
         addSubview(mkLabel("Flux", NSRect(x: 0, y: H - 34, width: 120, height: 28), 22, .bold))
-        addSubview(mkLabel("Sources  →  Agents  →  BUDs", NSRect(x: 70, y: H - 30, width: 220, height: 18),
-                           12, .medium, alpha: 0.5))
+        // Agents (le graphe Sources → Agents → BUDs) ou Automatisations
+        // (déclencheur → condition → action).
+        modeBar = SegmentedBar(frame: NSRect(x: 66, y: H - 37, width: 250, height: 30),
+                               items: [.init(title: "Agents", icon: "point.3.connected.trianglepath.dotted"),
+                                       .init(title: "Automatisations", icon: "bolt.horizontal.fill")],
+                               selected: 0)
+        addSubview(modeBar)
 
         let pick = GlassButton(frame: NSRect(x: W - 254, y: H - 36, width: 132, height: 28),
                                title: "Fichiers…", icon: "tray.and.arrow.down.fill", compact: true)
@@ -787,15 +798,22 @@ final class FlowPanelView: NSView {
             if FileToolkitAgent.shared.choose() { self?.select(.agent(FileToolkitAgent.shared.id)) }
         }
         addSubview(pick)
+        agentButtons.append(pick)
         let all = GlassButton(frame: NSRect(x: W - 114, y: H - 36, width: 114, height: 28),
                               title: "Tout lancer", icon: "play.fill", prominent: true, compact: true)
         all.onClick = { _ in
             for a in BudAgentManager.shared.agents { BudAgentManager.shared.run(a.id) }
         }
         addSubview(all)
+        agentButtons.append(all)
+        newAutomation = GlassButton(frame: NSRect(x: W - 224, y: H - 36, width: 224, height: 28),
+                                    title: "Nouvelle automatisation", icon: "plus", prominent: true, compact: true)
+        newAutomation.onClick = { b in AutomationsView.showNewMenu(from: b) }
+        newAutomation.isHidden = true
+        addSubview(newAutomation)
 
         // Le plan de travail, dans son cadre de verre.
-        _ = mkCard(self, canvasScroll.frame, radius: Radius.l, alpha: 0.04)
+        glassCards.append(mkCard(self, canvasScroll.frame, radius: Radius.l, alpha: 0.04))
         canvasScroll.drawsBackground = false
         // Le canevas tient dans son cadre (nœuds resserrés) : pas de barre.
         canvasScroll.hasVerticalScroller = false
@@ -804,7 +822,7 @@ final class FlowPanelView: NSView {
         addSubview(canvasScroll)
 
         inspector.frame = NSRect(x: 0, y: 0, width: W, height: canvasScroll.frame.minY - 10)
-        _ = mkCard(self, inspector.frame, radius: Radius.l, alpha: 0.06)
+        glassCards.append(mkCard(self, inspector.frame, radius: Radius.l, alpha: 0.06))
         addSubview(inspector)
 
         canvas.onSelect = { [weak self] s in
@@ -822,6 +840,11 @@ final class FlowPanelView: NSView {
         addSubview(dropGlow)
         canvas.selection = .bud
 
+        automations = AutomationsView(frame: NSRect(x: 0, y: 0, width: W, height: H - 46))
+        automations.isHidden = true
+        addSubview(automations)
+        modeBar.onSelect = { [weak self] i in self?.showMode(automations: i == 1) }
+
         BudAgentManager.shared.observe { [weak self] id in
             guard let s = self else { return }
             s.resizeCanvas()
@@ -832,6 +855,18 @@ final class FlowPanelView: NSView {
         rebuildInspector()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Bascule entre le graphe des agents et les automatisations.
+    func showMode(automations on: Bool) {
+        modeBar.selected = on ? 1 : 0
+        automations.isHidden = !on
+        if on { automations.reload() }
+        // Le graphe, l'inspecteur et leurs cadres de verre cèdent la place.
+        for v in [canvasScroll, inspector] + glassCards + agentButtons { v.isHidden = on }
+        newAutomation.isHidden = !on
+        canvas.updateClock()
+        dropGlow.isHidden = true
+    }
 
     func refresh() {
         resizeCanvas()

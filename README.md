@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.24** | **Automatisations** dans le Flux : déclencheur → condition → action en nœuds reliés, modèles prêts à l'emploi, actions sensibles toujours soumises à l'ApprovalManager, historique des exécutions. |
 | **26.21 – 26.23** | Chat sans chevauchement et pilules d'action animées. **Personnalité** : BUD connaît son nom, apprend à vous connaître (local, effaçable), réagit aux mercis, varie ses réponses, suit le fil. **IA en renfort facultative** (Claude ou compatible OpenAI, dont Ollama en local), clé au trousseau, seulement pour les questions libres. |
 | **26.20** | **⌘C ⌘V ⌘X ⌘A ⌘Z partout** (menu Édition invisible + relais dans le notch). **Voix** : choix de la voix (premium / améliorée), débit et hauteur, aperçu ; Markdown et code nettoyés avant lecture, pauses naturelles, interruption au toucher ou à la frappe. |
 | **26.17 – 26.19** | **Voix** : BUD répond à voix haute (meilleure voix française installée ; texte seul, voix quand vous lui parlez, ou toujours), visage synchronisé écoute → réflexion → parole, micro barré proprement s'il est absent ou refusé. **Routeur d'intentions** par domaine (météo et prévisions, tâches, courrier, musique, maison, stockage, réglages, focus). Pilule *Actions rapides* et bouton *Terminal* dans le chat. |
