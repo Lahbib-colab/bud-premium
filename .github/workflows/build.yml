@@ -106,7 +106,7 @@ jobs:
     name: Publier la version
     needs: compile
     if: github.event_name != 'pull_request'
-    runs-on: macos-15
+    runs-on: macos-latest   # macos-15 manque souvent de machines disponibles
     timeout-minutes: 40
     permissions:
       contents: write
