@@ -5609,7 +5609,7 @@ final class AutomationEngine {
 
     private func tick() {
         let now = Date()
-        for r in rules where r.enabled && r.trigger.isTimed {
+        for r in rules where r.enabled && r.trigger.type.isTimed {
             // Ce qui était dû dans la dernière minute.
             if let due = nextFire(r, after: now.addingTimeInterval(-61)), due <= now.addingTimeInterval(1) {
                 fire(r.id, detail: r.trigger.summary)
