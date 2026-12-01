@@ -1296,6 +1296,13 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
 
     func focusInput() { window?.makeFirstResponder(input) }
 
+    /// Pré-remplit le champ (« Je m'appelle ») et y place le curseur, en fin.
+    func prefill(_ text: String) {
+        input.stringValue = text
+        window?.makeFirstResponder(input)
+        input.currentEditor()?.selectedRange = NSRange(location: (text as NSString).length, length: 0)
+    }
+
     @objc private func sendFromField() {
         let t = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }

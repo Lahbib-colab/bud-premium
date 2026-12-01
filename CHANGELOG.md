@@ -2,6 +2,20 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.27 — BUD dans la barre des menus
+
+**L'icône est BUD.** Son visage, dessiné à la taille de la barre des menus (cadre de 22 × 18 pt, jamais rogné, encoche ou pas), remplace le smiley générique. Un point d'état apparaît pendant l'**écoute** (rouge) et la **réflexion** (bleu), et une **pastille chiffrée** compte les demandes à valider. L'image ne se redessine qu'à un changement d'humeur ou d'état ; elle ne s'anime (6 images/s) que pendant l'écoute, la réflexion ou la parole.
+
+**Clic : un popover de verre sous l'icône**, placé par macOS sous l'item (y compris sur les écrans à encoche), refermé au premier clic ailleurs. **Clic droit ou ⌃-clic : le menu classique**, inchangé. Si l'icône est masquée par l'encoche, le tableau de bord s'ouvre à la place.
+
+**Le profil, complet et structuré**, dans ce popover :
+- **Identité** : visage de BUD (avec ses alertes), votre prénom, depuis quand vous vous connaissez, tutoiement.
+- **État** en pastilles qui vont à la ligne : voix, focus en cours (temps restant), demandes à valider, mails non lus, IA en renfort, notch ou pilule.
+- **Ce que BUD sait de vous** — vos mots, rien de deviné : ville, anniversaire, métier, goûts, préférés, proches, souvenirs (huit lignes au plus, les autres sur « que sais-tu de moi ? »). Vide : un bouton *Me présenter*.
+- **En ce moment** : météo, prochaine tâche, prochaine automatisation.
+- **Accès rapides** : Parler, Courrier, Tâches, Flux, Agents, Réglages ; *Tableau de bord* ; *Pilule flottante* / *Revenir au notch*.
+- La hauteur suit le contenu mesuré : aucun chevauchement, et un texte long passe à la ligne au lieu d'être coupé.
+
 ## 26.26 — La pastille Mini
 
 La pilule flottante peut se réduire encore : **une pastille ronde de 56 pt** qui ne garde que l'avatar animé de BUD.

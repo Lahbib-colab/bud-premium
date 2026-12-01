@@ -113,6 +113,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var monthRow: ToggleRow!
 
     private var statusItem: NSStatusItem!
+    /// BUD dans la barre des menus : l'icône vivante et son popover de profil.
+    private var menuBar: MenuBarController?
     /// La pilule flottante libre, créée à la première utilisation.
     private var pill: FloatingPillController?
     private var menuItems: [String: NSMenuItem] = [:]
@@ -515,6 +517,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     func mood(_ m: BudMood, _ seconds: TimeInterval = 3) {
         pill?.mood(m, seconds)
+        menuBar?.mood(m, seconds)
         avatar?.sprite.flash(m, for: seconds)
         chrome.sprite.flash(m, for: seconds)
         avatar?.needsDisplay = true
@@ -2242,6 +2245,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         chrome.alertCount = pendingAgents
         if sidebarItems.indices.contains(tabAgents) { sidebarItems[tabAgents].badgeCount = pendingAgents }
         chrome.needsDisplay = true
+        menuBar?.setBadge(pendingAgents)
     }
 
     // ═══════════ Capture ═══════════
@@ -2805,7 +2809,44 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         menu.addItem(.separator())
         add("keys", "⌘⌥B · ⌘⌥K · ⌘⌥M · ⌘⌥R · ⌘⌥D · ⌘⌥F", nil)
         add("quit", "Quitter BUD", #selector(quitApp))
-        statusItem.menu = menu
+        // Le clic gauche ouvre le popover de profil, le clic droit ce menu.
+        let mb = MenuBarController(item: statusItem, menu: menu)
+        var c = MenuBarContext()
+        c.focusLine = { [weak self] in
+            guard let s = self, s.phase != .idle, let end = s.phaseEnd else { return nil }
+            let r = max(0, Int(end.timeIntervalSinceNow))
+            return (s.phase == .focus ? "Focus " : "Pause ") + String(format: "%d:%02d", r / 60, r % 60)
+        }
+        c.unread = { [weak self] in self?.lastUnread ?? -1 }
+        c.pending = { [weak self] in self?.pendingAgents ?? 0 }
+        c.pillMode = { [weak self] in self?.state.pillMode ?? false }
+        c.togglePill = { [weak self] in self?.togglePillMode() }
+        c.openDashboard = { [weak self] key in
+            guard let s = self else { return }
+            s.openPanel()
+            switch key {
+            case "mail":      s.selectTab(s.tabMail)
+            case "reminders": s.selectTab(s.tabReminders)
+            case "flux":      s.selectTab(s.tabFlow)
+            case "agents":    s.selectTab(s.tabAgents)
+            case "settings":  s.selectTab(s.tabSettings)
+            default:          break
+            }
+        }
+        c.openChat = { [weak self] prompt in
+            guard let s = self else { return }
+            if s.state.pillMode {
+                let p = s.ensurePill()
+                p.expand()
+                if let t = prompt { p.field.stringValue = t; p.focusField() }
+            } else {
+                s.openPanel()
+                s.selectTab(s.tabChat)
+                if let t = prompt { s.chatPanel.prefill(t) }
+            }
+        }
+        mb.context = c
+        menuBar = mb
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -2813,11 +2854,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         menuItems["agents"]?.title = pendingAgents > 0 ? "Demandes des agents (\(pendingAgents))" : "Demandes des agents"
         menuItems["keys"]?.isEnabled = false
         menuItems["pill"]?.state = state.pillMode ? .on : .off
-        if let img = NSImage(systemSymbolName: pendingAgents > 0 ? "bell.badge.fill" : "face.smiling",
-                             accessibilityDescription: "BUD") {
-            img.isTemplate = true
-            statusItem.button?.image = img
-        }
+        menuBar?.setBadge(pendingAgents)
     }
 
     @objc private func openSettings() { openPanel(); selectTab(tabSettings) }
