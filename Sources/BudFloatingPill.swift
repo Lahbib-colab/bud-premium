@@ -417,6 +417,8 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
             label = ""
         } else if t.hasPrefix("$") {
             label = "Terminal"
+        } else if FileSearch.parse(t) != nil {
+            label = "Fichiers"
         } else if ChatPanelView.aiQuestion(t) != nil {
             label = BudAI.shared.settings.enabled ? "IA ✦" : "Discuter"
         } else if BudToolManager.shared.intent(for: t) != nil {

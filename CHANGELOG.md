@@ -2,6 +2,20 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.30 — Chercher des fichiers sur le Mac
+
+BUD trouve vos fichiers **par leur nom ou leur extension**, depuis le chat, la pilule ou la voix :
+
+- « cherche le fichier facture edf » · « où est mon dossier projets » · « cherche « devis 2026 » »
+- « trouve les .pdf de cette semaine » · « *.dmg » · « mes fichiers psd » · « les swift »
+- par famille : PDF, images / photos, vidéos, audio, Word, Excel / tableurs, présentations, archives, texte, installeurs
+- dans un dossier (« dans les téléchargements », « sur le bureau », « dans mes documents »…) ou « partout »
+- depuis : aujourd'hui, hier, cette semaine (ou « récents »), ce mois
+
+Le nom se cherche mot à mot, sans tenir compte des majuscules ni des accents. Le moteur est **Spotlight** (NSMetadataQuery) : l'index existe déjà, la recherche prend quelques millisecondes et ne lit aucun fichier. Si Spotlight ne rend rien (index désactivé ou en reconstruction), BUD parcourt lui-même Bureau, Documents et Téléchargements, hors du fil principal et borné. Bibliothèques, fichiers cachés et corbeille sont exclus.
+
+Les résultats arrivent dans une bulle — nom, dossier, taille, date, les plus récents d'abord — avec **Ouvrir** pour les trois premiers et **Montrer dans le Finder** pour tous. Rien ne s'ouvre sans un clic. En voix, BUD dit combien il en a trouvé et le plus récent. Dans la pilule, l'étiquette « ↵ Fichiers » annonce la recherche pendant la frappe. « Cherche … sur le web » reste une recherche web.
+
 ## 26.29 — Retour au comportement de la 26.27
 
 Les changements de la 26.28 (tableau de bord dans le popover de la barre des menus) sont retirés : BUD se comporte de nouveau exactement comme en 26.27. Le clic sur l'icône de la barre des menus ouvre le popover de profil ; le tableau de bord s'ouvre sous le notch, comme avant. Le numéro de version avance pour que la mise à jour intégrée propose ce retour.

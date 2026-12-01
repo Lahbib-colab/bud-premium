@@ -214,6 +214,7 @@ enum BudBrain {
             • « coupe la voix », « active la voix », « parle plus lentement »
             • « je m'appelle Lahbib », « tutoie-moi », « j'aime le jazz », « j'habite à Lyon »
             • « que sais-tu de moi ? », « oublie tout ce que tu sais de moi »
+            • « cherche le fichier devis », « trouve les .pdf de cette semaine », « *.dmg dans les téléchargements »
             • « demande à l'IA : … » ou « ? … » si l'IA en renfort est activée (Réglages → IA)
             Et le micro, à côté du champ : je transcris sur votre Mac, \
             sans envoyer votre voix nulle part, et je peux vous répondre à voix haute.
@@ -1220,6 +1221,75 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
     }
 
+    // ═══════════ Fichiers ═══════════
+
+    /// Cherche des fichiers par nom ou extension, et les montre dans une
+    /// bulle : la liste, « Ouvrir » pour les premiers, « Montrer dans le
+    /// Finder » pour tous. Rien ne s'ouvre sans un clic.
+    private func searchFiles(_ q: FileQuery, byVoice: Bool) {
+        guard !q.label.isEmpty else {
+            budSays("Quel fichier ? Donnez un nom, une extension ou un type : « cherche le fichier devis », "
+                    + "« trouve les .pdf de cette semaine », « mes photos d'hier ».")
+            return
+        }
+        var m = ChatMsg(fromBud: true, text: "Je cherche \(q.label)…", date: Date())
+        m.tool = ToolBubble(icon: "doc.text.magnifyingglass", tint: TH.accent, phase: .working)
+        let id = m.id
+        append(m)
+        if byVoice { VoiceLoop.shared.set(.thinking) }
+        onStatus?("Recherche de fichiers…")
+        let started = Date()
+        FileSearch.run(q) { [weak self] urls, note in
+            guard let s = self else { return }
+            let where_ = q.scopeLabel.isEmpty ? "" : " dans \(q.scopeLabel)"
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            guard !urls.isEmpty else {
+                s.update(id) {
+                    $0.text = "Aucun fichier \(q.label)\(where_).\nEssayez un mot plus court, sans l'extension, ou « partout »."
+                    $0.tool?.phase = .failed
+                }
+                s.onStatus?("Aucun fichier trouvé")
+                s.onMood?(.confused, 2.5)
+                s.speakIfVoiceTurn("Je n'ai trouvé aucun fichier \(q.label).")
+                return
+            }
+            let shown = Array(urls.prefix(8))
+            let n = urls.count
+            var text = "\(n >= 40 ? "Plus de 40" : String(n)) fichier\(n > 1 ? "s" : "") \(q.label)\(where_) — "
+                + "les plus récents d'abord :\n" + shown.map { FileSearch.describe($0) }.joined(separator: "\n")
+            if n > shown.count { text += "\n… et \(n - shown.count) autre\(n - shown.count > 1 ? "s" : "")" }
+            text += "\n— \(ms) ms" + (note.map { " · " + $0 } ?? "")
+            var acts: [ChatAction] = shown.prefix(3).map { u in
+                let name = u.deletingPathExtension().lastPathComponent
+                let short = name.count > 18 ? String(name.prefix(17)) + "…" : name
+                return ChatAction(title: "Ouvrir « \(short) »", icon: "arrow.up.forward.app") { NSWorkspace.shared.open(u) }
+            }
+            let all = Array(urls.prefix(20))
+            acts.append(ChatAction(title: "Montrer dans le Finder", icon: "folder") {
+                NSWorkspace.shared.activateFileViewerSelecting(all)
+            })
+            s.update(id) {
+                $0.text = text
+                $0.tool?.phase = .ok
+                $0.actions = acts
+            }
+            s.onStatus?("\(n) fichier\(n > 1 ? "s" : "") trouvé\(n > 1 ? "s" : "")")
+            s.onMood?(.happy, 1.5)
+            s.speakIfVoiceTurn("J'ai trouvé \(n >= 40 ? "plus de quarante" : String(n)) fichier\(n > 1 ? "s" : ""). "
+                               + "Le plus récent : \(shown[0].deletingPathExtension().lastPathComponent).")
+        }
+    }
+
+    /// Lit une phrase si le tour est vocal (ou si la voix est sur « toujours »).
+    private func speakIfVoiceTurn(_ text: String) {
+        if let until = speakUntil, until > Date(), VoiceSynthesizerManager.shared.mode != .off {
+            VoiceLoop.shared.confusedTone = false
+            VoiceSynthesizerManager.shared.speak(text)
+        } else {
+            VoiceLoop.shared.settle()
+        }
+    }
+
     // ═══════════ L'IA en renfort ═══════════
 
     /// « demande à l'IA : … », « /ia … », « ? … » → la question ; sinon nil.
@@ -1428,6 +1498,11 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
         append(ChatMsg(fromBud: false, text: text, date: Date()))
         // « Demande à l'IA … », « ? … » : droit au service d'IA, si activé.
+        // « cherche le fichier facture », « trouve les .pdf d'hier » : Spotlight.
+        if let q = FileSearch.parse(text) {
+            searchFiles(q, byVoice: byVoice)
+            return
+        }
         var text = text
         if let q = Self.aiQuestion(text) {
             if BudAI.shared.settings.enabled { askAI(q, byVoice: byVoice, explicit: true); return }
