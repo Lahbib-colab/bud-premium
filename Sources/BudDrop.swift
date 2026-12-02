@@ -24,11 +24,12 @@ import Cocoa
 // ═══════════════════════════════════════════════════════════
 
 enum DropAction: String, CaseIterable {
-    case sort, ocr, merge, compress, flow
+    case sort, analyze, ocr, merge, compress, flow
 
     var title: String {
         switch self {
         case .sort:     return "Ranger"
+        case .analyze:  return "Analyser"
         case .ocr:      return "Texte (OCR)"
         case .merge:    return "Fusionner"
         case .compress: return "Compresser"
@@ -39,6 +40,7 @@ enum DropAction: String, CaseIterable {
     var icon: String {
         switch self {
         case .sort:     return "folder.fill.badge.plus"
+        case .analyze:  return "doc.text.magnifyingglass"
         case .ocr:      return FileOp.ocr.icon
         case .merge:    return FileOp.merge.icon
         case .compress: return FileOp.compress.icon
@@ -49,6 +51,7 @@ enum DropAction: String, CaseIterable {
     var tint: NSColor {
         switch self {
         case .sort:     return NSColor(calibratedRed: 0.36, green: 0.82, blue: 0.62, alpha: 1)
+        case .analyze:  return NSColor(calibratedRed: 1.00, green: 0.78, blue: 0.30, alpha: 1)
         case .ocr:      return NSColor(calibratedRed: 0.42, green: 0.66, blue: 1.00, alpha: 1)
         case .merge:    return NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.30, alpha: 1)
         case .compress: return NSColor(calibratedRed: 0.74, green: 0.52, blue: 1.00, alpha: 1)
@@ -71,6 +74,8 @@ enum DropAction: String, CaseIterable {
         let pdfs = files.filter { FileToolkitAgent.pdfExt.contains($0.pathExtension.lowercased()) }
         switch self {
         case .sort:
+            return files.isEmpty ? "Aucun fichier" : nil
+        case .analyze:
             return files.isEmpty ? "Aucun fichier" : nil
         case .ocr, .compress, .flow:
             return usable.isEmpty ? "PDF ou images" : nil
@@ -107,14 +112,34 @@ func expandDropped(_ urls: [URL]) -> [URL] {
 /// pas le glisser elle-même : c'est la vue racine qui le reçoit, partout
 /// dans BUD, et qui lui demande quelle tuile est sous le pointeur.
 final class DropTargetsView: NSView {
-    var files: [URL] = [] { didSet { needsDisplay = true } }
-    var defaultAction: DropAction = .sort { didSet { needsDisplay = true } }
+    var files: [URL] = [] { didSet { canvas.needsDisplay = true } }
+    var defaultAction: DropAction = .sort { didSet { canvas.needsDisplay = true } }
     private(set) var hover: DropAction?
     private var rects: [(DropAction, NSRect)] = []
+
+    /// Un flou franc sur ce qui est dessous (le graphe du Flux, le chat…),
+    /// puis les tuiles, dessinées par-dessus : rien de l'interface ne doit
+    /// plus se lire à travers.
+    private let blur = NSVisualEffectView()
+    private let canvas = DropCanvas()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        blur.frame = bounds
+        blur.autoresizingMask = [.width, .height]
+        blur.blendingMode = .withinWindow
+        blur.material = .hudWindow
+        blur.state = .active
+        blur.appearance = NSAppearance(named: .darkAqua)
+        blur.wantsLayer = true
+        blur.layer?.cornerRadius = 26
+        blur.layer?.masksToBounds = true
+        addSubview(blur)
+        canvas.frame = bounds
+        canvas.autoresizingMask = [.width, .height]
+        canvas.owner = self
+        addSubview(canvas)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -152,14 +177,14 @@ final class DropTargetsView: NSView {
 
     func track(_ p: NSPoint) {
         let a = action(at: p)
-        if a != hover { hover = a; needsDisplay = true }
+        if a != hover { hover = a; canvas.needsDisplay = true }
     }
 
-    override func draw(_ dirty: NSRect) {
+    fileprivate func paint() {
         layoutTiles()
         let b = bounds
-        // Un voile sur ce qui est dessous : on comprend qu'on vise BUD.
-        NSColor(calibratedWhite: 0.03, alpha: compact ? 0.80 : 0.72).setFill()
+        // Un voile sombre par-dessus le flou : contraste franc pour le texte.
+        NSColor(calibratedWhite: 0.02, alpha: compact ? 0.78 : 0.70).setFill()
         notchShape(b, radius: compact ? 26 : 30).fill()
 
         let n = files.count
@@ -173,10 +198,13 @@ final class DropTargetsView: NSView {
             let reason = a.unavailable(for: files)
             let on = hover == a
             let p = NSBezierPath(roundedRect: r, xRadius: 16, yRadius: 16)
+            // Un fond opaque d'abord : la tuile ne laisse rien transparaître.
+            NSColor(calibratedWhite: 0.11, alpha: 0.96).setFill()
+            p.fill()
             if reason != nil {
-                NSColor(white: 1, alpha: 0.04).setFill()
+                NSColor(white: 1, alpha: 0.03).setFill()
             } else {
-                a.tint.withAlphaComponent(on ? 0.42 : 0.16).setFill()
+                a.tint.withAlphaComponent(on ? 0.40 : 0.14).setFill()
             }
             p.fill()
             (on ? a.tint : NSColor(white: 1, alpha: reason == nil ? 0.16 : 0.08)).setStroke()
@@ -192,7 +220,7 @@ final class DropTargetsView: NSView {
                        weight: .semibold, color: .white, alpha: alpha)
             drawString(a.title, in: NSRect(x: r.minX + 4, y: disc.minY - (compact ? 20 : 26), width: r.width - 8, height: 15),
                        size: compact ? 10.5 : 12.5, weight: .bold, color: NSColor(white: 1, alpha: alpha), align: .center)
-            let sub = reason ?? (a == defaultAction ? "★ par défaut" : "")
+            let sub = reason ?? (a == defaultAction ? "★ par défaut" : (a == .analyze ? "Provenance, usage" : ""))
             if !sub.isEmpty {
                 drawString(sub, in: NSRect(x: r.minX + 4, y: r.minY + (compact ? 6 : 12), width: r.width - 8, height: 13),
                            size: compact ? 9 : 10.5, weight: .semibold,
@@ -200,4 +228,11 @@ final class DropTargetsView: NSView {
             }
         }
     }
+}
+
+/// La surface où les tuiles sont dessinées, au-dessus du flou.
+private final class DropCanvas: NSView {
+    weak var owner: DropTargetsView?
+    override func hitTest(_ p: NSPoint) -> NSView? { nil }
+    override func draw(_ dirty: NSRect) { owner?.paint() }
 }

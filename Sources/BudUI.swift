@@ -1037,11 +1037,8 @@ final class NotchChrome: NSView {
             p.setLineDash([7, 5], count: 2, phase: dash)
             TH.accent.withAlphaComponent(0.85).setStroke()
             p.stroke()
-            drawSymbol("tray.and.arrow.down.fill", center: NSPoint(x: b.midX, y: b.midY + 18),
-                       size: 26, weight: .semibold, color: TH.accent)
-            drawString("Déposez vos fichiers, je les range",
-                       in: NSRect(x: 0, y: b.midY - 24, width: b.width, height: 20),
-                       size: 13, weight: .semibold, color: TH.text, align: .center)
+            // Le texte et les tuiles sont portés par la vue des actions de
+            // dépôt, par-dessus : ici, seul le cadre pointillé.
             return
         }
 

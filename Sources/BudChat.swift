@@ -1264,6 +1264,9 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
                 let short = name.count > 18 ? String(name.prefix(17)) + "…" : name
                 return ChatAction(title: "Ouvrir « \(short) »", icon: "arrow.up.forward.app") { NSWorkspace.shared.open(u) }
             }
+            let first = shown[0]
+            acts.insert(ChatAction(title: "Analyser « \(String(first.deletingPathExtension().lastPathComponent.prefix(14))) »",
+                                   icon: "doc.text.magnifyingglass") { [weak s] in s?.analyzeFile(first) }, at: 1)
             let all = Array(urls.prefix(20))
             acts.append(ChatAction(title: "Montrer dans le Finder", icon: "folder") {
                 NSWorkspace.shared.activateFileViewerSelecting(all)
@@ -1277,6 +1280,126 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             s.onMood?(.happy, 1.5)
             s.speakIfVoiceTurn("J'ai trouvé \(n >= 40 ? "plus de quarante" : String(n)) fichier\(n > 1 ? "s" : ""). "
                                + "Le plus récent : \(shown[0].deletingPathExtension().lastPathComponent).")
+        }
+    }
+
+    // ── Analyse de document : d'où il vient, à quoi il sert ──
+
+    /// « analyse le fichier devis », « d'où vient facture.pdf »,
+    /// « à quoi sert ce document X » → le nom cherché.
+    static func analyzeTarget(_ raw: String) -> String? {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let n = BudToolManager.normalize(t)
+        let heads = ["analyse le fichier ", "analyse le document ", "analyser le fichier ", "analyser le document ",
+                     "analyse le ", "analyse la ", "analyse ", "analyser ",
+                     "d ou vient le fichier ", "d ou vient le document ", "d ou vient ", "d ou provient le fichier ",
+                     "d ou provient le document ", "d ou provient ", "provenance du fichier ", "provenance de ",
+                     "a quoi sert le fichier ", "a quoi sert le document ", "a quoi sert ", "a quoi servent ",
+                     "c est quoi le fichier ", "c est quoi le document "]
+        guard let h = heads.first(where: { n.hasPrefix($0) }) else { return nil }
+        // Le nom tel qu'écrit (avec son extension) : on retire autant de mots que la tête.
+        let words = t.split(whereSeparator: { $0 == " " || $0 == "'" || $0 == "’" })
+        let drop = h.split(separator: " ").count
+        var rest = words.dropFirst(drop).joined(separator: " ")
+        for w in ["ce fichier ", "ce document ", "le fichier ", "le document ", "fichier ", "document "]
+            where rest.lowercased().hasPrefix(w) { rest = String(rest.dropFirst(w.count)) }
+        rest = rest.trimmingCharacters(in: CharacterSet(charactersIn: " «»\"'?!.:"))
+        // « analyse mes dépenses » n'est pas un fichier : il faut un nom de fichier plausible.
+        guard !rest.isEmpty else { return "" }
+        // « à quoi sert BUD ? », « analyse mon stockage » : pas un fichier.
+        let named = h.contains("fichier") || h.contains("document")
+            || n.contains(" ce fichier ") || n.contains(" ce document ")
+        let fileLike = rest.range(of: "\\.[A-Za-z0-9]{1,5}$", options: .regularExpression) != nil || rest.contains("/")
+        if !named && !fileLike { return nil }
+        return rest
+    }
+
+    private func analyzeRequest(_ target: String, byVoice: Bool) {
+        guard !target.isEmpty else {
+            budSays("Quel fichier ? « analyse le fichier devis », « d'où vient facture.pdf », "
+                    + "ou déposez-le sur l'encoche et choisissez « Analyser ».")
+            return
+        }
+        // Un chemin donné tel quel.
+        let expanded = (target as NSString).expandingTildeInPath
+        if expanded.hasPrefix("/"), FileManager.default.fileExists(atPath: expanded) {
+            analyzeFile(URL(fileURLWithPath: expanded), byVoice: byVoice)
+            return
+        }
+        guard let q = FileSearch.parse("cherche le fichier " + target) else {
+            budSays("Je ne trouve pas de nom de fichier dans « \(target) ».")
+            return
+        }
+        var m = ChatMsg(fromBud: true, text: "Je cherche « \(target) » pour l'analyser…", date: Date())
+        m.tool = ToolBubble(icon: "doc.text.magnifyingglass", tint: TH.accent, phase: .working)
+        let id = m.id
+        append(m)
+        if byVoice { VoiceLoop.shared.set(.thinking) }
+        FileSearch.run(q, limit: 6) { [weak self] urls, _ in
+            guard let s = self else { return }
+            guard let u = urls.first else {
+                s.update(id) {
+                    $0.text = "Aucun fichier « \(target) » trouvé. Essayez un mot du nom, ou déposez le fichier sur l'encoche → « Analyser »."
+                    $0.tool?.phase = .failed
+                }
+                s.onMood?(.confused, 2.5)
+                s.speakIfVoiceTurn("Je n'ai pas trouvé ce fichier.")
+                return
+            }
+            s.update(id) {
+                $0.text = urls.count > 1
+                    ? "\(urls.count) fichiers correspondent ; j'analyse le plus récent : \(u.lastPathComponent)."
+                    : "Trouvé : \(u.lastPathComponent)."
+                $0.tool?.phase = .ok
+                $0.actions = urls.dropFirst().prefix(3).map { o in
+                    ChatAction(title: "Analyser « \(String(o.deletingPathExtension().lastPathComponent.prefix(14))) »",
+                               icon: "doc.text.magnifyingglass") { [weak s] in s?.analyzeFile(o) }
+                }
+            }
+            s.analyzeFile(u, byVoice: byVoice)
+        }
+    }
+
+    /// Analyse un fichier et montre le rapport : à quoi il sert, d'où il
+    /// vient, les points d'attention. Tout est lu sur le Mac ; le texte
+    /// ne part vers l'IA que sur un clic « Résumer avec l'IA ».
+    func analyzeFile(_ url: URL, byVoice: Bool = false) {
+        var m = ChatMsg(fromBud: true, text: "J'analyse \(url.lastPathComponent)…", date: Date())
+        m.tool = ToolBubble(icon: "doc.text.magnifyingglass", tint: NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.30, alpha: 1),
+                            phase: .working)
+        let id = m.id
+        append(m)
+        if byVoice { VoiceLoop.shared.set(.thinking) }
+        onMood?(.thinking, 20)
+        onStatus?("Analyse de \(url.lastPathComponent)…")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            update(id) { $0.text = "Le fichier n'existe plus : \(url.path)"; $0.tool?.phase = .failed }
+            return
+        }
+        DocAnalyzer.analyze(url) { [weak self] r in
+            guard let s = self else { return }
+            var acts = [
+                ChatAction(title: "Ouvrir", icon: "arrow.up.forward.app") { NSWorkspace.shared.open(url) },
+                ChatAction(title: "Montrer dans le Finder", icon: "folder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            ]
+            if BudAI.shared.ready && !r.text.isEmpty {
+                let excerpt = String(r.text.prefix(6000))
+                acts.append(ChatAction(title: "Résumer avec l'IA ✦", icon: "sparkles") { [weak s] in
+                    s?.askAI("Voici le texte d'un document nommé « \(url.lastPathComponent) ». "
+                             + "En français et en 5 lignes maximum : de quoi s'agit-il, qui l'a émis, à quoi il sert, "
+                             + "et ce que je dois en faire. Ne recopie aucun numéro de compte ni d'identité.\n\n" + excerpt,
+                             byVoice: false, explicit: true)
+                })
+            }
+            s.update(id) {
+                $0.text = r.summary
+                $0.tool?.phase = .ok
+                $0.actions = acts
+            }
+            s.onStatus?("\(url.lastPathComponent) : \(r.purpose)")
+            s.onMood?(r.flags.isEmpty ? .happy : .confused, 2)
+            let from = r.origin.first.map { " " + $0 + "." } ?? ""
+            s.speakIfVoiceTurn("C'est \(r.purpose.lowercased()).\(from)")
         }
     }
 
@@ -1499,6 +1622,10 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         append(ChatMsg(fromBud: false, text: text, date: Date()))
         // « Demande à l'IA … », « ? … » : droit au service d'IA, si activé.
         // « cherche le fichier facture », « trouve les .pdf d'hier » : Spotlight.
+        if let target = Self.analyzeTarget(text) {
+            analyzeRequest(target, byVoice: byVoice)
+            return
+        }
         if let q = FileSearch.parse(text) {
             searchFiles(q, byVoice: byVoice)
             return

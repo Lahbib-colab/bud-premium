@@ -2,6 +2,18 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.32 — Analyse de documents · zone de dépôt lisible
+
+**Analyser un fichier : d'où il vient, à quoi il sert.**
+- Déposez un fichier sur l'encoche → nouvelle tuile **Analyser** (jusqu'à 3 fichiers), ou demandez dans le chat : « analyse le fichier devis », « d'où vient facture.pdf », « à quoi sert ce document contrat ». Un bouton *Analyser* apparaît aussi sous les résultats de recherche.
+- **À quoi il sert** : le texte est lu (PDF, Word, RTF, HTML, texte ; OCR de Vision pour un PDF scanné ou une image) et classé : facture, devis, relevé bancaire, bulletin de paie, document fiscal, contrat, attestation, document médical, billet/réservation, commande, CV, courrier, notice, certificat d'étalonnage, ticket… avec les indices trouvés et ce qu'on en fait. Sinon, son type (photo, capture, installeur, archive…).
+- **Champs clés** : en-tête/émetteur, montant (total, net à payer), numéro, date, échéance.
+- **D'où il vient** : site de téléchargement et page d'origine, expéditeur d'une pièce jointe Mail, application qui l'a fait entrer et quand (quarantaine), application qui l'a produit, auteur, appareil photo, indices du chemin (Mail, Messages, WhatsApp, AirDrop, scanner, capture d'écran), dates.
+- **Points d'attention** : IBAN ou numéro de sécurité sociale détecté (jamais recopié), exécutable venu d'Internet, téléchargement non chiffré.
+- Tout est analysé sur le Mac. Le texte n'est envoyé à l'IA que sur un clic *Résumer avec l'IA ✦* (si elle est activée).
+
+**Zone de dépôt lisible** : les tuiles ont désormais un fond opaque sur un flou sombre ; le contenu de la fenêtre ne transparaît plus, et le texte d'arrière-plan « Déposez vos fichiers » ne se superpose plus aux tuiles.
+
 ## 26.31 — Recherche de fichiers : corrigée
 
 **Le problème** : la recherche passait par `NSMetadataQuery`, dont la collecte pouvait ne jamais se terminer ; la bulle tournait sans fin et rien ne s'affichait. Le parcours de secours, lui, pouvait aussi s'éterniser sur de gros dossiers.
