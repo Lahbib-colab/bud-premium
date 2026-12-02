@@ -2351,7 +2351,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             if files.count > picked.count {
                 chatPanel.announce("J'analyse les 3 premiers fichiers sur \(files.count) ; déposez les autres ensuite.")
             }
-            BudAgentManager.shared.onExpression?(.thinking, 2)
+            BudAgentManager.shared.onExpression?(.happy, 2)
         case .ocr, .merge, .compress:
             let fk = FileToolkitAgent.shared
             guard fk.accept(files: files), let op = action.fileOp else {
