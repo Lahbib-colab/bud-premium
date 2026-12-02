@@ -87,9 +87,13 @@ let w2: Result<Void, HAPError> = wait("volet") { session.write([(shade.aid, tgt.
 check((try? w2.get()) != nil, "volet à 40 %")
 check(evSem.wait(timeout: .now() + 15) == .success && evValue == 40, "notification EVENT reçue : position \(evValue.map(String.init) ?? "—")")
 
-let w3: Result<Void, HAPError> = wait("lecture seule") { session.write([(shade.aid, cur.iid, 10)], $0) }
-if case .failure(let e) = w3 { print("  refus attendu : \(e.message)") }
-check((try? w3.get()) == nil, "écriture d'une valeur en lecture seule refusée")
+// HAP-python accepte l'écriture d'une valeur « pr/ev » (il ne contrôle pas les
+// permissions) : le résultat est affiché, sans conclure.
+let w3: Result<Void, HAPError> = wait("lecture seule") { session.write([(shade.aid, cur.iid, 40)], $0) }
+switch w3 {
+case .failure(let e): print("· écriture en lecture seule : refusée — \(e.message)")
+case .success: print("· écriture en lecture seule : acceptée par HAP-python (il ne vérifie pas les permissions)")
+}
 
 // Une seconde session : nouvelle connexion, nouveau Pair-Verify.
 let s2 = HAPSession(endpoint: endpoint, keys: keys, callbackQueue: callbacks)
