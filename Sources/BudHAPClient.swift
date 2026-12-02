@@ -751,5 +751,29 @@ final class HAPSession {
         }
     }
 
+    /// Retire l'appairage de BUD sur l'accessoire (POST /pairings,
+    /// RemovePairing) : il redevient libre pour Apple Maison ou un autre.
+    func removePairing(_ done: @escaping (Result<Void, HAPError>) -> Void) {
+        ensure { r in
+            guard case .success(let c) = r else { if case .failure(let e) = r { self.deliver(Result<Void, HAPError>.failure(e), done) }; return }
+            let body = TLV8.encode([(TLV8.state, [1]), (TLV8.method, [4]),
+                                    (TLV8.identifier, Array(self.keys.controllerID.utf8))])
+            c.request("POST", "/pairings", body: body, type: HAPPairing.tlvType) { r in
+                switch r {
+                case .failure(let e): self.deliver(.failure(e), done)
+                case .success(let resp):
+                    let t = TLV8.decode(resp.body)
+                    if let e = t[TLV8.error]?.first {
+                        self.deliver(.failure(HAPPairing.tlvError(e, verify: true)), done)
+                    } else if resp.status != 200 {
+                        self.deliver(.failure(HAPError("retrait refusé (HTTP \(resp.status))")), done)
+                    } else {
+                        self.deliver(.success(()), done)
+                    }
+                }
+            }
+        }
+    }
+
     func close() { q.async { self.conn?.close(); self.conn = nil } }
 }

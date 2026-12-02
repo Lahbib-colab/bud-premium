@@ -349,7 +349,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>BUD transforme votre parole en texte sur l'appareil. Si ce Mac ne sait pas le faire hors ligne, BUD refuse la dictée plutôt que d'envoyer votre voix sur le réseau.</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>BUD cherche votre box Somfy TaHoma sur le réseau local pour piloter les volets sans passer par Internet.</string>
+  <string>BUD cherche vos accessoires HomeKit, Matter et votre box Somfy TaHoma sur le réseau local, pour les piloter directement, sans passer par Internet.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
@@ -359,6 +359,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <array>
     <string>_kizboxdev._tcp</string>
     <string>_hap._tcp</string>
+    <string>_matter._tcp</string>
   </array>
 </dict>
 </plist>

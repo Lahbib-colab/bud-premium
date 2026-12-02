@@ -2,6 +2,22 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.33 — Maison : HomeKit en local, sans cloud ni clés de développeur
+
+**HomeKit direct, par le code à 8 chiffres.** BUD devient lui-même un contrôleur HomeKit :
+- **Détection** : « Détecter sur le réseau » liste les accessoires HomeKit (`_hap._tcp`), Matter (`_matter._tcp`) et TaHoma, avec adresse, port et état d'appairage (« prêt à appairer » ou « déjà appairé »).
+- **Appairage** : « Utiliser » ouvre la connexion locale HomeKit par défaut ; le code se met en forme `123-45-678` pendant la frappe. Le protocole HAP est implémenté dans BUD : Pair-Setup (SRP-6a 3072 bits, SHA-512, Ed25519, ChaCha20-Poly1305), puis Pair-Verify (X25519) à chaque connexion. Les clés longues sont rangées au trousseau (Mac déverrouillé, cet appareil seulement) ; les clés de session ne sont jamais écrites.
+- **Pilotage** : lecture et écriture des caractéristiques (`/characteristics`), notifications en direct (`EVENT`), image d'une caméra (`/resource`). Les erreurs de l'appareil sont dites telles quelles (« l'appareil ne répond pas », « valeur refusée »…).
+- **Déjà dans Apple Maison ?** HomeKit n'accepte qu'un contrôleur principal : BUD l'explique et propose de piloter l'appareil via Apple Maison, ou de le libérer.
+- **Retirer** un pont HomeKit retire aussi l'appairage sur l'appareil, qui redevient libre.
+- Les identifiants cloud (TaHoma, Aqara, Netatmo, G3) passent dans **« Mode avancé / Cloud »**.
+
+**Apple Maison, par Raccourcis.** macOS n'ouvre pas HomeKit aux apps AppKit : « Synchroniser avec Apple Maison » lit le dossier **« BUD Maison »** de l'app Raccourcis. « Salon · Allumer / Éteindre » devient un interrupteur, « Volets · Ouvrir / Fermer » un volet, « Salon · État » donne l'état réel, un autre nom devient une scène. Un assistant en deux étapes aide à créer le dossier et les raccourcis.
+
+**Onglet Homekits** : une grille de cartes en verre sombre (HomeKit local et Apple Maison), avec icône, badge **HAP Local** ou **Apple Maison**, état en direct (en ligne, température, ouvert/fermé, allumé/éteint) et commande en un clic (interrupteur, volet, consigne, scène, aperçu caméra). L'ancien plan vu de dessus devient l'onglet **Plan**.
+
+**Vérifié pour de vrai** : à chaque compilation, la CI appaire le client HomeKit de BUD à un accessoire **HAP-python** (implémentation indépendante) : code, vérification, lecture, écriture, notification, refus d'une valeur en lecture seule, refus d'un second appairage, refus de clés falsifiées, retrait puis ré-appairage.
+
 ## 26.32 — Analyse de documents · zone de dépôt lisible
 
 **Analyser un fichier : d'où il vient, à quoi il sert.**

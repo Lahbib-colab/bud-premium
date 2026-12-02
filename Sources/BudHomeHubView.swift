@@ -1,4 +1,5 @@
 import Cocoa
+import Network
 
 // ═══════════════════════════════════════════════════════════
 //  Le panneau Maison
@@ -191,11 +192,13 @@ final class ThermostatTile: HomeTileBase {
         modes.frame = NSRect(x: 90, y: 22, width: frame.width - 102, height: 26)
         modes.controlSize = .small
         modes.font = NSFont.systemFont(ofSize: 11)
-        for m in ["schedule", "away", "hg"] {
+        // HomeKit : arrêt, chauffage, auto ; Netatmo : planning, absent, hors-gel.
+        let list = device.native["hapModes"] == "1" ? ["off", "heat", "auto"] : ["schedule", "away", "hg"]
+        for m in list {
             modes.addItem(withTitle: NetatmoHeatingProvider.modeLabel(m))
             modes.lastItem?.representedObject = m
         }
-        if let cur = device.mode, let i = ["schedule", "away", "hg"].firstIndex(of: cur) { modes.selectItem(at: i) }
+        if let cur = device.mode, let i = list.firstIndex(of: cur) { modes.selectItem(at: i) }
         modes.target = self
         modes.action = #selector(modeChanged)
         addSubview(modes)
@@ -258,6 +261,20 @@ final class CameraTile: HomeTileBase {
     private var g3: AqaraG3Provider? { SmartHomeHub.shared.provider(device.bridgeID) as? AqaraG3Provider }
 
     func snapshot() {
+        if let h = SmartHomeHub.shared.provider(device.bridgeID) as? HAPLocalProvider, let aid = Int(device.native["aid"] ?? "") {
+            busy = true
+            h.snapshot(aid: aid) { [weak self] r in
+                DispatchQueue.main.async {
+                    guard let s = self else { return }
+                    s.busy = false
+                    switch r {
+                    case .success(let img): s.image = img; s.note = (true, "image HomeKit")
+                    case .failure(let e): s.note = (false, e.message)
+                    }
+                }
+            }
+            return
+        }
         guard let p = g3 else { note = (false, "caméra Aqara sans flux RTSP configuré"); return }
         busy = true
         SmartHomeHub.shared.onMood?(.working, 15)
@@ -350,8 +367,12 @@ final class SensorTile: HomeTileBase {
 //  La feuille « Ajouter un pont »
 // ─────────────────────────────────────────────────────────
 
-final class BridgeSheet: NSView {
-    private var kind: BridgeKind
+final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
+    /// HomeKit direct (par défaut), Apple Maison, ou les ponts cloud.
+    enum Mode { case hap, apple, cloud }
+
+    private var mode: Mode
+    private var kind: BridgeKind            // le pont cloud choisi (mode avancé)
     private var existing: BridgeConfig?
     private let card = NSView()
     private var fields: [String: NSTextField] = [:]
@@ -363,10 +384,22 @@ final class BridgeSheet: NSView {
     private var found: [HomeAnnounce] = []
     private var foundPanel: NSView?
     private var scanning = false
+    /// L'accessoire HomeKit choisi dans la détection.
+    private var target: HomeAnnounce?
+    private var pinField: NSTextField?
+    private var pairButton: GlassButton?
+    private var pairing = false
+    private var pairedHelp = false
 
-    init(frame: NSRect, editing: BridgeConfig? = nil) {
+    init(frame: NSRect, editing: BridgeConfig? = nil, mode start: Mode? = nil) {
         existing = editing
-        kind = editing?.kind ?? .tahoma
+        switch editing?.kind {
+        case .hap?: mode = .hap
+        case .appleHome?: mode = .apple
+        case .some: mode = .cloud
+        case nil: mode = start ?? .hap
+        }
+        kind = (editing.map { BridgeKind.cloudKinds.contains($0.kind) ? $0.kind : .tahoma }) ?? .tahoma
         bid = editing?.id ?? UUID().uuidString
         super.init(frame: frame)
         wantsLayer = true
@@ -381,10 +414,15 @@ final class BridgeSheet: NSView {
     }
 
     private func build() {
+        let keep = (status.stringValue, status.textColor)
+        let pinKeep = pinField?.stringValue ?? ""
         subviews.forEach { $0.removeFromSuperview() }
         card.subviews.forEach { $0.removeFromSuperview() }
         fields = [:]
-        let W: CGFloat = min(520, bounds.width - 30), H: CGFloat = min(470, bounds.height - 30)
+        pinField = nil
+        pairButton = nil
+        regionPop = nil
+        let W: CGFloat = min(540, bounds.width - 30), H: CGFloat = min(500, bounds.height - 30)
         card.frame = NSRect(x: (bounds.width - W) / 2, y: (bounds.height - H) / 2, width: W, height: H)
         card.wantsLayer = true
         card.layer?.cornerRadius = 20
@@ -394,30 +432,34 @@ final class BridgeSheet: NSView {
         addSubview(card)
 
         card.addSubview(mkLabel(existing == nil ? "Ajouter un pont" : "Modifier « \(existing!.name) »",
-                                NSRect(x: 20, y: H - 40, width: W - 40, height: 22), 16, .bold))
-        // Le type, en segments, seulement à la création.
+                                NSRect(x: 20, y: H - 40, width: W - 240, height: 22), 16, .bold))
         if existing == nil {
+            let modes: [Mode] = [.hap, .apple, .cloud]
             let seg = SegmentedBar(frame: NSRect(x: 20, y: H - 84, width: W - 40, height: 34),
-                                   items: BridgeKind.allCases.map { SegmentedBar.Item(title: $0.title, icon: $0.safeIcon) },
-                                   selected: BridgeKind.allCases.firstIndex(of: kind) ?? 0)
-            seg.onSelect = { [weak self] i in self?.kind = BridgeKind.allCases[i]; self?.build() }
+                                   items: [.init(title: "HomeKit local · code", icon: "house.fill"),
+                                           .init(title: "Apple Maison", icon: "square.stack.3d.up.fill"),
+                                           .init(title: "Avancé · Cloud", icon: "cloud.fill")],
+                                   selected: modes.firstIndex(of: mode) ?? 0)
+            seg.onSelect = { [weak self] i in self?.mode = modes[i]; self?.build() }
             card.addSubview(seg)
             let detect = GlassButton(frame: NSRect(x: W - 210, y: H - 44, width: 190, height: 28),
                                      title: scanning ? "Recherche…" : "Détecter sur le réseau",
                                      icon: "dot.radiowaves.left.and.right", compact: true)
-            detect.toolTip = "Écoute les annonces HomeKit (_hap._tcp) et TaHoma du réseau local, pour proposer le bon pont."
+            detect.toolTip = "Écoute les annonces HomeKit (_hap._tcp), Matter et TaHoma du réseau local."
             detect.enabledFlag = !scanning
             detect.onClick = { [weak self] _ in self?.detect() }
             card.addSubview(detect)
         }
-        var y = H - 112
-        func note(_ t: String) {
-            let l = mkLabel(t, NSRect(x: 20, y: y - 30, width: W - 40, height: 34), 10.5, .medium, alpha: 0.6)
-            l.cell?.wraps = true
-            l.cell?.usesSingleLineMode = false
-            l.maximumNumberOfLines = 3
+        var y = existing == nil ? H - 108 : H - 64
+        func note(_ t: String, lines: Int = 3) {
+            let h = CGFloat(lines) * 13 + 4
+            let l = NSTextField(wrappingLabelWithString: t)
+            l.frame = NSRect(x: 20, y: y - h, width: W - 40, height: h)
+            l.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+            l.textColor = TH.dim(0.6)
+            l.maximumNumberOfLines = lines
             card.addSubview(l)
-            y -= 40
+            y -= h + 8
         }
         func field(_ key: String, _ label: String, secure: Bool = false, value: String = "", placeholder: String = "") {
             card.addSubview(mkLabel(label, NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
@@ -434,83 +476,239 @@ final class BridgeSheet: NSView {
         let p = existing?.params ?? [:]
         let hasSecret = !KeychainHelper.secrets(bid).isEmpty
         let kept = hasSecret ? "•••• enregistré — laisser vide pour garder" : ""
-        field("name", "Nom", value: existing?.name ?? kind.title)
+        var bottomSave = false
 
-        switch kind {
-        case .tahoma:
-            note("Activez le mode développeur dans l'app TaHoma (Paramètres → touchez le PIN 7 fois), générez un jeton, puis collez-le ici. Les volets se pilotent ensuite en local, sans Internet.")
-            field("pin", "Code PIN de la box", value: p["pin"] ?? "", placeholder: "1234-5678-9012")
-            field("host", "Adresse (facultatif)", value: p["host"] ?? "", placeholder: "gateway-…local ou 192.168.1.x")
-            field("token", "Jeton local", secure: true, placeholder: kept)
-            let scan = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 200, height: 28),
-                                   title: "Rechercher sur le réseau", icon: "dot.radiowaves.left.and.right", compact: true)
-            scan.onClick = { [weak self] _ in self?.scanTaHoma() }
-            card.addSubview(scan)
-            y -= 36
-        case .aqara:
-            note("Créez un projet sur developer.aqara.com pour obtenir Appid, Keyid et AppKey. Un hub chinois répond sur open-cn : choisissez bien la région.")
-            card.addSubview(mkLabel("Région", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
-            let pop = NSPopUpButton(frame: NSRect(x: 168, y: y - 24, width: W - 188, height: 26), pullsDown: false)
-            for r in AqaraProvider.regions { pop.addItem(withTitle: r.label); pop.lastItem?.representedObject = r.code }
-            if let i = AqaraProvider.regions.firstIndex(where: { $0.code == (p["region"] ?? "cn") }) { pop.selectItem(at: i) }
-            card.addSubview(pop)
-            regionPop = pop
-            y -= 32
-            field("appId", "Appid", value: p["appId"] ?? "")
-            field("keyId", "Keyid", value: p["keyId"] ?? "")
-            field("appKey", "AppKey", secure: true, placeholder: kept)
-            field("account", "Compte Aqara", value: p["account"] ?? "", placeholder: "e-mail ou téléphone")
-            field("code", "Code reçu", placeholder: "après « Envoyer le code »")
-            let send = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 150, height: 28), title: "Envoyer le code", icon: "envelope.fill", compact: true)
-            send.onClick = { [weak self] _ in self?.aqaraCode() }
-            let ok = GlassButton(frame: NSRect(x: 326, y: y - 26, width: 150, height: 28), title: "Valider le code", icon: "checkmark", compact: true)
-            ok.onClick = { [weak self] _ in self?.aqaraConfirm() }
-            card.addSubview(send)
-            card.addSubview(ok)
-            y -= 36
-        case .aqaraG3:
-            note("Dans Aqara Home : caméra G3 → Paramètres → RTSP LAN, activez-le et copiez l'adresse rtsp://… L'aperçu utilise ffmpeg et VLC ou IINA s'ils sont installés : macOS ne lit pas le RTSP seul.")
-            field("rtsp", "Adresse RTSP", secure: true, placeholder: kept.isEmpty ? "rtsp://utilisateur:motdepasse@192.168.1.x:8554/360p" : kept)
-            field("room", "Pièce", value: p["room"] ?? "")
-            let test = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 140, height: 28), title: "Tester", icon: "network", compact: true)
-            test.onClick = { [weak self] _ in self?.testG3() }
-            card.addSubview(test)
-            y -= 36
-        case .netatmo:
-            note("Créez une application sur dev.netatmo.com et déclarez l'adresse de retour ci-dessous. La connexion se fait dans une fenêtre Netatmo : BUD ne voit pas votre mot de passe.")
-            field("clientId", "Client ID", value: p["clientId"] ?? "")
-            field("clientSecret", "Client secret", secure: true, placeholder: kept)
-            field("redirect", "Adresse de retour", value: p["redirect"] ?? NetatmoHeatingProvider.defaultRedirect)
-            let go = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 210, height: 28), title: "Se connecter à Netatmo", icon: "person.badge.key.fill", compact: true)
-            go.onClick = { [weak self] _ in self?.netatmoConnect() }
+        switch mode {
+        // ── HomeKit direct ──
+        case .hap:
+            note("Le code d'installation HomeKit — 8 chiffres, au format 123-45-678 — est imprimé sur l'appareil, "
+                 + "sa notice ou sa boîte. BUD s'appaire directement, sur votre réseau local : ni cloud, ni compte développeur. "
+                 + "Ses clés restent dans le trousseau de ce Mac.")
+            card.addSubview(mkLabel("Accessoire", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+            var what = "Aucun — touchez « Détecter sur le réseau »"
+            if let t = target {
+                what = [t.name, t.categoryLabel, t.host.map { $0 + (t.port.map { ":\($0)" } ?? "") } ?? ""]
+                    .filter { !$0.isEmpty }.joined(separator: " · ")
+            } else if let e = existing {
+                what = [p["service"] ?? e.name, p["host"].map { $0 + (p["port"].map { ":\($0)" } ?? "") } ?? "",
+                        p["accessoryID"].map { "id \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+            }
+            card.addSubview(mkLabel(what, NSRect(x: 170, y: y - 18, width: W - 190, height: 16), 11.5, .medium,
+                                    alpha: target == nil && existing == nil ? 0.45 : 0.9))
+            y -= 30
+            field("name", "Nom", value: existing?.name ?? target?.name ?? "")
+            if target == nil && existing == nil {
+                field("host", "Ou son adresse", value: "", placeholder: "192.168.1.x (sans détection)")
+                field("port", "Port HomeKit", value: "", placeholder: "affiché par la détection")
+            }
+            card.addSubview(mkLabel("Code HomeKit", NSRect(x: 20, y: y - 24, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+            let pin = NSTextField(frame: NSRect(x: 170, y: y - 32, width: 150, height: 32))
+            pin.placeholderString = "123-45-678"
+            pin.font = NSFont.monospacedDigitSystemFont(ofSize: 19, weight: .semibold)
+            pin.alignment = .center
+            pin.bezelStyle = .roundedBezel
+            pin.stringValue = pinKeep
+            pin.delegate = self
+            card.addSubview(pin)
+            pinField = pin
+            let go = GlassButton(frame: NSRect(x: 330, y: y - 32, width: W - 350, height: 32),
+                                 title: pairing ? "Appairage…" : (existing == nil ? "Appairer avec BUD" : "Ré-appairer"),
+                                 icon: "link", prominent: true, compact: true)
+            go.enabledFlag = !pairing
+            go.onClick = { [weak self] _ in self?.pair() }
             card.addSubview(go)
-            y -= 36
+            pairButton = go
+            y -= 46
+
+            if pairedHelp || target?.paired == true {
+                let box = NSView(frame: NSRect(x: 20, y: y - 104, width: W - 40, height: 104))
+                box.wantsLayer = true
+                box.layer?.cornerRadius = 12
+                box.layer?.backgroundColor = warnColor.withAlphaComponent(0.10).cgColor
+                box.layer?.borderWidth = 0.7
+                box.layer?.borderColor = warnColor.withAlphaComponent(0.45).cgColor
+                card.addSubview(box)
+                let t = NSTextField(wrappingLabelWithString:
+                    "Cet appareil est déjà appairé à un contrôleur — sans doute Apple Maison. HomeKit n'accepte qu'un "
+                    + "contrôleur principal : BUD ne peut pas s'y ajouter tant qu'il y est. Deux possibilités :")
+                t.frame = NSRect(x: 12, y: 46, width: box.bounds.width - 24, height: 50)
+                t.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+                t.textColor = TH.dim(0.85)
+                box.addSubview(t)
+                let viaApple = GlassButton(frame: NSRect(x: 12, y: 10, width: 200, height: 28),
+                                           title: "Piloter via Apple Maison", icon: "square.stack.3d.up.fill", compact: true)
+                viaApple.onClick = { [weak self] _ in self?.mode = .apple; self?.build() }
+                box.addSubview(viaApple)
+                let reset = GlassButton(frame: NSRect(x: 220, y: 10, width: box.bounds.width - 232, height: 28),
+                                        title: "Le libérer pour BUD", icon: "arrow.uturn.backward", compact: true)
+                reset.onClick = { [weak self] _ in
+                    self?.say("Dans l'app Maison : touchez l'accessoire → Réglages (roue) → « Supprimer l'accessoire ». "
+                              + "Il redevient appairable (et quitte Apple Maison) ; relancez la détection. S'il reste appairé, "
+                              + "réinitialisez-le depuis son app ou son bouton, selon sa notice.", ok: nil)
+                }
+                box.addSubview(reset)
+                y -= 114
+            }
+
+            let adv = GlassButton(frame: NSRect(x: 20, y: y - 26, width: 200, height: 26),
+                                  title: "Mode avancé / Cloud ▸", icon: "cloud", compact: true)
+            adv.toolTip = "TaHoma, Aqara, Netatmo par leurs services en ligne : identifiants de développeur ou jetons."
+            adv.onClick = { [weak self] _ in
+                guard let s = self else { return }
+                if let k = s.target?.suggested { s.kind = k }
+                s.mode = .cloud
+                s.build()
+            }
+            card.addSubview(adv)
+            y -= 34
+
+        // ── Apple Maison par Raccourcis ──
+        case .apple:
+            note("Vos accessoires restent dans l'app Maison d'Apple. macOS n'ouvre pas HomeKit aux apps comme BUD : "
+                 + "BUD exécute donc les raccourcis du dossier « \(ShortcutsHomeBridge.folder) » de l'app Raccourcis. "
+                 + "Rien ne passe par un serveur.", lines: 3)
+            note("1. Dans Raccourcis : Fichier → Nouveau dossier « \(ShortcutsHomeBridge.folder) ».", lines: 1)
+            note("2. Un raccourci par action, avec « Contrôler la maison » : « Salon · Allumer », « Salon · Éteindre », "
+                 + "« Volets · Ouvrir », « Volets · Fermer », « Salon · État » (renvoie un texte), ou une scène « Soirée ».",
+                 lines: 3)
+            let open = GlassButton(frame: NSRect(x: 20, y: y - 30, width: 150, height: 30), title: "Ouvrir Raccourcis",
+                                   icon: "arrow.up.forward.app", compact: true)
+            open.onClick = { _ in if let u = URL(string: "shortcuts://") { NSWorkspace.shared.open(u) } }
+            card.addSubview(open)
+            let new = GlassButton(frame: NSRect(x: 176, y: y - 30, width: 150, height: 30), title: "Nouveau raccourci",
+                                  icon: "plus", compact: true)
+            new.onClick = { _ in if let u = URL(string: "shortcuts://create-shortcut") { NSWorkspace.shared.open(u) } }
+            card.addSubview(new)
+            let sync = GlassButton(frame: NSRect(x: 332, y: y - 30, width: W - 352, height: 30), title: "Synchroniser",
+                                   icon: "arrow.triangle.2.circlepath", prominent: true, compact: true)
+            sync.onClick = { [weak self] _ in
+                self?.say("Lecture du dossier « \(ShortcutsHomeBridge.folder) »…", ok: nil)
+                ShortcutsHomeBridge.sync { r in
+                    switch r {
+                    case .success(let n) where n > 0:
+                        self?.say("✓ \(n) raccourci\(n > 1 ? "s" : "") importé\(n > 1 ? "s" : "") : ils apparaissent dans l'onglet Homekits.", ok: true)
+                    case .success: self?.say("Le dossier est vide : ajoutez-y un raccourci (étape 2).", ok: nil)
+                    case .failure(let e): self?.say("✕ " + e.message, ok: false)
+                    }
+                }
+            }
+            card.addSubview(sync)
+            y -= 40
+
+        // ── Avancé : les ponts cloud ──
+        case .cloud:
+            if existing == nil {
+                card.addSubview(mkLabel("Service", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+                let pop = NSPopUpButton(frame: NSRect(x: 168, y: y - 24, width: W - 188, height: 26), pullsDown: false)
+                for k in BridgeKind.cloudKinds { pop.addItem(withTitle: k.title); pop.lastItem?.representedObject = k.rawValue }
+                pop.selectItem(at: BridgeKind.cloudKinds.firstIndex(of: kind) ?? 0)
+                pop.target = self
+                pop.action = #selector(cloudKindChanged(_:))
+                card.addSubview(pop)
+                y -= 32
+            }
+            field("name", "Nom", value: existing?.name ?? kind.title)
+            bottomSave = true
+            switch kind {
+            case .tahoma:
+                note("Activez le mode développeur dans l'app TaHoma (Paramètres → touchez le PIN 7 fois), générez un jeton, puis collez-le ici. Les volets se pilotent ensuite en local, sans Internet.")
+                field("pin", "Code PIN de la box", value: p["pin"] ?? "", placeholder: "1234-5678-9012")
+                field("host", "Adresse (facultatif)", value: p["host"] ?? "", placeholder: "gateway-…local ou 192.168.1.x")
+                field("token", "Jeton local", secure: true, placeholder: kept)
+                let scan = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 200, height: 28),
+                                       title: "Rechercher sur le réseau", icon: "dot.radiowaves.left.and.right", compact: true)
+                scan.onClick = { [weak self] _ in self?.scanTaHoma() }
+                card.addSubview(scan)
+                y -= 36
+            case .aqara:
+                note("Créez un projet sur developer.aqara.com pour obtenir Appid, Keyid et AppKey. Un hub chinois répond sur open-cn : choisissez bien la région.", lines: 2)
+                card.addSubview(mkLabel("Région", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+                let pop = NSPopUpButton(frame: NSRect(x: 168, y: y - 24, width: W - 188, height: 26), pullsDown: false)
+                for r in AqaraProvider.regions { pop.addItem(withTitle: r.label); pop.lastItem?.representedObject = r.code }
+                if let i = AqaraProvider.regions.firstIndex(where: { $0.code == (p["region"] ?? "cn") }) { pop.selectItem(at: i) }
+                card.addSubview(pop)
+                regionPop = pop
+                y -= 32
+                field("appId", "Appid", value: p["appId"] ?? "")
+                field("keyId", "Keyid", value: p["keyId"] ?? "")
+                field("appKey", "AppKey", secure: true, placeholder: kept)
+                field("account", "Compte Aqara", value: p["account"] ?? "", placeholder: "e-mail ou téléphone")
+                field("code", "Code reçu", placeholder: "après « Envoyer le code »")
+                let send = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 150, height: 28), title: "Envoyer le code", icon: "envelope.fill", compact: true)
+                send.onClick = { [weak self] _ in self?.aqaraCode() }
+                let ok = GlassButton(frame: NSRect(x: 326, y: y - 26, width: 150, height: 28), title: "Valider le code", icon: "checkmark", compact: true)
+                ok.onClick = { [weak self] _ in self?.aqaraConfirm() }
+                card.addSubview(send)
+                card.addSubview(ok)
+                y -= 36
+            case .aqaraG3:
+                note("Dans Aqara Home : caméra G3 → Paramètres → RTSP LAN, activez-le et copiez l'adresse rtsp://… L'aperçu utilise ffmpeg et VLC ou IINA s'ils sont installés : macOS ne lit pas le RTSP seul.")
+                field("rtsp", "Adresse RTSP", secure: true, placeholder: kept.isEmpty ? "rtsp://utilisateur:motdepasse@192.168.1.x:8554/360p" : kept)
+                field("room", "Pièce", value: p["room"] ?? "")
+                let test = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 140, height: 28), title: "Tester", icon: "network", compact: true)
+                test.onClick = { [weak self] _ in self?.testG3() }
+                card.addSubview(test)
+                y -= 36
+            case .netatmo:
+                note("Créez une application sur dev.netatmo.com et déclarez l'adresse de retour ci-dessous. La connexion se fait dans une fenêtre Netatmo : BUD ne voit pas votre mot de passe.")
+                field("clientId", "Client ID", value: p["clientId"] ?? "")
+                field("clientSecret", "Client secret", secure: true, placeholder: kept)
+                field("redirect", "Adresse de retour", value: p["redirect"] ?? NetatmoHeatingProvider.defaultRedirect)
+                let go = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 210, height: 28), title: "Se connecter à Netatmo", icon: "person.badge.key.fill", compact: true)
+                go.onClick = { [weak self] _ in self?.netatmoConnect() }
+                card.addSubview(go)
+                y -= 36
+            case .hap, .appleHome:
+                break
+            }
         }
 
-        status.frame = NSRect(x: 20, y: 52, width: W - 40, height: 30)
+        status.frame = NSRect(x: 20, y: 52, width: W - 40, height: 44)
         status.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         status.lineBreakMode = .byWordWrapping
-        status.maximumNumberOfLines = 2
+        status.maximumNumberOfLines = 3
+        status.stringValue = keep.0
+        status.textColor = keep.1
         card.addSubview(status)
 
-        if existing != nil {
+        if let ex = existing {
             let del = GlassButton(frame: NSRect(x: 20, y: 14, width: 110, height: 30), title: "Retirer", icon: "trash")
             del.destructive = true
-            del.onClick = { [weak self] _ in
-                guard let s = self else { return }
-                SmartHomeHub.shared.remove(s.bid)
-                s.close()
-            }
+            del.onClick = { [weak self] _ in self?.removeBridge(ex) }
             card.addSubview(del)
         }
-        let cancel = GlassButton(frame: NSRect(x: W - 236, y: 14, width: 100, height: 30), title: "Fermer")
-        cancel.onClick = { [weak self] _ in self?.close() }
-        let save = GlassButton(frame: NSRect(x: W - 128, y: 14, width: 108, height: 30), title: "Enregistrer", icon: "checkmark", prominent: true)
-        save.onClick = { [weak self] _ in self?.saveBridge(); self?.close() }
-        card.addSubview(cancel)
-        card.addSubview(save)
+        if bottomSave {
+            let cancel = GlassButton(frame: NSRect(x: W - 236, y: 14, width: 100, height: 30), title: "Fermer")
+            cancel.onClick = { [weak self] _ in self?.close() }
+            let save = GlassButton(frame: NSRect(x: W - 128, y: 14, width: 108, height: 30), title: "Enregistrer", icon: "checkmark", prominent: true)
+            save.onClick = { [weak self] _ in self?.saveBridge(); self?.close() }
+            card.addSubview(cancel)
+            card.addSubview(save)
+        } else {
+            let cancel = GlassButton(frame: NSRect(x: W - 120, y: 14, width: 100, height: 30), title: "Fermer")
+            cancel.onClick = { [weak self] _ in self?.close() }
+            card.addSubview(cancel)
+        }
         if foundPanel != nil { showFound() }
         ThemeRegistry.shared.prune()
+    }
+
+    @objc private func cloudKindChanged(_ p: NSPopUpButton) {
+        guard let raw = p.selectedItem?.representedObject as? String, let k = BridgeKind(rawValue: raw) else { return }
+        kind = k
+        build()
+    }
+
+    /// Le code se met en forme pendant la frappe : 123-45-678.
+    func controlTextDidChange(_ n: Notification) {
+        guard let f = n.object as? NSTextField, f === pinField else { return }
+        let d = Array(f.stringValue.filter { $0.isNumber && $0.isASCII }.prefix(8))
+        var out = ""
+        for (i, ch) in d.enumerated() {
+            if i == 3 || i == 5 { out += "-" }
+            out.append(ch)
+        }
+        if out != f.stringValue { f.stringValue = out }
     }
 
     // ── Détection réseau ──
@@ -518,7 +716,7 @@ final class BridgeSheet: NSView {
     private func detect() {
         scanning = true
         build()
-        say("Écoute des annonces HomeKit et TaHoma sur le réseau local…", ok: nil)
+        say("Écoute des annonces HomeKit, Matter et TaHoma sur le réseau local…", ok: nil)
         HomeNetworkScan.runWithFlux { [weak self] r in
             guard let s = self else { return }
             s.scanning = false
@@ -528,11 +726,13 @@ final class BridgeSheet: NSView {
                 s.build()
                 s.say("✕ Échec : \(e.message)", ok: false)
             case .success(let list):
-                s.found = list
+                s.found = list.sorted { ($0.isHAP ? 0 : 1, $0.name) < ($1.isHAP ? 0 : 1, $1.name) }
                 s.foundPanel = NSView()
                 s.build()
                 if list.isEmpty {
-                    s.say("Rien d'annoncé sur ce réseau. Même Wi-Fi que vos ponts ? « Réseau local » autorisé pour BUD ?", ok: nil)
+                    s.say("Rien d'annoncé sur ce réseau. Même Wi-Fi que vos appareils ? « Réseau local » autorisé pour BUD ?", ok: nil)
+                } else {
+                    s.say("", ok: nil)
                 }
             }
         }
@@ -550,15 +750,14 @@ final class BridgeSheet: NSView {
         foundPanel = panel
         let pw = panel.bounds.width, ph = panel.bounds.height
 
-        let head = mkLabel("Annonces du réseau local — HomeKit et TaHoma", NSRect(x: 12, y: ph - 26, width: pw - 130, height: 16), 12, .bold)
-        panel.addSubview(head)
+        panel.addSubview(mkLabel("Sur le réseau local — HomeKit, Matter, TaHoma", NSRect(x: 12, y: ph - 26, width: pw - 130, height: 16), 12, .bold))
         let back = GlassButton(frame: NSRect(x: pw - 112, y: ph - 32, width: 100, height: 26), title: "Formulaire", icon: "chevron.left", compact: true)
         back.onClick = { [weak self] _ in self?.foundPanel?.removeFromSuperview(); self?.foundPanel = nil }
         panel.addSubview(back)
-        let why = mkLabel("BUD ne lit pas l'app Maison : Apple réserve HomeKit aux apps qu'il signe. Il lit ce que vos appareils annoncent eux-mêmes ; les clés et jetons restent à saisir.",
-                          NSRect(x: 12, y: ph - 62, width: pw - 24, height: 30), 10, .medium, alpha: 0.55)
-        why.cell?.wraps = true
-        why.maximumNumberOfLines = 2
+        let why = NSTextField(wrappingLabelWithString: "« Prêt à appairer » : BUD peut s'y relier avec son code. « Déjà appairé » : il est dans Apple Maison — pilotez-le par Raccourcis, ou libérez-le.")
+        why.frame = NSRect(x: 12, y: ph - 62, width: pw - 24, height: 30)
+        why.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+        why.textColor = TH.dim(0.55)
         panel.addSubview(why)
 
         let scroll = NSScrollView(frame: NSRect(x: 6, y: 6, width: pw - 12, height: ph - 72))
@@ -575,29 +774,49 @@ final class BridgeSheet: NSView {
             doc.addSubview(mkLabel(a.name, NSRect(x: 8, y: y + 6, width: doc.bounds.width - 170, height: 17), 12.5, .semibold))
             var line = [a.categoryLabel]
             if !a.model.isEmpty { line.append(a.model) }
-            if let h = a.host { line.append(h) }
-            if let p = a.paired { line.append(p ? "appairé" : "non appairé") }
+            if let h = a.host { line.append(h + (a.port.map { ":\($0)" } ?? "")) }
+            if a.isHAP, let p = a.paired { line.append(p ? "déjà appairé" : "prêt à appairer") }
             doc.addSubview(mkLabel(line.joined(separator: " · "), NSRect(x: 8, y: y + 24, width: doc.bounds.width - 170, height: 15), 10.5, .medium, alpha: 0.55))
-            if let k = a.suggested {
-                let b = GlassButton(frame: NSRect(x: doc.bounds.width - 156, y: y + 8, width: 150, height: 28),
-                                    title: "Utiliser · \(k.title)", icon: k.safeIcon, prominent: true, compact: true)
+            let bx = NSRect(x: doc.bounds.width - 156, y: y + 8, width: 150, height: 28)
+            if a.isHAP {
+                let b = GlassButton(frame: bx, title: "Utiliser", icon: "house.fill", prominent: a.paired != true, compact: true)
+                b.onClick = { [weak self] _ in self?.useHAP(a) }
+                doc.addSubview(b)
+            } else if a.isMatter {
+                let b = GlassButton(frame: bx, title: "Via Apple Maison", icon: "square.stack.3d.up.fill", compact: true)
+                b.onClick = { [weak self] _ in self?.foundPanel = nil; self?.mode = .apple; self?.build() }
+                doc.addSubview(b)
+            } else if let k = a.suggested {
+                let b = GlassButton(frame: bx, title: "Utiliser · \(k.title)", icon: k.safeIcon, prominent: true, compact: true)
                 b.onClick = { [weak self] _ in self?.use(a) }
                 doc.addSubview(b)
-            } else {
-                doc.addSubview(mkLabel("pas de pont BUD", NSRect(x: doc.bounds.width - 156, y: y + 14, width: 150, height: 15),
-                                       10.5, .medium, alpha: 0.4, .right))
             }
         }
         scroll.documentView = doc
         panel.addSubview(scroll)
     }
 
-    /// Choisit le pont de l'appareil annoncé et pré-remplit ce que l'annonce
-    /// donne vraiment : nom, PIN et adresse pour TaHoma ; pour les autres,
-    /// le nom — leurs clés ne s'annoncent pas.
+    /// Un accessoire HomeKit choisi : la connexion locale par code, d'abord.
+    private func useHAP(_ a: HomeAnnounce) {
+        target = a
+        pairedHelp = false
+        mode = .hap
+        foundPanel = nil
+        build()
+        fields["name"]?.stringValue = a.name
+        if a.paired == true {
+            say("« \(a.name) » est déjà appairé (Apple Maison ?) : voyez les deux possibilités ci-dessous.", ok: nil)
+        } else {
+            say("« \(a.name) » est prêt : saisissez son code HomeKit à 8 chiffres, puis « Appairer avec BUD ».", ok: true)
+            window?.makeFirstResponder(pinField)
+        }
+    }
+
+    /// Un pont cloud choisi depuis la détection (TaHoma en mode développeur).
     private func use(_ a: HomeAnnounce) {
         guard let k = a.suggested else { return }
         kind = k
+        mode = .cloud
         foundPanel = nil
         build()
         fields["name"]?.stringValue = a.name
@@ -614,9 +833,87 @@ final class BridgeSheet: NSView {
             }
             say("Caméra trouvée\(at). L'adresse RTSP complète, avec ses identifiants, ne s'annonce pas : copiez-la depuis Aqara Home.", ok: nil)
         case .aqara:
-            say("Hub Aqara trouvé\(at). La connexion passe par le cloud Aqara de votre région : Appid, Keyid et AppKey restent à saisir.", ok: nil)
+            say("Hub Aqara trouvé\(at). En mode cloud, Appid, Keyid et AppKey restent à saisir.", ok: nil)
         case .netatmo:
-            say("Équipement Netatmo trouvé\(at). La connexion passe par OAuth Netatmo : Client ID et secret restent à saisir.", ok: nil)
+            say("Équipement Netatmo trouvé\(at). En mode cloud, Client ID et secret restent à saisir.", ok: nil)
+        case .hap, .appleHome:
+            break
+        }
+    }
+
+    // ── L'appairage HomeKit ──
+
+    private func pair() {
+        guard !pairing else { return }
+        var params = existing?.params ?? [:]
+        let ep: NWEndpoint
+        if let t = target {
+            ep = .service(name: t.name, type: "_hap._tcp", domain: "local.", interface: nil)
+            params["service"] = t.name
+            params["host"] = t.host ?? ""
+            params["port"] = t.port.map { String($0) } ?? ""
+            params["model"] = t.model
+            params["category"] = "\(t.category)"
+        } else if let e = existing, let x = HAPLocalProvider.endpoint(e, host: false) {
+            ep = x
+        } else if !v("host").isEmpty, let pn = UInt16(v("port")), let port = NWEndpoint.Port(rawValue: pn) {
+            ep = .hostPort(host: NWEndpoint.Host(v("host")), port: port)
+            params["host"] = v("host")
+            params["port"] = v("port")
+        } else {
+            return say("Choisissez l'accessoire (« Détecter sur le réseau »), ou saisissez son adresse et son port HomeKit.", ok: false)
+        }
+        guard let code = HAPSetupCode.normalize(pinField?.stringValue ?? "") else {
+            return say("Code invalide : 8 chiffres, au format 123-45-678 (les suites comme 123-45-678 ou 111-11-111 sont refusées par HomeKit).", ok: false)
+        }
+        pairing = true
+        pairButton?.title = "Appairage…"
+        pairButton?.enabledFlag = false
+        SmartHomeHub.shared.onMood?(.working, 30)
+        let name = v("name").isEmpty ? (target?.name ?? existing?.name ?? "HomeKit") : v("name")
+        HAPPairing.setup(endpoint: ep, code: code, queue: DispatchQueue(label: "bud.hap.pair"),
+                         progress: { [weak self] m in DispatchQueue.main.async { self?.say(m, ok: nil) } }) { [weak self] r in
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.pairing = false
+                s.pairButton?.title = s.existing == nil ? "Appairer avec BUD" : "Ré-appairer"
+                s.pairButton?.enabledFlag = true
+                switch r {
+                case .success(let keys):
+                    params["accessoryID"] = keys.accessoryID
+                    let b = BridgeConfig(id: s.bid, kind: .hap, name: name, params: params)
+                    (SmartHomeHub.shared.provider(s.bid) as? HAPLocalProvider)?.reset()
+                    SmartHomeHub.shared.upsert(b, secrets: ["hap": HAPLocalProvider.encode(keys)])
+                    s.existing = b
+                    s.pinField?.stringValue = ""
+                    s.say("✓ « \(name) » est appairé à BUD (identifiant \(keys.accessoryID)). Ses accessoires arrivent dans l'onglet Homekits.", ok: true)
+                    SmartHomeHub.shared.onMood?(.happy, 3)
+                case .failure(let e):
+                    SmartHomeHub.shared.onMood?(.sad, 3)
+                    if e.tlv == 6 && !s.pairedHelp { s.pairedHelp = true; s.build() }
+                    s.say("✕ " + e.message, ok: false)
+                }
+            }
+        }
+    }
+
+    private func removeBridge(_ b: BridgeConfig) {
+        guard b.kind == .hap, let p = SmartHomeHub.shared.provider(b.id) as? HAPLocalProvider else {
+            SmartHomeHub.shared.remove(b.id)
+            return close()
+        }
+        say("Retrait de l'appairage sur l'accessoire…", ok: nil)
+        p.unpair { [weak self] r in
+            DispatchQueue.main.async {
+                SmartHomeHub.shared.remove(b.id)
+                switch r {
+                case .success: self?.close()
+                case .failure(let e):
+                    self?.say("Retiré de BUD, mais l'accessoire n'a pas pu être prévenu (\(e.message)) : "
+                              + "réinitialisez-le avant de l'appairer ailleurs.", ok: false)
+                    self?.existing = nil
+                }
+            }
         }
     }
 
@@ -627,7 +924,7 @@ final class BridgeSheet: NSView {
         status.textColor = ok == nil ? TH.dim(0.7) : (ok! ? NSColor.systemGreen : dangerColor)
     }
 
-    /// Le pont tel que saisi : les paramètres en clair, les secrets à part.
+    /// Le pont cloud tel que saisi : les paramètres en clair, les secrets à part.
     @discardableResult
     private func saveBridge() -> BridgeConfig {
         var params: [String: String] = [:]
@@ -639,6 +936,7 @@ final class BridgeSheet: NSView {
                        secrets = ["appKey": v("appKey")]
         case .aqaraG3: params = ["room": v("room")]; secrets = ["rtsp": v("rtsp")]
         case .netatmo: params = ["clientId": v("clientId"), "redirect": v("redirect")]; secrets = ["clientSecret": v("clientSecret")]
+        case .hap, .appleHome: break
         }
         let b = BridgeConfig(id: bid, kind: kind, name: v("name").isEmpty ? kind.title : v("name"), params: params)
         SmartHomeHub.shared.upsert(b, secrets: secrets)
@@ -732,11 +1030,18 @@ final class HomeHubView: NSView {
     private let grid = FlippedView()
     private var room = "Toutes"
     private var timer: Timer?
-    private var sheet: BridgeSheet?
-    /// 0 Natif (la grille), 1 Homekits (le plan vu de dessus), 2 3D.
-    private var mode = UserDefaults.standard.integer(forKey: "bud.home.mode") {
-        didSet { UserDefaults.standard.set(mode, forKey: "bud.home.mode") }
+    private var sheet: AddBridgeSheetView?
+    /// 0 Natif (la grille), 1 Homekits (les cartes HomeKit locales),
+    /// 2 Plan (vu de dessus), 3 3D.
+    private var mode: Int = {
+        let d = UserDefaults.standard
+        if d.object(forKey: "bud.home.view") != nil { return d.integer(forKey: "bud.home.view") }
+        // L'ancien réglage : 1 était le plan, 2 la 3D.
+        return [0: 0, 1: 2, 2: 3][d.integer(forKey: "bud.home.mode")] ?? 0
+    }() {
+        didSet { UserDefaults.standard.set(mode, forKey: "bud.home.view") }
     }
+    private var homekits: HomekitsTabView?
     private var volume: HouseVolumeView?
     private var planButton: GlassButton!
 
@@ -753,11 +1058,12 @@ final class HomeHubView: NSView {
         re.onClick = { _ in SmartHomeHub.shared.refresh() }
         addSubview(re)
 
-        let modes = SegmentedBar(frame: NSRect(x: 104, y: H - 36, width: 246, height: 28),
+        let modes = SegmentedBar(frame: NSRect(x: 100, y: H - 36, width: 326, height: 28),
                                  items: [.init(title: "Natif", icon: "square.grid.2x2"),
-                                         .init(title: "Homekits", icon: "map"),
+                                         .init(title: "Homekits", icon: "house.fill"),
+                                         .init(title: "Plan", icon: "map"),
                                          .init(title: "3D", icon: "cube.transparent")],
-                                 selected: min(2, max(0, mode)))
+                                 selected: min(3, max(0, mode)))
         modes.onSelect = { [weak self] i in self?.mode = i; self?.applyMode() }
         addSubview(modes)
         planButton = GlassButton(frame: NSRect(x: W - 206, y: H - 36, width: 30, height: 28),
@@ -784,10 +1090,26 @@ final class HomeHubView: NSView {
     /// Natif garde la grille et ses filtres de pièces ; Homekits et 3D
     /// montrent la maison, et la pièce se choisit en la touchant.
     private func applyMode() {
-        let house = mode != 0
-        scroll.isHidden = house
-        roomsRow.isHidden = house
+        let kits = mode == 1
+        let house = mode >= 2
+        scroll.isHidden = house || kits
+        roomsRow.isHidden = house || kits
+        scenesRow.isHidden = kits
         planButton.isHidden = !house
+        if kits {
+            let k: HomekitsTabView
+            if let old = homekits { k = old } else {
+                k = HomekitsTabView(frame: NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height - 84))
+                k.autoresizingMask = [.width, .height]
+                k.onPair = { [weak self] in self?.openSheet(nil, mode: .hap) }
+                addSubview(k, positioned: .below, relativeTo: sheet)
+                homekits = k
+            }
+            k.isHidden = false
+            k.start()
+        } else {
+            homekits?.isHidden = true
+        }
         if house {
             let v: HouseVolumeView
             if let old = volume { v = old } else {
@@ -798,7 +1120,7 @@ final class HomeHubView: NSView {
             }
             // Sans la rangée des pièces, les scènes remontent d'un cran.
             scenesRow.frame.origin.y = bounds.height - 110
-            v.style = mode == 1 ? .plan2D : .scene3D
+            v.style = mode == 2 ? .plan2D : .scene3D
             v.isHidden = false
         } else {
             scenesRow.frame.origin.y = bounds.height - 146
@@ -839,9 +1161,9 @@ final class HomeHubView: NSView {
         }
     }
 
-    private func openSheet(_ b: BridgeConfig?) {
+    private func openSheet(_ b: BridgeConfig?, mode: AddBridgeSheetView.Mode? = nil) {
         guard sheet == nil else { return }
-        let s = BridgeSheet(frame: bounds, editing: b)
+        let s = AddBridgeSheetView(frame: bounds, editing: b, mode: mode)
         s.onClose = { [weak self] in self?.sheet = nil }
         addSubview(s)
         sheet = s
@@ -904,13 +1226,17 @@ final class HomeHubView: NSView {
             b.toolTip = sc.steps.map { id, c in "\(hub.devices.first { $0.id == id }?.name ?? id) : \(c.label)" }.joined(separator: "\n")
         }
 
-        if mode != 0 {
+        if mode == 1 {
+            homekits?.reload()
+            return
+        }
+        if mode >= 2 {
             volume?.refresh()
             return
         }
 
         // La grille.
-        let list = hub.devices.filter { room == "Toutes" || $0.room == room }
+        let list = hub.devices.filter { (room == "Toutes" || $0.room == room) && !["bridge", "scene"].contains($0.native["card"] ?? "") }
             .sorted { ($0.kind.rawValue, $0.room, $0.name) < ($1.kind.rawValue, $1.room, $1.name) }
         let W = scroll.contentSize.width
         let cols = max(2, Int((W + 10) / 200))

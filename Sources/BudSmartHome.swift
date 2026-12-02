@@ -87,9 +87,17 @@ enum KeychainHelper {
 
 enum BridgeKind: String, Codable, CaseIterable {
     case tahoma, aqara, aqaraG3, netatmo
+    /// HomeKit en direct (code à 8 chiffres), et Apple Maison via Raccourcis.
+    case hap, appleHome
+
+    /// Les ponts « cloud / avancé » : identifiants de développeur ou jetons.
+    static let cloudKinds: [BridgeKind] = [.tahoma, .aqara, .aqaraG3, .netatmo]
+    var isLocalHomeKit: Bool { self == .hap || self == .appleHome }
 
     var title: String {
         switch self {
+        case .hap:     return "HomeKit local"
+        case .appleHome: return "Apple Maison"
         case .tahoma:  return "Somfy TaHoma"
         case .aqara:   return "Hub Aqara"
         case .aqaraG3: return "Caméra Aqara G3"
@@ -102,6 +110,8 @@ enum BridgeKind: String, Codable, CaseIterable {
         case .aqara:   return "sensor.tag.radiowaves.forward.fill"
         case .aqaraG3: return "video.fill"
         case .netatmo: return "thermometer"
+        case .hap:     return "homekit"
+        case .appleHome: return "house.fill"
         }
     }
     /// Symboles présents dès macOS 12 : un symbole absent ne s'affiche pas.
@@ -111,6 +121,8 @@ enum BridgeKind: String, Codable, CaseIterable {
         case .aqara:   return "dot.radiowaves.left.and.right"
         case .aqaraG3: return "video.fill"
         case .netatmo: return "thermometer"
+        case .hap:     return "house.fill"
+        case .appleHome: return "square.stack.3d.up.fill"
         }
     }
 }
@@ -698,6 +710,9 @@ final class NetatmoHeatingProvider: NSObject, SmartHomeProvider, ASWebAuthentica
         case "hg": return "Hors-gel"
         case "manual": return "Manuel"
         case "off": return "Arrêt"
+        case "heat": return "Chauffage"
+        case "auto": return "Auto"
+        case "cool": return "Froid"
         case "max": return "Max"
         default: return m
         }
@@ -946,7 +961,38 @@ final class SmartHomeHub {
         case .aqara:   return AqaraProvider(b)
         case .aqaraG3: return AqaraG3Provider(b)
         case .netatmo: return NetatmoHeatingProvider(b)
+        case .hap:     return HAPLocalProvider(b)
+        case .appleHome: return AppleHomeProvider(b)
         }
+    }
+
+    /// Des appareils poussés par un pont (notification HomeKit), sans relevé.
+    func ingest(_ list: [HomeDevice], for bridgeID: String) {
+        guard bridges.contains(where: { $0.id == bridgeID }) else { return }
+        raw[bridgeID] = list
+        errors[bridgeID] = nil
+        apply()
+    }
+
+    /// Relit seulement les ponts de ces types (l'onglet Homekits, plus souvent).
+    func refresh(kinds: Set<BridgeKind>, _ done: (() -> Void)? = nil) {
+        let group = DispatchGroup()
+        for b in bridges where kinds.contains(b.kind) {
+            guard let p = providers[b.id] else { continue }
+            group.enter()
+            p.refresh { [weak self] r in
+                DispatchQueue.main.async {
+                    switch r {
+                    case .success(let list): self?.raw[b.id] = list; self?.errors[b.id] = nil
+                    case .failure(let e):
+                        self?.errors[b.id] = e.message
+                        self?.raw[b.id] = self?.raw[b.id]?.map { d in var d = d; d.stale = true; return d }
+                    }
+                    group.leave()
+                }
+            }
+        }
+        group.notify(queue: .main) { [weak self] in self?.apply(); done?() }
     }
 
     func provider(_ id: String) -> SmartHomeProvider? { providers[id] }
@@ -1074,6 +1120,10 @@ final class SmartHomeHub {
         if !back.isEmpty { out.append(HomeScene(id: "back", title: "Retour", icon: "house.fill", steps: back)) }
         if !shutters.isEmpty {
             out.append(HomeScene(id: "night", title: "Nuit", icon: "moon.fill", steps: shutters.map { ($0.id, HomeCommand.close) }))
+        }
+        // Les scènes Apple Maison (raccourcis du dossier « BUD Maison »).
+        for d in devices where d.native["card"] == "scene" {
+            out.append(HomeScene(id: "sc:" + d.id, title: d.name, icon: "sparkles", steps: [(d.id, .power(true))]))
         }
         if !homes.isEmpty {
             out.append(HomeScene(id: "frost", title: "Hors-gel", icon: "snowflake", steps: homes.values.map { ($0, HomeCommand.setMode("hg")) }))

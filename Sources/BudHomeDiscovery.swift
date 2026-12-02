@@ -29,8 +29,15 @@ struct HomeAnnounce {
     var category: Int          // catégorie HAP, 0 si inconnue
     var paired: Bool?          // nil : non annoncé
     var host: String?          // adresse résolue
-    var service: String        // _hap._tcp ou _kizboxdev._tcp
+    var service: String        // _hap._tcp, _matter._tcp ou _kizboxdev._tcp
     var pin: String?           // TaHoma
+    var port: UInt16? = nil    // port résolu
+    var deviceID: String? = nil   // HomeKit : identifiant d'appairage (TXT id)
+
+    var isHAP: Bool { service == "_hap._tcp" }
+    var isMatter: Bool { service == "_matter._tcp" }
+    /// HomeKit : prêt à être appairé (sf = 1), ou déjà pris par un contrôleur.
+    var pairable: Bool { paired == false }
 
     var categoryLabel: String {
         switch category {
@@ -49,13 +56,14 @@ struct HomeAnnounce {
         case 18: return "Sonnette vidéo"
         case 20: return "Chauffage"
         case 32: return "Téléviseur"
-        default: return service == "_kizboxdev._tcp" ? "Box TaHoma" : "Accessoire"
+        default: return service == "_kizboxdev._tcp" ? "Box TaHoma" : (isMatter ? "Matter" : "Accessoire")
         }
     }
 
     /// Le pont de BUD qui pilote cet appareil, d'après ce qu'il annonce.
     var suggested: BridgeKind? {
         if service == "_kizboxdev._tcp" { return .tahoma }
+        if isMatter { return nil }
         let t = (name + " " + model).lowercased()
         if t.contains("somfy") || t.contains("tahoma") || t.contains("kizbox") { return .tahoma }
         if t.contains("netatmo") { return .netatmo }
@@ -77,7 +85,7 @@ enum HomeNetworkScan {
         var failure: String?
         var browsers: [NWBrowser] = []
 
-        for type in ["_hap._tcp", "_kizboxdev._tcp"] {
+        for type in ["_hap._tcp", "_matter._tcp", "_kizboxdev._tcp"] {
             let b = NWBrowser(for: .bonjourWithTXTRecord(type: type, domain: nil), using: .tcp)
             b.stateUpdateHandler = { st in
                 switch st {
@@ -92,9 +100,10 @@ enum HomeNetworkScan {
                     var txt: [String: String] = [:]
                     if case .bonjour(let t) = r.metadata { txt = t.dictionary }
                     let sf = txt["sf"].flatMap { Int($0) }
-                    let a = HomeAnnounce(name: name, model: txt["md"] ?? "", category: Int(txt["ci"] ?? "") ?? 0,
-                                         paired: sf.map { $0 & 1 == 0 }, host: nil, service: type,
+                    var a = HomeAnnounce(name: name, model: txt["md"] ?? "", category: Int(txt["ci"] ?? "") ?? 0,
+                                         paired: type == "_hap._tcp" ? sf.map { $0 & 1 == 0 } : nil, host: nil, service: type,
                                          pin: txt["gateway_pin"])
+                    a.deviceID = txt["id"]
                     found[type + "/" + name] = (r.endpoint, a)
                 }
             }
@@ -135,7 +144,8 @@ enum HomeNetworkScan {
             c.stateUpdateHandler = { st in
                 switch st {
                 case .ready:
-                    if case .hostPort(let h, _)? = c.currentPath?.remoteEndpoint {
+                    if case .hostPort(let h, let p)? = c.currentPath?.remoteEndpoint {
+                        item.port = p.rawValue
                         var s = "\(h)"
                         if let pct = s.firstIndex(of: "%") { s = String(s[s.startIndex..<pct]) }
                         item.host = s
@@ -168,7 +178,7 @@ enum HomeNetworkScan {
         let id = "weatherhome"
         var outcome: Result<[HomeAnnounce], HubError> = .success([])
         let work: (AgentContext, @escaping (AgentResult) -> Void) -> Void = { ctx, finish in
-            ctx.progress("Écoute des annonces HomeKit et TaHoma…")
+            ctx.progress("Écoute des annonces HomeKit, Matter et TaHoma…")
             run { r in
                 outcome = r
                 finish(result(r))

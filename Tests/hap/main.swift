@@ -111,6 +111,17 @@ let bad: Result<Void, HAPError> = wait("clés forgées") { s3.connect($0) }
 if case .failure(let e) = bad { print("  refus attendu : \(e.message)") }
 check((try? bad.get()) == nil, "clés falsifiées refusées par l'accessoire")
 
+// Retrait de l'appairage : l'accessoire redevient libre et accepte un nouvel appairage.
+let removed: Result<Void, HAPError> = wait("retrait") { session.removePairing($0) }
+if case .failure(let e) = removed { print("  raison : \(e.message)") }
+check((try? removed.get()) != nil, "appairage retiré sur l'accessoire (RemovePairing)")
+Thread.sleep(forTimeInterval: 2)
+let fresh: Result<HAPPairingKeys, HAPError> = wait("nouvel appairage", 90) { done in
+    HAPPairing.setup(endpoint: endpoint, code: code, queue: work, progress: { _ in }, done)
+}
+if case .failure(let e) = fresh { print("  raison : \(e.message)") }
+check((try? fresh.get()) != nil, "nouvel appairage accepté après retrait")
+
 print("TOUS LES TESTS HAP SONT PASSÉS")
 session.close(); s2.close(); s3.close()
 exit(0)
