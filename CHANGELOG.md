@@ -2,6 +2,16 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.31 — Recherche de fichiers : corrigée
+
+**Le problème** : la recherche passait par `NSMetadataQuery`, dont la collecte pouvait ne jamais se terminer ; la bulle tournait sans fin et rien ne s'affichait. Le parcours de secours, lui, pouvait aussi s'éterniser sur de gros dossiers.
+
+**La correction** :
+- La recherche passe maintenant par **`mdfind`**, l'outil de Spotlight, lancé hors du fil principal : même index, syntaxe stable de Monterey à Sequoia, aucune demande d'accès aux dossiers (il lit l'index, pas les fichiers).
+- **Tout est borné** : 400 résultats lus au plus par dossier, 8 s au plus pour Spotlight, 4 s et 40 000 entrées au plus pour le parcours de secours (Bureau, Documents, Téléchargements).
+- **Une réponse s'affiche toujours** : la liste, ou « aucun fichier » avec une suggestion. Une recherche remplacée par une nouvelle n'écrase plus la réponse de celle-ci.
+- Les résultats restent triés du plus récent au plus ancien, avec *Ouvrir* et *Montrer dans le Finder*.
+
 ## 26.30 — Chercher des fichiers sur le Mac
 
 BUD trouve vos fichiers **par leur nom ou leur extension**, depuis le chat, la pilule ou la voix :

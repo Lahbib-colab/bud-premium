@@ -15,7 +15,7 @@ import Cocoa
 //  présentations, archives, texte), dans un dossier ou partout,
 //  et depuis une date (aujourd'hui, hier, cette semaine, ce mois).
 //
-//  Le moteur est Spotlight (NSMetadataQuery) : l'index existe
+//  Le moteur est Spotlight (mdfind) : l'index existe
 //  déjà, la recherche coûte quelques millisecondes et ne lit
 //  aucun fichier. Si Spotlight ne rend rien (index désactivé ou
 //  en cours de construction), BUD parcourt lui-même Bureau,
@@ -205,43 +205,148 @@ enum FileSearch {
 
     // ─────────────────────────────────────────────────────────
     //  Chercher
+    //
+    //  Par `mdfind` (l'outil en ligne de commande de Spotlight),
+    //  lancé hors du fil principal : sa syntaxe de requête est
+    //  stable de Monterey à Sequoia, il ne déclenche aucune
+    //  demande d'accès (il lit l'index, pas les dossiers), et un
+    //  processus se borne et se tue proprement. La version 26.30
+    //  passait par NSMetadataQuery, dont la collecte pouvait ne
+    //  jamais se terminer : la bulle tournait sans fin.
+    //
+    //  Garanties : 400 chemins lus au plus par dossier, 8 s au
+    //  plus pour Spotlight, 4 s au plus pour le parcours de
+    //  secours — et une réponse affichée dans tous les cas.
     // ─────────────────────────────────────────────────────────
 
-    private static var running: SpotlightSearch?
+    /// Le numéro de la recherche en cours : une réponse tardive d'une
+    /// recherche remplacée est ignorée.
+    private static var generation = 0
 
     /// Lance la recherche ; `done` reçoit les fichiers (les plus récents
-    /// d'abord) et une note éventuelle, sur le fil principal.
+    /// d'abord) et une note éventuelle, sur le fil principal, toujours.
     static func run(_ q: FileQuery, limit: Int = 40, done: @escaping ([URL], String?) -> Void) {
-        running?.cancel()
-        let s = SpotlightSearch(q, limit: limit) { urls in
-            running = nil
-            if !urls.isEmpty { return done(urls, nil) }
-            // Spotlight n'a rien rendu : un parcours direct, borné.
+        generation += 1
+        let gen = generation
+        DispatchQueue.global(qos: .userInitiated).async {
+            var note: String?
+            var urls = spotlight(q)
+            if urls == nil { note = "Spotlight indisponible : recherche directe" }
+            if (urls ?? []).isEmpty {
+                let walked = walk(q, limit: limit, budget: 4)
+                if !walked.isEmpty && note == nil { note = "recherche directe : l'index Spotlight n'a rien rendu" }
+                urls = walked
+            }
+            let sorted = newestFirst(urls ?? [], limit: limit)
+            DispatchQueue.main.async {
+                guard gen == generation else { return }
+                done(sorted, note)
+            }
+        }
+    }
+
+    /// La requête Spotlight, dans la syntaxe de `mdfind` :
+    /// `kMDItemFSName == "*facture*"cd && (kMDItemFSName == "*.pdf"c) …`
+    static func mdQuery(_ q: FileQuery) -> String {
+        func esc(_ s: String) -> String {
+            s.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "")
+                .replacingOccurrences(of: "*", with: "").replacingOccurrences(of: "?", with: "")
+        }
+        var parts: [String] = []
+        for t in q.terms where !esc(t).isEmpty { parts.append("kMDItemFSName == \"*\(esc(t))*\"cd") }
+        let exts = q.exts.map(esc).filter { !$0.isEmpty }
+        if !exts.isEmpty {
+            parts.append("(" + exts.map { "kMDItemFSName == \"*.\($0)\"c" }.joined(separator: " || ") + ")")
+        }
+        if let d = q.since {
+            let f = ISO8601DateFormatter()
+            parts.append("kMDItemFSContentChangeDate >= $time.iso(\(f.string(from: d)))")
+        }
+        if !q.includeFolders { parts.append("kMDItemContentType != \"public.folder\"") }
+        return parts.joined(separator: " && ")
+    }
+
+    /// Spotlight : les chemins trouvés, ou nil si `mdfind` n'a pas pu tourner.
+    private static func spotlight(_ q: FileQuery) -> [URL]? {
+        let query = mdQuery(q)
+        guard !query.isEmpty else { return [] }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let scopes: [String?] = q.everywhere ? [nil] : (q.folders.isEmpty ? [home] : q.folders.map { $0.path })
+        var all: [String] = []
+        var ran = false
+        let lock = NSLock()
+        let group = DispatchGroup()
+        for scope in scopes {
+            group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                let found = walk(q, limit: limit)
-                DispatchQueue.main.async {
-                    done(found, found.isEmpty ? nil : "recherche directe : l'index Spotlight n'a rien rendu")
+                defer { group.leave() }
+                if let lines = mdfind(query, onlyIn: scope, cap: 400, timeout: 8) {
+                    lock.lock(); all += lines; ran = true; lock.unlock()
                 }
             }
         }
-        running = s
-        s.start()
+        _ = group.wait(timeout: .now() + 10)
+        lock.lock(); defer { lock.unlock() }
+        guard ran else { return nil }
+        var seen = Set<String>()
+        return all.filter { visible($0) && seen.insert($0).inserted }.map { URL(fileURLWithPath: $0) }
     }
 
-    static func predicate(_ q: FileQuery) -> NSPredicate {
-        var parts: [NSPredicate] = []
-        for term in q.terms {
-            let clean = term.replacingOccurrences(of: "*", with: "").replacingOccurrences(of: "?", with: "")
-            guard !clean.isEmpty else { continue }
-            parts.append(NSPredicate(format: "kMDItemFSName LIKE[cd] %@", "*\(clean)*"))
+    /// Lance `mdfind`, lit au plus `cap` lignes, l'arrête au-delà de `timeout`.
+    private static func mdfind(_ query: String, onlyIn: String?, cap: Int, timeout: TimeInterval) -> [String]? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+        var args: [String] = []
+        if let o = onlyIn { args += ["-onlyin", o] }
+        args.append(query)
+        p.arguments = args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+
+        var buffer = Data()
+        var lines: [String] = []
+        let lock = NSLock()
+        let finished = DispatchSemaphore(value: 0)
+        var signalled = false
+        func finishOnce() {
+            lock.lock(); defer { lock.unlock() }
+            if !signalled { signalled = true; finished.signal() }
         }
-        if !q.exts.isEmpty {
-            parts.append(NSCompoundPredicate(orPredicateWithSubpredicates:
-                q.exts.map { NSPredicate(format: "kMDItemFSName LIKE[cd] %@", "*.\($0)") }))
+        out.fileHandleForReading.readabilityHandler = { h in
+            let chunk = h.availableData
+            if chunk.isEmpty { finishOnce(); return }
+            lock.lock()
+            buffer.append(chunk)
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let line = String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self)
+                buffer.removeSubrange(buffer.startIndex...nl)
+                if !line.isEmpty { lines.append(line) }
+            }
+            let full = lines.count >= cap
+            lock.unlock()
+            if full { finishOnce() }
         }
-        if let d = q.since { parts.append(NSPredicate(format: "kMDItemFSContentChangeDate >= %@", d as NSDate)) }
-        if !q.includeFolders { parts.append(NSPredicate(format: "kMDItemContentType != 'public.folder'")) }
-        return NSCompoundPredicate(andPredicateWithSubpredicates: parts)
+        p.terminationHandler = { _ in
+            // Laisse le temps aux dernières lignes d'arriver.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { finishOnce() }
+        }
+        do { try p.run() } catch { out.fileHandleForReading.readabilityHandler = nil; return nil }
+        _ = finished.wait(timeout: .now() + timeout)
+        out.fileHandleForReading.readabilityHandler = nil
+        if p.isRunning { p.terminate() }
+        lock.lock(); defer { lock.unlock() }
+        return Array(lines.prefix(cap))
+    }
+
+    /// Les plus récents d'abord.
+    private static func newestFirst(_ urls: [URL], limit: Int) -> [URL] {
+        let dated = urls.map { u -> (URL, Date) in
+            let d = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            return (u, d ?? .distantPast)
+        }
+        return dated.sorted { $0.1 > $1.1 }.prefix(limit).map { $0.0 }
     }
 
     /// Ce qu'on ne montre jamais : bibliothèques, fichiers cachés, corbeille.
@@ -251,33 +356,38 @@ enum FileSearch {
     }
 
     /// Le parcours de secours : Bureau, Documents, Téléchargements (ou les
-    /// dossiers demandés), sans paquets ni fichiers cachés, 60 000 entrées
-    /// au plus.
-    private static func walk(_ q: FileQuery, limit: Int) -> [URL] {
+    /// dossiers demandés), sans paquets ni fichiers cachés, borné à
+    /// 40 000 entrées et à `budget` secondes.
+    private static func walk(_ q: FileQuery, limit: Int, budget: TimeInterval) -> [URL] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let roots = q.folders.isEmpty ? ["Desktop", "Documents", "Downloads"].map { home.appendingPathComponent($0) } : q.folders
-        let keys: [URLResourceKey] = [.isDirectoryKey, .contentModificationDateKey]
-        var out: [(URL, Date)] = []
+        let keys: [URLResourceKey] = [.isDirectoryKey]
+        let deadline = Date().addingTimeInterval(budget)
+        var out: [URL] = []
         var seen = 0
-        for root in roots {
+        outer: for root in roots {
             guard let en = fm.enumerator(at: root, includingPropertiesForKeys: keys,
                                          options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             for case let u as URL in en {
                 seen += 1
-                if seen > 60_000 { break }
-                let name = BudToolManager.normalize(u.lastPathComponent)
-                guard q.terms.allSatisfy({ name.contains($0) }) else { continue }
-                let rv = try? u.resourceValues(forKeys: Set(keys))
-                let dir = rv?.isDirectory ?? false
+                if seen > 40_000 || (seen % 500 == 0 && Date() > deadline) || out.count >= limit * 3 { break outer }
+                let ext = u.pathExtension.lowercased()
+                if !q.exts.isEmpty && !q.exts.contains(ext) { continue }
+                if !q.terms.isEmpty {
+                    let name = u.lastPathComponent.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                    guard q.terms.allSatisfy({ name.contains($0) }) else { continue }
+                }
+                let dir = (try? u.resourceValues(forKeys: Set(keys)))?.isDirectory ?? false
                 if dir && !q.includeFolders { continue }
-                if !q.exts.isEmpty && !q.exts.contains(u.pathExtension.lowercased()) { continue }
-                let d = rv?.contentModificationDate ?? .distantPast
-                if let since = q.since, d < since { continue }
-                out.append((u, d))
+                if let since = q.since {
+                    let d = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                    if (d ?? .distantPast) < since { continue }
+                }
+                out.append(u)
             }
         }
-        return out.sorted { $0.1 > $1.1 }.prefix(limit).map { $0.0 }
+        return out
     }
 
     // ─────────────────────────────────────────────────────────
@@ -300,59 +410,5 @@ enum FileSearch {
             bits.append(f.localizedString(for: d, relativeTo: Date()))
         }
         return "• \(u.lastPathComponent) — " + bits.joined(separator: " · ")
-    }
-}
-
-/// Une requête Spotlight, le temps d'une recherche. Elle s'arrête dès que
-/// la collecte initiale est faite (pas de suivi en direct), ou au bout de
-/// six secondes.
-final class SpotlightSearch: NSObject {
-    private let query = NSMetadataQuery()
-    private let limit: Int
-    private var done: (([URL]) -> Void)?
-    private var timeout: Timer?
-    private var observer: Any?
-
-    init(_ q: FileQuery, limit: Int, done: @escaping ([URL]) -> Void) {
-        self.limit = limit
-        self.done = done
-        super.init()
-        query.predicate = FileSearch.predicate(q)
-        if !q.folders.isEmpty {
-            query.searchScopes = q.folders
-        } else {
-            query.searchScopes = [q.everywhere ? NSMetadataQueryLocalComputerScope : NSMetadataQueryUserHomeScope]
-        }
-        query.sortDescriptors = [NSSortDescriptor(key: NSMetadataItemFSContentChangeDateKey, ascending: false)]
-    }
-
-    func start() {
-        observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: query,
-                                                          queue: .main) { [weak self] _ in self?.finish() }
-        timeout = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self] _ in self?.finish() }
-        if !query.start() { finish() }
-    }
-
-    func cancel() {
-        done = nil
-        finish()
-    }
-
-    private func finish() {
-        timeout?.invalidate(); timeout = nil
-        if let o = observer { NotificationCenter.default.removeObserver(o); observer = nil }
-        query.disableUpdates()
-        var urls: [URL] = []
-        for i in 0..<query.resultCount {
-            guard urls.count < limit,
-                  let item = query.result(at: i) as? NSMetadataItem,
-                  let path = item.value(forAttribute: NSMetadataItemPathKey) as? String,
-                  FileSearch.visible(path) else { continue }
-            urls.append(URL(fileURLWithPath: path))
-        }
-        query.stop()
-        let d = done
-        done = nil
-        d?(urls)
     }
 }
