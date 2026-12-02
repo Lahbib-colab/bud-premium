@@ -83,6 +83,32 @@ jobs:
 
           exit "$STATUS"
 
+      # Le client HomeKit de BUD, appairé pour de vrai à un accessoire
+      # HAP-python (implémentation indépendante) : code PIN, SRP-6a,
+      # Pair-Verify, lecture, écriture, notifications, refus attendus.
+      - name: Test HAP de bout en bout
+        if: matrix.os == 'macos-latest'
+        timeout-minutes: 8
+        run: |
+          python3 -m venv "$RUNNER_TEMP/hapenv"
+          "$RUNNER_TEMP/hapenv/bin/pip" install --quiet HAP-python
+          xcrun swiftc -O Sources/BudHAPCrypto.swift Sources/BudHAPClient.swift Tests/hap/main.swift \
+            -o "$RUNNER_TEMP/hapselftest"
+          rm -f /tmp/bud-hap-test.state
+          "$RUNNER_TEMP/hapenv/bin/python" Tests/hap/accessory.py 51826 031-45-154 > "$RUNNER_TEMP/acc.log" 2>&1 &
+          PID=$!
+          for i in $(seq 1 40); do grep -q '^ADRESSE' "$RUNNER_TEMP/acc.log" && break; sleep 1; done
+          sleep 4
+          ADDR="$(awk '/^ADRESSE/{print $2}' "$RUNNER_TEMP/acc.log")"
+          set +e
+          "$RUNNER_TEMP/hapselftest" "${ADDR:-127.0.0.1}" 51826 031-45-154
+          ST=$?
+          set -e
+          kill "$PID" 2>/dev/null || true
+          echo "── journal de l'accessoire ──"
+          tail -60 "$RUNNER_TEMP/acc.log"
+          exit "$ST"
+
       # L'installeur d'un seul fichier est versionné dans dist/. On vérifie
       # qu'il correspond aux sources du commit, sinon un utilisateur
       # téléchargerait une version périmée.
