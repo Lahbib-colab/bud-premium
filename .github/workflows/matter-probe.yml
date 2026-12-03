@@ -20,9 +20,9 @@ jobs:
           npm init -y >/dev/null
           npm i --silent @matter/examples
           ls node_modules/.bin | tr '\n' ' '; echo
-          (npx matter-light --passcode=20202021 --discriminator=3840 > "$RUNNER_TEMP/light.log" 2>&1 &)
+          (npx matter-device --passcode=20202021 --discriminator=3840 > "$RUNNER_TEMP/light.log" 2>&1 &)
           sleep 25
-          grep -iE "pairing|code|MT:|discriminator|error" "$RUNNER_TEMP/light.log" | head -30
+          tail -30 "$RUNNER_TEMP/light.log"
       - name: Sonde Matter.framework
         continue-on-error: true
         run: |

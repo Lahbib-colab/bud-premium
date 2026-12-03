@@ -72,9 +72,8 @@ _ = del.done.wait(timeout: .now() + 120)
 print(del.ok ? "✓ APPAIRÉ" : "✕ non appairé")
 if del.ok {
     let dev = MTRBaseDevice(nodeID: 1, controller: controller)
-    let onoff = MTRBaseClusterOnOff(device: dev, endpointID: 1, queue: .main)
     let s = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async {
+    if let onoff = MTRBaseClusterOnOff(device: dev, endpointID: 1, queue: DispatchQueue(label: "c")) {
         onoff.toggle { e in print("toggle :", e.map { "\($0)" } ?? "ok"); s.signal() }
     }
     _ = s.wait(timeout: .now() + 30)
