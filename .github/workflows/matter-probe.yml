@@ -1,0 +1,31 @@
+name: matter-probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: En-têtes Matter.framework
+        run: |
+          H="$(xcrun --show-sdk-path)/System/Library/Frameworks/Matter.framework/Headers"
+          ls "$H" | tr '\n' ' '; echo
+          for f in MTRKeypair.h MTRStorage.h MTRDeviceControllerFactory.h MTRDeviceControllerStartupParams.h MTRCommissioningParameters.h MTRDeviceAttestationDelegate.h MTRDeviceControllerDelegate.h MTRSetupPayload.h MTRDeviceController.h MTRBaseDevice.h; do
+            echo "════ $f"; grep -vE '^\s*(\*|/\*\*|//)' "$H/$f" | grep -E '\(|@property|@protocol|@interface|NS_SWIFT_NAME|API_|MTR_' | grep -vE '^\s*$' | head -120
+          done
+          echo "════ OnOff"; grep -nE "@interface MTRBaseClusterOnOff|toggleWithCompletion|onWithCompletion|offWithCompletion|readAttributeOnOffWithCompletion" "$H/MTRBaseClusters.h" | head
+      - name: Appareil Matter de test (matter.js)
+        run: |
+          mkdir -p "$RUNNER_TEMP/mjs" && cd "$RUNNER_TEMP/mjs"
+          npm init -y >/dev/null
+          npm i --silent @matter/examples
+          ls node_modules/.bin | tr '\n' ' '; echo
+          (npx matter-light --passcode=20202021 --discriminator=3840 > "$RUNNER_TEMP/light.log" 2>&1 &)
+          sleep 25
+          grep -iE "pairing|code|MT:|discriminator|error" "$RUNNER_TEMP/light.log" | head -30
+      - name: Sonde Matter.framework
+        continue-on-error: true
+        run: |
+          xcrun swiftc Tests/matter/probe.swift -o "$RUNNER_TEMP/probe" 2>&1 | grep -E "error|warning: .*deprecated" | head -60
+          "$RUNNER_TEMP/probe" 2>&1 | tail -80
+          echo "── appareil ──"; tail -40 "$RUNNER_TEMP/light.log"
