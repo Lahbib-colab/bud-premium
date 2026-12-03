@@ -227,6 +227,30 @@ FRAMEWORKS=(-framework Cocoa -framework IOKit -framework Carbon
             -framework Speech -framework AVFoundation
             -framework CoreAudio -framework AudioToolbox -framework SceneKit -framework WebKit -framework Contacts)
 
+# Matter : compilé si le SDK le fournit (macOS 14 ou plus récent), et lié
+# faiblement, pour que BUD démarre aussi sur Monterey, où il n'existe pas.
+SDK_PATH="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+SDK_VER="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo 0)"
+MATTER=0
+if [ -n "$SDK_PATH" ] && [ -d "$SDK_PATH/System/Library/Frameworks/Matter.framework" ] && [ "${SDK_VER%%.*}" -ge 14 ] 2>/dev/null; then
+  MATTER=1
+  FRAMEWORKS+=(-D BUD_MATTER -Xlinker -weak_framework -Xlinker Matter)
+  echo "Matter     : oui (SDK $SDK_VER, lien faible)"
+else
+  echo "Matter     : non (SDK ${SDK_VER} sans Matter.framework) — BUD le dira dans Maison"
+fi
+
+# Matter doit être lié faiblement : sinon BUD ne s'ouvrirait plus sur Monterey.
+check_weak_matter() {
+  [ "$MATTER" -eq 1 ] || return 0
+  local loads
+  loads="$(otool -l "$1" | grep -A2 'cmd LC_LOAD_DYLIB$' || true)"
+  if grep -q "Matter.framework" <<<"$loads"; then
+    echo "Matter est lié en dur dans $1 : BUD ne démarrerait pas sur macOS 12." >&2
+    exit 1
+  fi
+}
+
 # ─────────────────────────────────────────────────────────────────
 #  Compilation
 # ─────────────────────────────────────────────────────────────────
@@ -237,6 +261,7 @@ if [ "$MODE" = "check" ]; then
   # shellcheck disable=SC2086
   run_swiftc -O -suppress-warnings -swift-version 5 ${TARGET:+-target "$TARGET"} \
     "$SRC_DIR"/*.swift "${FRAMEWORKS[@]}" -o "$OUT"
+  check_weak_matter "$OUT"
   echo "Compilation du générateur d'icône…"
   run_swiftc -O -suppress-warnings -swift-version 5 ${TARGET:+-target "$TARGET"} \
     "$TOOLS_DIR/MakeIcon.swift" -framework Cocoa -o "$BUILD_TMP/budicon"
@@ -267,6 +292,7 @@ if [ "$UNIVERSAL" -eq 1 ]; then
       "$SRC_DIR"/*.swift "${FRAMEWORKS[@]}" -o "$BUILD_TMP/BUD-$A"
     SLICES+=("$BUILD_TMP/BUD-$A")
   done
+  for S in "${SLICES[@]}"; do check_weak_matter "$S"; done
   lipo -create "${SLICES[@]}" -output "$BIN"
   echo "Binaire universel : $(lipo -archs "$BIN")"
 else
@@ -360,6 +386,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <string>_kizboxdev._tcp</string>
     <string>_hap._tcp</string>
     <string>_matter._tcp</string>
+    <string>_matterc._udp</string>
   </array>
 </dict>
 </plist>

@@ -109,6 +109,33 @@ jobs:
           tail -60 "$RUNNER_TEMP/acc.log"
           exit "$ST"
 
+      # Le cœur Matter de BUD, appairé pour de vrai à un appareil Matter
+      # matter.js (implémentation indépendante) : code, certificats,
+      # commandes, reprise du réseau après redémarrage, retrait.
+      - name: Test Matter de bout en bout
+        if: matrix.os == 'macos-latest'
+        timeout-minutes: 10
+        run: |
+          mkdir -p "$RUNNER_TEMP/mjs"
+          (cd "$RUNNER_TEMP/mjs" && npm init -y >/dev/null && npm i --silent @matter/examples)
+          xcrun swiftc -D BUD_MATTER Sources/BudMatterCore.swift Tests/matter/main.swift -o "$RUNNER_TEMP/mattertest"
+          (cd "$RUNNER_TEMP/mjs" && npx matter-device --passcode=20202021 --discriminator=3840 > "$RUNNER_TEMP/device.log" 2>&1 &)
+          (Tests/matter/relay.sh "$RUNNER_TEMP/device.log" > "$RUNNER_TEMP/relay.log" 2>&1 &)
+          for i in $(seq 1 60); do grep -q "_matterc._udp" "$RUNNER_TEMP/relay.log" 2>/dev/null && break; sleep 1; done
+          sleep 2
+          set +e
+          "$RUNNER_TEMP/mattertest" 34970112332
+          ST=$?
+          set -e
+          echo "── relais ──"; cat "$RUNNER_TEMP/relay.log"
+          echo "── appareil ──"
+          sed $'s/\x1b\\[[0-9;]*m//g' "$RUNNER_TEMP/device.log" | grep -E "INFO|WARN|ERROR|OnOff is" \
+            | grep -vE "EHOSTUNREACH|MdnsServer|Expiring" | tail -40
+          pkill -f matter-device || true
+          pkill -f relay.sh || true
+          pkill dns-sd || true
+          exit "$ST"
+
       # L'installeur d'un seul fichier est versionné dans dist/. On vérifie
       # qu'il correspond aux sources du commit, sinon un utilisateur
       # téléchargerait une version périmée.

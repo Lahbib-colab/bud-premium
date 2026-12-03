@@ -89,14 +89,17 @@ enum BridgeKind: String, Codable, CaseIterable {
     case tahoma, aqara, aqaraG3, netatmo
     /// HomeKit en direct (code à 8 chiffres), et Apple Maison via Raccourcis.
     case hap, appleHome
+    /// Matter, réseau propre à BUD (second contrôleur possible).
+    case matter
 
     /// Les ponts « cloud / avancé » : identifiants de développeur ou jetons.
     static let cloudKinds: [BridgeKind] = [.tahoma, .aqara, .aqaraG3, .netatmo]
-    var isLocalHomeKit: Bool { self == .hap || self == .appleHome }
+    var isLocalHomeKit: Bool { self == .hap || self == .appleHome || self == .matter }
 
     var title: String {
         switch self {
         case .hap:     return "HomeKit local"
+        case .matter:  return "Matter"
         case .appleHome: return "Apple Maison"
         case .tahoma:  return "Somfy TaHoma"
         case .aqara:   return "Hub Aqara"
@@ -111,6 +114,7 @@ enum BridgeKind: String, Codable, CaseIterable {
         case .aqaraG3: return "video.fill"
         case .netatmo: return "thermometer"
         case .hap:     return "homekit"
+        case .matter:  return "circle.hexagongrid.fill"
         case .appleHome: return "house.fill"
         }
     }
@@ -123,6 +127,7 @@ enum BridgeKind: String, Codable, CaseIterable {
         case .netatmo: return "thermometer"
         case .hap:     return "house.fill"
         case .appleHome: return "square.stack.3d.up.fill"
+        case .matter:  return "circle.hexagongrid.fill"
         }
     }
 }
@@ -963,6 +968,7 @@ final class SmartHomeHub {
         case .netatmo: return NetatmoHeatingProvider(b)
         case .hap:     return HAPLocalProvider(b)
         case .appleHome: return AppleHomeProvider(b)
+        case .matter:  return MatterProvider(b)
         }
     }
 

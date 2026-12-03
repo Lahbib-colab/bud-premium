@@ -2,6 +2,23 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.34 — Matter · Maison lisible
+
+**Matter, directement.** BUD a son propre réseau Matter, sur ce Mac (framework Matter d'Apple, macOS 13.3 ou plus récent) :
+- **Ajouter un pont → Matter** : le code d'appairage à 11 chiffres (mis en forme `3497-011-2332`) ou le texte du QR code `MT:…`.
+- **Déjà dans Apple Maison ?** Matter accepte plusieurs contrôleurs : dans l'app Maison, « Activer le mode d'appairage » donne un code temporaire ; BUD s'ajoute en second contrôleur, l'appareil reste dans Apple Maison.
+- **Détection** : les appareils Matter en mode d'appairage (`_matterc._udp`) apparaissent avec « Appairer · Matter ».
+- **Pilotage** : lampes et prises (marche/arrêt, niveau), volets (ouvrir, fermer, stop, position), thermostats (consigne, mode), capteurs de température, d'humidité, de contact et de présence, batterie. Un pont Matter (hub) montre chacun de ses appareils reliés. Cartes avec le badge **Matter** dans l'onglet Homekits.
+- **Retirer** fait quitter le réseau de BUD à chaque appareil (RemoveFabric) ; ils restent dans leurs autres réseaux.
+- La clé de la racine, l'IPK et le stockage du contrôleur restent au trousseau. Sur macOS 12, ou avec un SDK sans Matter, BUD dit pourquoi Matter manque ; le framework est lié faiblement et BUD démarre toujours sur Monterey (vérifié à la compilation).
+- **Vérifié pour de vrai** : la CI appaire le cœur Matter de BUD à un appareil **matter.js** (implémentation indépendante) : code, certificats, session sécurisée, commandes, relecture, reprise du réseau après redémarrage, retrait.
+
+**Maison sans texte rogné**
+- La fenêtre « Ajouter un pont » défile : plus aucun champ ni bouton coupé, quelle que soit la hauteur (les formulaires Aqara et HomeKit débordaient).
+- Les notes s'adaptent à leur texte au lieu d'un nombre de lignes fixe.
+- Onglet Homekits : titre, résumé et état sur des lignes séparées ; l'écran d'accueil a la place de tout son texte.
+- Grille Natif : des tuiles plus larges (au moins 230 points), et le nom complet, la pièce et le dernier message au survol de chaque tuile et carte.
+
 ## 26.33 — Maison : HomeKit en local, sans cloud ni clés de développeur
 
 **HomeKit direct, par le code à 8 chiffres.** BUD devient lui-même un contrôleur HomeKit :

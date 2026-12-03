@@ -375,7 +375,7 @@ final class SensorTile: HomeTileBase {
 
 final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
     /// HomeKit direct (par défaut), Apple Maison, ou les ponts cloud.
-    enum Mode { case hap, apple, cloud }
+    enum Mode { case hap, matter, apple, cloud }
 
     private var mode: Mode
     private var kind: BridgeKind            // le pont cloud choisi (mode avancé)
@@ -393,6 +393,7 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
     /// L'accessoire HomeKit choisi dans la détection.
     private var target: HomeAnnounce?
     private var pinField: NSTextField?
+    private var matterField: NSTextField?
     private var pairButton: GlassButton?
     private var pairing = false
     private var pairedHelp = false
@@ -402,6 +403,7 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
         switch editing?.kind {
         case .hap?: mode = .hap
         case .appleHome?: mode = .apple
+        case .matter?: mode = .matter
         case .some: mode = .cloud
         case nil: mode = start ?? .hap
         }
@@ -422,10 +424,12 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
     private func build() {
         let keep = (status.stringValue, status.textColor)
         let pinKeep = pinField?.stringValue ?? ""
+        let matterKeep = matterField?.stringValue ?? ""
         subviews.forEach { $0.removeFromSuperview() }
         card.subviews.forEach { $0.removeFromSuperview() }
         fields = [:]
         pinField = nil
+        matterField = nil
         pairButton = nil
         regionPop = nil
         let W: CGFloat = min(540, bounds.width - 30), H: CGFloat = min(500, bounds.height - 30)
@@ -440,11 +444,12 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
         card.addSubview(mkLabel(existing == nil ? "Ajouter un pont" : "Modifier « \(existing!.name) »",
                                 NSRect(x: 20, y: H - 40, width: W - 240, height: 22), 16, .bold))
         if existing == nil {
-            let modes: [Mode] = [.hap, .apple, .cloud]
+            let modes: [Mode] = [.hap, .matter, .apple, .cloud]
             let seg = SegmentedBar(frame: NSRect(x: 20, y: H - 84, width: W - 40, height: 34),
-                                   items: [.init(title: "HomeKit local · code", icon: "house.fill"),
+                                   items: [.init(title: "HomeKit", icon: "house.fill"),
+                                           .init(title: "Matter", icon: "circle.hexagongrid.fill"),
                                            .init(title: "Apple Maison", icon: "square.stack.3d.up.fill"),
-                                           .init(title: "Avancé · Cloud", icon: "cloud.fill")],
+                                           .init(title: "Cloud", icon: "cloud.fill")],
                                    selected: modes.firstIndex(of: mode) ?? 0)
             seg.onSelect = { [weak self] i in self?.mode = modes[i]; self?.build() }
             card.addSubview(seg)
@@ -580,6 +585,49 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
             form.addSubview(adv)
             y -= 34
 
+        // ── Matter : code d'appairage, second contrôleur possible ──
+        case .matter:
+            if let why = MatterService.unavailableReason {
+                note("Matter n'est pas disponible ici : " + why)
+                break
+            }
+            note("Le code d'appairage Matter a 11 chiffres (sous le QR code de l'appareil ou sur sa notice) ; "
+                 + "le texte du QR code « MT:… » marche aussi. BUD crée son propre réseau Matter, sur ce Mac.")
+            note("Déjà dans Apple Maison ? Dans l'app Maison : touchez l'appareil → Réglages → « Activer le mode "
+                 + "d'appairage ». Un code temporaire s'affiche : saisissez-le ici. L'appareil reste dans Apple Maison, "
+                 + "BUD s'y ajoute en second contrôleur.")
+            if let t = target, t.isMatter {
+                let l = mkLabel("Appareil : \(t.name) · \(t.categoryLabel)", NSRect(x: 20, y: y - 18, width: W - 40, height: 16),
+                                11.5, .semibold, alpha: 0.85)
+                l.toolTip = t.name
+                form.addSubview(l)
+                y -= 26
+            }
+            field("name", "Nom (facultatif)", value: target?.isMatter == true ? target!.name : "", placeholder: "ex. Lampe du salon")
+            form.addSubview(mkLabel("Code Matter", NSRect(x: 20, y: y - 24, width: 146, height: 16), 11.5, .semibold, alpha: 0.75))
+            let code = NSTextField(frame: NSRect(x: 170, y: y - 32, width: 170, height: 32))
+            code.placeholderString = "3497-011-2332"
+            code.font = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+            code.alignment = .center
+            code.bezelStyle = .roundedBezel
+            code.stringValue = matterKeep
+            code.delegate = self
+            form.addSubview(code)
+            matterField = code
+            let go = GlassButton(frame: NSRect(x: 350, y: y - 32, width: W - 370, height: 32),
+                                 title: pairing ? "Appairage…" : "Appairer avec BUD", icon: "link", prominent: true, compact: true)
+            go.enabledFlag = !pairing
+            go.onClick = { [weak self] _ in self?.pairMatter() }
+            form.addSubview(go)
+            pairButton = go
+            y -= 46
+            if let e = existing, e.kind == .matter {
+                let n = MatterService.nodes(e)
+                note(n.isEmpty ? "Aucun appareil Matter appairé."
+                     : "Appairés : " + n.map { $0.name.isEmpty ? "nœud \($0.id)" : $0.name }.joined(separator: ", ")
+                       + ". « Retirer » fait quitter le réseau de BUD à chacun (ils restent dans leurs autres réseaux).")
+            }
+
         // ── Apple Maison par Raccourcis ──
         case .apple:
             note("Vos accessoires restent dans l'app Maison d'Apple. macOS n'ouvre pas HomeKit aux apps comme BUD : "
@@ -676,7 +724,7 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                 go.onClick = { [weak self] _ in self?.netatmoConnect() }
                 form.addSubview(go)
                 y -= 36
-            case .hap, .appleHome:
+            case .hap, .appleHome, .matter:
                 break
             }
         }
@@ -731,6 +779,11 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
 
     /// Le code se met en forme pendant la frappe : 123-45-678.
     func controlTextDidChange(_ n: Notification) {
+        if let f = n.object as? NSTextField, f === matterField {
+            let out = MatterSetupCode.format(f.stringValue)
+            if out != f.stringValue { f.stringValue = out }
+            return
+        }
         guard let f = n.object as? NSTextField, f === pinField else { return }
         let d = Array(f.stringValue.filter { $0.isNumber && $0.isASCII }.prefix(8))
         var out = ""
@@ -813,8 +866,19 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                 b.onClick = { [weak self] _ in self?.useHAP(a) }
                 doc.addSubview(b)
             } else if a.isMatter {
-                let b = GlassButton(frame: bx, title: "Via Apple Maison", icon: "square.stack.3d.up.fill", compact: true)
-                b.onClick = { [weak self] _ in self?.foundPanel = nil; self?.mode = .apple; self?.build() }
+                let b = GlassButton(frame: bx, title: a.matterCommissionable ? "Appairer · Matter" : "Matter",
+                                    icon: "circle.hexagongrid.fill", prominent: a.matterCommissionable, compact: true)
+                b.onClick = { [weak self] _ in
+                    guard let s = self else { return }
+                    s.target = a
+                    s.foundPanel = nil
+                    s.mode = .matter
+                    s.build()
+                    s.say(a.matterCommissionable ? "Mode d'appairage ouvert : saisissez le code Matter de l'appareil."
+                          : "Cet appareil Matter est déjà dans un réseau : ouvrez son mode d'appairage dans l'app Maison pour obtenir un code.",
+                          ok: a.matterCommissionable ? true : nil)
+                    s.window?.makeFirstResponder(s.matterField)
+                }
                 doc.addSubview(b)
             } else if let k = a.suggested {
                 let b = GlassButton(frame: bx, title: "Utiliser · \(k.title)", icon: k.safeIcon, prominent: true, compact: true)
@@ -866,7 +930,7 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
             say("Hub Aqara trouvé\(at). En mode cloud, Appid, Keyid et AppKey restent à saisir.", ok: nil)
         case .netatmo:
             say("Équipement Netatmo trouvé\(at). En mode cloud, Client ID et secret restent à saisir.", ok: nil)
-        case .hap, .appleHome:
+        case .hap, .appleHome, .matter:
             break
         }
     }
@@ -927,7 +991,49 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
         }
     }
 
+    private func pairMatter() {
+        guard !pairing else { return }
+        guard MatterSetupCode.normalize(matterField?.stringValue ?? "") != nil else {
+            return say("Code Matter invalide : 11 chiffres (ex. 3497-011-2332), ou le texte du QR code « MT:… ».", ok: false)
+        }
+        pairing = true
+        pairButton?.title = "Appairage…"
+        pairButton?.enabledFlag = false
+        SmartHomeHub.shared.onMood?(.working, 60)
+        let name = v("name")
+        MatterService.commission(code: matterField?.stringValue ?? "", name: name,
+                                 progress: { [weak self] m in self?.say(m, ok: nil) }) { [weak self] r in
+            guard let s = self else { return }
+            s.pairing = false
+            s.pairButton?.title = "Appairer avec BUD"
+            s.pairButton?.enabledFlag = true
+            switch r {
+            case .success(let res):
+                s.matterField?.stringValue = ""
+                s.existing = SmartHomeHub.shared.bridges.first { $0.id == MatterService.bridgeID }
+                s.say("✓ Appairé au réseau Matter de BUD (nœud \(String(res.node, radix: 16))). "
+                      + (res.attested ? "Authenticité du fabricant vérifiée." : "Authenticité du fabricant non vérifiée par BUD.")
+                      + " Il apparaît dans l'onglet Homekits.", ok: true)
+                SmartHomeHub.shared.onMood?(.happy, 3)
+            case .failure(let e):
+                s.say("✕ " + e.message, ok: false)
+                SmartHomeHub.shared.onMood?(.sad, 3)
+            }
+        }
+    }
+
     private func removeBridge(_ b: BridgeConfig) {
+        if b.kind == .matter, let p = SmartHomeHub.shared.provider(b.id) as? MatterProvider {
+            say("Retrait du réseau Matter de BUD sur chaque appareil…", ok: nil)
+            p.unpairAll { [weak self] failures in
+                SmartHomeHub.shared.remove(b.id)
+                if failures.isEmpty { self?.close() } else {
+                    self?.existing = nil
+                    self?.say("Retiré de BUD. Certains appareils n'ont pas pu être prévenus : " + failures.joined(separator: " ; "), ok: false)
+                }
+            }
+            return
+        }
         guard b.kind == .hap, let p = SmartHomeHub.shared.provider(b.id) as? HAPLocalProvider else {
             SmartHomeHub.shared.remove(b.id)
             return close()
@@ -966,7 +1072,7 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                        secrets = ["appKey": v("appKey")]
         case .aqaraG3: params = ["room": v("room")]; secrets = ["rtsp": v("rtsp")]
         case .netatmo: params = ["clientId": v("clientId"), "redirect": v("redirect")]; secrets = ["clientSecret": v("clientSecret")]
-        case .hap, .appleHome: break
+        case .hap, .appleHome, .matter: break
         }
         let b = BridgeConfig(id: bid, kind: kind, name: v("name").isEmpty ? kind.title : v("name"), params: params)
         SmartHomeHub.shared.upsert(b, secrets: secrets)

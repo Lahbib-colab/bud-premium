@@ -35,7 +35,9 @@ struct HomeAnnounce {
     var deviceID: String? = nil   // HomeKit : identifiant d'appairage (TXT id)
 
     var isHAP: Bool { service == "_hap._tcp" }
-    var isMatter: Bool { service == "_matter._tcp" }
+    var isMatter: Bool { service == "_matter._tcp" || service == "_matterc._udp" }
+    /// Matter en mode d'appairage (fenêtre ouverte) : prêt pour BUD.
+    var matterCommissionable: Bool { service == "_matterc._udp" }
     /// HomeKit : prêt à être appairé (sf = 1), ou déjà pris par un contrôleur.
     var pairable: Bool { paired == false }
 
@@ -56,7 +58,7 @@ struct HomeAnnounce {
         case 18: return "Sonnette vidéo"
         case 20: return "Chauffage"
         case 32: return "Téléviseur"
-        default: return service == "_kizboxdev._tcp" ? "Box TaHoma" : (isMatter ? "Matter" : "Accessoire")
+        default: return service == "_kizboxdev._tcp" ? "Box TaHoma" : (matterCommissionable ? "Matter · mode d'appairage" : (isMatter ? "Matter" : "Accessoire"))
         }
     }
 
@@ -85,7 +87,7 @@ enum HomeNetworkScan {
         var failure: String?
         var browsers: [NWBrowser] = []
 
-        for type in ["_hap._tcp", "_matter._tcp", "_kizboxdev._tcp"] {
+        for type in ["_hap._tcp", "_matter._tcp", "_matterc._udp", "_kizboxdev._tcp"] {
             let b = NWBrowser(for: .bonjourWithTXTRecord(type: type, domain: nil), using: .tcp)
             b.stateUpdateHandler = { st in
                 switch st {
@@ -133,7 +135,7 @@ enum HomeNetworkScan {
             group.enter()
             var item = a
             var left = true
-            let c = NWConnection(to: ep, using: .tcp)
+            let c = NWConnection(to: ep, using: a.service.hasSuffix("._udp") ? .udp : .tcp)
             let finish = {
                 guard left else { return }
                 left = false

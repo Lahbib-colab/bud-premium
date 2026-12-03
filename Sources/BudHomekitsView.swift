@@ -16,6 +16,7 @@ import Cocoa
 
 private let hapBadge = NSColor(calibratedRed: 0.36, green: 0.84, blue: 0.62, alpha: 1)
 private let appleBadge = NSColor(calibratedRed: 1.00, green: 0.66, blue: 0.30, alpha: 1)
+private let matterBadge = NSColor(calibratedRed: 0.55, green: 0.62, blue: 1.00, alpha: 1)
 
 // ─────────────────────────────────────────────────────────
 //  Une carte
@@ -72,6 +73,8 @@ final class HomeGlassCard: NSView {
 
     private var card: String { device.native["card"] ?? device.kind.rawValue }
     private var isHAP: Bool { device.native["proto"] == "hap" }
+    private var isApple: Bool { device.native["proto"] == "apple" }
+    private var isMatter: Bool { device.native["proto"] == "matter" }
     private var online: Bool { device.reachable && !device.stale && device.native["error"] == nil }
 
     private var tint: NSColor {
@@ -128,7 +131,7 @@ final class HomeGlassCard: NSView {
         case .camera:
             return image == nil ? "Caméra" : ""
         default:
-            if let t = device.measured, device.native["text"] == nil || isHAP {
+            if let t = device.measured, device.native["text"] == nil || !isApple {
                 return String(format: "%.1f°", t).replacingOccurrences(of: ".", with: ",")
             }
             if let t = device.native["text"], !t.isEmpty { return String(t.prefix(28)) }
@@ -199,7 +202,7 @@ final class HomeGlassCard: NSView {
                 SmartHomeHub.shared.refresh(kinds: [.hap]) { self?.note = nil }
             }
         case (_, .plug):
-            if device.isOn == nil && !isHAP {
+            if device.isOn == nil && isApple {
                 // Raccourcis sans « État » : deux boutons, aucun état supposé.
                 let w = (inner - 8) / 2
                 button("Allumer", "power", 14, w) { [weak self] in self?.send(.power(true)) }
@@ -313,8 +316,8 @@ final class HomeGlassCard: NSView {
         drawSymbol(icon, center: NSPoint(x: disc.midX, y: disc.midY), size: 13, weight: .semibold, color: .white)
 
         // Badge de connexion.
-        let badge = isHAP ? "HAP Local" : "Apple Maison"
-        let bc = isHAP ? hapBadge : appleBadge
+        let badge = isHAP ? "HAP Local" : (isMatter ? "Matter" : "Apple Maison")
+        let bc = isHAP ? hapBadge : (isMatter ? matterBadge : appleBadge)
         let bw = textWidth(badge, size: 9.5, weight: .bold) + 14
         let br = NSRect(x: b.maxX - bw - 12, y: b.maxY - 32, width: bw, height: 17)
         bc.withAlphaComponent(0.18).setFill()
@@ -358,7 +361,7 @@ final class HomeGlassCard: NSView {
             NSBezierPath(ovalIn: dot).fill()
             var text = online ? "En ligne" : (device.stale ? "Hors ligne · dernière valeur" : "Hors ligne")
             if let e = err { text = "✕ " + e }
-            if !isHAP && err == nil && device.native["state"] == nil && card != "scene" { text = "via Raccourcis · sans « État »" }
+            if isApple && err == nil && device.native["state"] == nil && card != "scene" { text = "via Raccourcis · sans « État »" }
             let d = detailText
             if !d.isEmpty && err == nil { text += " · " + d }
             drawString(text, in: lineR, size: 10.5, weight: .medium,
@@ -395,7 +398,7 @@ final class HomekitsTabView: NSView {
         summary.autoresizingMask = [.width, .minYMargin]
         summary.lineBreakMode = .byTruncatingTail
         addSubview(summary)
-        let title = mkLabel("HomeKit local et Apple Maison", NSRect(x: 0, y: H - 28, width: max(80, W - 410), height: 18), 13, .bold)
+        let title = mkLabel("HomeKit, Matter, Apple Maison", NSRect(x: 0, y: H - 28, width: max(80, W - 410), height: 18), 13, .bold)
         title.autoresizingMask = [.minYMargin]
         title.lineBreakMode = .byTruncatingTail
         addSubview(title)
@@ -431,7 +434,7 @@ final class HomekitsTabView: NSView {
 
     /// Relevé en arrivant, puis toutes les 20 s tant que l'onglet est visible.
     func start() {
-        SmartHomeHub.shared.refresh(kinds: [.hap, .appleHome])
+        SmartHomeHub.shared.refresh(kinds: [.hap, .appleHome, .matter])
         guard timer == nil else { return }
         let t = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
             guard let s = self, !s.isHiddenOrHasHiddenAncestor, s.window?.isVisible == true else { return }
@@ -464,8 +467,9 @@ final class HomekitsTabView: NSView {
         }
         let hap = list.filter { $0.native["proto"] == "hap" && $0.native["card"] != "bridge" }.count
         let apple = list.filter { $0.native["proto"] == "apple" }.count
-        summary.stringValue = list.isEmpty ? "Aucun accessoire HomeKit relié à BUD"
-            : "\(hap) accessoire\(hap > 1 ? "s" : "") HomeKit local · \(apple) action\(apple > 1 ? "s" : "") Apple Maison"
+        let matter = list.filter { $0.native["proto"] == "matter" }.count
+        summary.stringValue = list.isEmpty ? "Aucun appareil HomeKit, Matter ou Apple Maison relié à BUD"
+            : "\(hap) HomeKit local · \(matter) Matter · \(apple) action\(apple > 1 ? "s" : "") Apple Maison"
         if !syncing {
             let errs = local.compactMap { b in hub.errors[b.id].map { "\(b.name) : \($0)" } }
             if let e = errs.first { say("✕ " + e, ok: false) }
@@ -542,9 +546,9 @@ final class HomekitsTabView: NSView {
         text("Sans portail développeur, sans clé d'API. Deux chemins, au choix ou ensemble :",
              NSRect(x: 22, y: ph - 74, width: pw - 44, height: 32), 11.5, .medium, 0.6)
         let colW = (pw - 58) / 2
-        text("① HomeKit direct", NSRect(x: 22, y: ph - 100, width: colW, height: 18), 13, .semibold, 1)
-        text("BUD s'appaire à l'appareil avec le code à 8 chiffres imprimé dessus, puis le pilote sur votre réseau. "
-             + "L'appareil ne doit pas déjà être dans Apple Maison.",
+        text("① HomeKit ou Matter, en direct", NSRect(x: 22, y: ph - 100, width: colW, height: 18), 13, .semibold, 1)
+        text("BUD s'appaire avec le code de l'appareil, puis le pilote sur votre réseau. Matter : même s'il est déjà "
+             + "dans Apple Maison (app Maison → « Activer le mode d'appairage »). HomeKit : seulement hors d'Apple Maison.",
              NSRect(x: 22, y: 62, width: colW, height: ph - 166), 11, .regular, 0.62, lines: 6)
         text("② Apple Maison", NSRect(x: 36 + colW, y: ph - 100, width: colW, height: 18), 13, .semibold, 1)
         text("Vos accessoires restent dans l'app Maison ; BUD lance les raccourcis du dossier « \(ShortcutsHomeBridge.folder) » "
