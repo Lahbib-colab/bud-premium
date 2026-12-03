@@ -35,7 +35,7 @@ final class HomeGlassCard: NSView {
     private var controls: [NSView] = []
     private var toggle: NSSwitch?
     private var busy = false { didSet { face.needsDisplay = true } }
-    private var note: (Bool, String)? { didSet { face.needsDisplay = true } }
+    private var note: (Bool, String)? { didSet { face.needsDisplay = true; updateTip() } }
     private var image: NSImage?
     private var pendingSetpoint: Double?
     private var debounce: DispatchWorkItem?
@@ -61,8 +61,14 @@ final class HomeGlassCard: NSView {
         addSubview(face)
         buildControls()
         updateBorder()
+        updateTip()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    private func updateTip() {
+        toolTip = [device.name, device.room, device.native["model"], device.native["error"], note?.1]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
 
     private var card: String { device.native["card"] ?? device.kind.rawValue }
     private var isHAP: Bool { device.native["proto"] == "hap" }
@@ -154,6 +160,7 @@ final class HomeGlassCard: NSView {
         if signature != builtFor { buildControls() }
         if !busy { toggle?.state = d.isOn == true ? .on : .off }
         updateBorder()
+        updateTip()
         face.needsDisplay = true
     }
 
@@ -382,11 +389,16 @@ final class HomekitsTabView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         let W = frame.width, H = frame.height
-        summary.frame = NSRect(x: 0, y: H - 26, width: W - 420, height: 18)
+        summary.frame = NSRect(x: 0, y: H - 58, width: W, height: 18)
         summary.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         summary.textColor = TH.dim(0.7)
-        summary.autoresizingMask = [.minYMargin]
+        summary.autoresizingMask = [.width, .minYMargin]
+        summary.lineBreakMode = .byTruncatingTail
         addSubview(summary)
+        let title = mkLabel("HomeKit local et Apple Maison", NSRect(x: 0, y: H - 28, width: max(80, W - 410), height: 18), 13, .bold)
+        title.autoresizingMask = [.minYMargin]
+        title.lineBreakMode = .byTruncatingTail
+        addSubview(title)
 
         let pair = GlassButton(frame: NSRect(x: W - 150, y: H - 32, width: 150, height: 28),
                                title: "Appairer (code)", icon: "plus", prominent: true, compact: true)
@@ -401,13 +413,13 @@ final class HomekitsTabView: NSView {
         syncButton.autoresizingMask = [.minXMargin, .minYMargin]
         addSubview(syncButton)
 
-        status.frame = NSRect(x: 0, y: H - 56, width: W, height: 18)
+        status.frame = NSRect(x: 0, y: H - 78, width: W, height: 18)
         status.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         status.lineBreakMode = .byTruncatingTail
         status.autoresizingMask = [.width, .minYMargin]
         addSubview(status)
 
-        scroll.frame = NSRect(x: 0, y: 0, width: W, height: H - 64)
+        scroll.frame = NSRect(x: 0, y: 0, width: W, height: H - 86)
         scroll.autoresizingMask = [.width, .height]
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -501,7 +513,7 @@ final class HomekitsTabView: NSView {
     private func showEmpty() {
         let W = scroll.contentSize.width
         grid.frame = NSRect(x: 0, y: 0, width: W, height: scroll.contentSize.height)
-        let pw = min(620, W - 20), ph: CGFloat = 250
+        let pw = min(620, W - 20), ph: CGFloat = 272
         let panel = NSView(frame: NSRect(x: (W - pw) / 2, y: 20, width: pw, height: ph))
         panel.wantsLayer = true
         panel.layer?.cornerRadius = 20
@@ -522,21 +534,22 @@ final class HomekitsTabView: NSView {
             l.frame = r
             l.font = NSFont.systemFont(ofSize: size, weight: w)
             l.textColor = NSColor.white.withAlphaComponent(a)
-            l.maximumNumberOfLines = lines
+            l.maximumNumberOfLines = 0
+            l.toolTip = s
             panel.addSubview(l)
         }
         text("Votre maison HomeKit, en local", NSRect(x: 22, y: ph - 44, width: pw - 44, height: 24), 17, .bold, 1)
         text("Sans portail développeur, sans clé d'API. Deux chemins, au choix ou ensemble :",
-             NSRect(x: 22, y: ph - 70, width: pw - 44, height: 18), 11.5, .medium, 0.6)
+             NSRect(x: 22, y: ph - 74, width: pw - 44, height: 32), 11.5, .medium, 0.6)
         let colW = (pw - 58) / 2
         text("① HomeKit direct", NSRect(x: 22, y: ph - 100, width: colW, height: 18), 13, .semibold, 1)
         text("BUD s'appaire à l'appareil avec le code à 8 chiffres imprimé dessus, puis le pilote sur votre réseau. "
              + "L'appareil ne doit pas déjà être dans Apple Maison.",
-             NSRect(x: 22, y: 64, width: colW, height: 66), 11, .regular, 0.62, lines: 5)
+             NSRect(x: 22, y: 62, width: colW, height: ph - 166), 11, .regular, 0.62, lines: 6)
         text("② Apple Maison", NSRect(x: 36 + colW, y: ph - 100, width: colW, height: 18), 13, .semibold, 1)
         text("Vos accessoires restent dans l'app Maison ; BUD lance les raccourcis du dossier « \(ShortcutsHomeBridge.folder) » "
              + "(allumer, fermer, scènes, état).",
-             NSRect(x: 36 + colW, y: 64, width: colW, height: 66), 11, .regular, 0.62, lines: 5)
+             NSRect(x: 36 + colW, y: 62, width: colW, height: ph - 166), 11, .regular, 0.62, lines: 6)
         let a = GlassButton(frame: NSRect(x: 22, y: 20, width: colW, height: 32), title: "Détecter et appairer",
                             icon: "dot.radiowaves.left.and.right", prominent: true, compact: true)
         a.onClick = { [weak self] _ in self?.onPair?() }

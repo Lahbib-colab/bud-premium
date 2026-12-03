@@ -21,11 +21,33 @@ jobs:
           npm i --silent @matter/examples
           ls node_modules/.bin | tr '\n' ' '; echo
           (npx matter-device --passcode=20202021 --discriminator=3840 > "$RUNNER_TEMP/light.log" 2>&1 &)
+          # La multidiffusion de matter.js échoue sur ces machines virtuelles
+          # (EHOSTUNREACH) : ses annonces sont relayées par mDNSResponder.
+          cat > "$RUNNER_TEMP/relay.sh" <<'SH'
+          #!/bin/bash
+          seen=""
+          tail -n +1 -F "$1" | sed -u $'s/\x1b\[[0-9;]*m//g' | grep --line-buffered -oE "qname: [^ ]+ port: [0-9]+" |
+          while read -r _ q _ p; do
+            case " $seen " in *" $q "*) continue;; esac
+            seen="$seen $q"
+            inst="${q%%._*}"; type="${q#*.}"; type="${type%.local}"
+            echo "relais : $inst $type $p"
+            if [ "$type" = "_matterc._udp" ]; then
+              dns-sd -R "$inst" "_matterc._udp,_L3840,_S15,_CM" local "$p" D=3840 CM=1 VP=65521+32768 >/dev/null 2>&1 &
+            else
+              dns-sd -R "$inst" "$type" local "$p" >/dev/null 2>&1 &
+            fi
+          done
+          SH
+          chmod +x "$RUNNER_TEMP/relay.sh"
+          ("$RUNNER_TEMP/relay.sh" "$RUNNER_TEMP/light.log" > "$RUNNER_TEMP/relay.log" 2>&1 &)
           sleep 25
-          tail -30 "$RUNNER_TEMP/light.log"
+          cat "$RUNNER_TEMP/relay.log"
+          (dns-sd -B _matterc._udp local & P=$!; sleep 5; kill $P) || true
       - name: Sonde Matter.framework
         continue-on-error: true
         run: |
           xcrun swiftc Tests/matter/probe.swift -o "$RUNNER_TEMP/probe" 2>&1 | grep -E "error|warning: .*deprecated" | head -60
           "$RUNNER_TEMP/probe" 2>&1 | tail -80
-          echo "── appareil ──"; tail -40 "$RUNNER_TEMP/light.log"
+          echo "── relais ──"; cat "$RUNNER_TEMP/relay.log"
+          echo "── appareil ──"; sed $'s/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/light.log" | grep -vE "EHOSTUNREACH|Socket created|Initialize multicast|Announcement Generator" | tail -60

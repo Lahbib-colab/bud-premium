@@ -27,13 +27,19 @@ final class FlippedView: NSView {
 class HomeTileBase: NSView {
     var device: HomeDevice
     var busy = false { didSet { needsDisplay = true } }
-    var note: (Bool, String)? { didSet { needsDisplay = true } }
+    var note: (Bool, String)? { didSet { needsDisplay = true; updateTip() } }
 
     init(frame: NSRect, device: HomeDevice) {
         self.device = device
         super.init(frame: frame)
         wantsLayer = true
         menu = makeMenu()
+        updateTip()
+    }
+
+    /// Le texte complet au survol : nom, pièce, dernier message.
+    func updateTip() {
+        toolTip = [device.name, device.room, note?.1].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -450,26 +456,36 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
             detect.onClick = { [weak self] _ in self?.detect() }
             card.addSubview(detect)
         }
-        var y = existing == nil ? H - 108 : H - 64
-        func note(_ t: String, lines: Int = 3) {
-            let h = CGFloat(lines) * 13 + 4
+        // Le formulaire défile : rien n'est rogné, quelle que soit la hauteur.
+        let top = existing == nil ? H - 100 : H - 56
+        let formScroll = NSScrollView(frame: NSRect(x: 0, y: 100, width: W, height: top - 100))
+        formScroll.drawsBackground = false
+        formScroll.hasVerticalScroller = true
+        formScroll.autohidesScrollers = true
+        formScroll.verticalScrollElasticity = .allowed
+        let form = NSView(frame: NSRect(x: 0, y: 0, width: W, height: 4000))
+        var y: CGFloat = 4000 - 8
+        func note(_ t: String, lines: Int = 0) {
             let l = NSTextField(wrappingLabelWithString: t)
-            l.frame = NSRect(x: 20, y: y - h, width: W - 40, height: h)
             l.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
             l.textColor = TH.dim(0.6)
-            l.maximumNumberOfLines = lines
-            card.addSubview(l)
+            l.maximumNumberOfLines = 0
+            let h = ceil(l.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: W - 40, height: 2000)).height ?? 40) + 2
+            l.frame = NSRect(x: 20, y: y - h, width: W - 40, height: h)
+            form.addSubview(l)
             y -= h + 8
         }
         func field(_ key: String, _ label: String, secure: Bool = false, value: String = "", placeholder: String = "") {
-            card.addSubview(mkLabel(label, NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+            let lab = mkLabel(label, NSRect(x: 20, y: y - 18, width: 146, height: 16), 11.5, .semibold, alpha: 0.75)
+            lab.toolTip = label
+            form.addSubview(lab)
             let f: NSTextField = secure ? NSSecureTextField(frame: .zero) : NSTextField(frame: .zero)
             f.frame = NSRect(x: 170, y: y - 22, width: W - 190, height: 24)
             f.stringValue = value
             f.placeholderString = placeholder
             f.bezelStyle = .roundedBezel
             f.font = NSFont.systemFont(ofSize: 12)
-            card.addSubview(f)
+            form.addSubview(f)
             fields[key] = f
             y -= 32
         }
@@ -484,7 +500,7 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
             note("Le code d'installation HomeKit — 8 chiffres, au format 123-45-678 — est imprimé sur l'appareil, "
                  + "sa notice ou sa boîte. BUD s'appaire directement, sur votre réseau local : ni cloud, ni compte développeur. "
                  + "Ses clés restent dans le trousseau de ce Mac.")
-            card.addSubview(mkLabel("Accessoire", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+            form.addSubview(mkLabel("Accessoire", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
             var what = "Aucun — touchez « Détecter sur le réseau »"
             if let t = target {
                 what = [t.name, t.categoryLabel, t.host.map { $0 + (t.port.map { ":\($0)" } ?? "") } ?? ""]
@@ -493,15 +509,17 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                 what = [p["service"] ?? e.name, p["host"].map { $0 + (p["port"].map { ":\($0)" } ?? "") } ?? "",
                         p["accessoryID"].map { "id \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
             }
-            card.addSubview(mkLabel(what, NSRect(x: 170, y: y - 18, width: W - 190, height: 16), 11.5, .medium,
-                                    alpha: target == nil && existing == nil ? 0.45 : 0.9))
+            let whatLabel = mkLabel(what, NSRect(x: 170, y: y - 18, width: W - 190, height: 16), 11.5, .medium,
+                                    alpha: target == nil && existing == nil ? 0.45 : 0.9)
+            whatLabel.toolTip = what
+            form.addSubview(whatLabel)
             y -= 30
             field("name", "Nom", value: existing?.name ?? target?.name ?? "")
             if target == nil && existing == nil {
                 field("host", "Ou son adresse", value: "", placeholder: "192.168.1.x (sans détection)")
                 field("port", "Port HomeKit", value: "", placeholder: "affiché par la détection")
             }
-            card.addSubview(mkLabel("Code HomeKit", NSRect(x: 20, y: y - 24, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+            form.addSubview(mkLabel("Code HomeKit", NSRect(x: 20, y: y - 24, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
             let pin = NSTextField(frame: NSRect(x: 170, y: y - 32, width: 150, height: 32))
             pin.placeholderString = "123-45-678"
             pin.font = NSFont.monospacedDigitSystemFont(ofSize: 19, weight: .semibold)
@@ -509,14 +527,14 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
             pin.bezelStyle = .roundedBezel
             pin.stringValue = pinKeep
             pin.delegate = self
-            card.addSubview(pin)
+            form.addSubview(pin)
             pinField = pin
             let go = GlassButton(frame: NSRect(x: 330, y: y - 32, width: W - 350, height: 32),
                                  title: pairing ? "Appairage…" : (existing == nil ? "Appairer avec BUD" : "Ré-appairer"),
                                  icon: "link", prominent: true, compact: true)
             go.enabledFlag = !pairing
             go.onClick = { [weak self] _ in self?.pair() }
-            card.addSubview(go)
+            form.addSubview(go)
             pairButton = go
             y -= 46
 
@@ -527,11 +545,11 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                 box.layer?.backgroundColor = warnColor.withAlphaComponent(0.10).cgColor
                 box.layer?.borderWidth = 0.7
                 box.layer?.borderColor = warnColor.withAlphaComponent(0.45).cgColor
-                card.addSubview(box)
+                form.addSubview(box)
                 let t = NSTextField(wrappingLabelWithString:
                     "Cet appareil est déjà appairé à un contrôleur — sans doute Apple Maison. HomeKit n'accepte qu'un "
                     + "contrôleur principal : BUD ne peut pas s'y ajouter tant qu'il y est. Deux possibilités :")
-                t.frame = NSRect(x: 12, y: 46, width: box.bounds.width - 24, height: 50)
+                t.frame = NSRect(x: 12, y: 42, width: box.bounds.width - 24, height: 56)
                 t.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
                 t.textColor = TH.dim(0.85)
                 box.addSubview(t)
@@ -559,7 +577,7 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                 s.mode = .cloud
                 s.build()
             }
-            card.addSubview(adv)
+            form.addSubview(adv)
             y -= 34
 
         // ── Apple Maison par Raccourcis ──
@@ -574,11 +592,11 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
             let open = GlassButton(frame: NSRect(x: 20, y: y - 30, width: 150, height: 30), title: "Ouvrir Raccourcis",
                                    icon: "arrow.up.forward.app", compact: true)
             open.onClick = { _ in if let u = URL(string: "shortcuts://") { NSWorkspace.shared.open(u) } }
-            card.addSubview(open)
+            form.addSubview(open)
             let new = GlassButton(frame: NSRect(x: 176, y: y - 30, width: 150, height: 30), title: "Nouveau raccourci",
                                   icon: "plus", compact: true)
             new.onClick = { _ in if let u = URL(string: "shortcuts://create-shortcut") { NSWorkspace.shared.open(u) } }
-            card.addSubview(new)
+            form.addSubview(new)
             let sync = GlassButton(frame: NSRect(x: 332, y: y - 30, width: W - 352, height: 30), title: "Synchroniser",
                                    icon: "arrow.triangle.2.circlepath", prominent: true, compact: true)
             sync.onClick = { [weak self] _ in
@@ -592,19 +610,19 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                     }
                 }
             }
-            card.addSubview(sync)
+            form.addSubview(sync)
             y -= 40
 
         // ── Avancé : les ponts cloud ──
         case .cloud:
             if existing == nil {
-                card.addSubview(mkLabel("Service", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+                form.addSubview(mkLabel("Service", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
                 let pop = NSPopUpButton(frame: NSRect(x: 168, y: y - 24, width: W - 188, height: 26), pullsDown: false)
                 for k in BridgeKind.cloudKinds { pop.addItem(withTitle: k.title); pop.lastItem?.representedObject = k.rawValue }
                 pop.selectItem(at: BridgeKind.cloudKinds.firstIndex(of: kind) ?? 0)
                 pop.target = self
                 pop.action = #selector(cloudKindChanged(_:))
-                card.addSubview(pop)
+                form.addSubview(pop)
                 y -= 32
             }
             field("name", "Nom", value: existing?.name ?? kind.title)
@@ -618,15 +636,15 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                 let scan = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 200, height: 28),
                                        title: "Rechercher sur le réseau", icon: "dot.radiowaves.left.and.right", compact: true)
                 scan.onClick = { [weak self] _ in self?.scanTaHoma() }
-                card.addSubview(scan)
+                form.addSubview(scan)
                 y -= 36
             case .aqara:
                 note("Créez un projet sur developer.aqara.com pour obtenir Appid, Keyid et AppKey. Un hub chinois répond sur open-cn : choisissez bien la région.", lines: 2)
-                card.addSubview(mkLabel("Région", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
+                form.addSubview(mkLabel("Région", NSRect(x: 20, y: y - 18, width: 150, height: 16), 11.5, .semibold, alpha: 0.75))
                 let pop = NSPopUpButton(frame: NSRect(x: 168, y: y - 24, width: W - 188, height: 26), pullsDown: false)
                 for r in AqaraProvider.regions { pop.addItem(withTitle: r.label); pop.lastItem?.representedObject = r.code }
                 if let i = AqaraProvider.regions.firstIndex(where: { $0.code == (p["region"] ?? "cn") }) { pop.selectItem(at: i) }
-                card.addSubview(pop)
+                form.addSubview(pop)
                 regionPop = pop
                 y -= 32
                 field("appId", "Appid", value: p["appId"] ?? "")
@@ -638,8 +656,8 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                 send.onClick = { [weak self] _ in self?.aqaraCode() }
                 let ok = GlassButton(frame: NSRect(x: 326, y: y - 26, width: 150, height: 28), title: "Valider le code", icon: "checkmark", compact: true)
                 ok.onClick = { [weak self] _ in self?.aqaraConfirm() }
-                card.addSubview(send)
-                card.addSubview(ok)
+                form.addSubview(send)
+                form.addSubview(ok)
                 y -= 36
             case .aqaraG3:
                 note("Dans Aqara Home : caméra G3 → Paramètres → RTSP LAN, activez-le et copiez l'adresse rtsp://… L'aperçu utilise ffmpeg et VLC ou IINA s'ils sont installés : macOS ne lit pas le RTSP seul.")
@@ -647,7 +665,7 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                 field("room", "Pièce", value: p["room"] ?? "")
                 let test = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 140, height: 28), title: "Tester", icon: "network", compact: true)
                 test.onClick = { [weak self] _ in self?.testG3() }
-                card.addSubview(test)
+                form.addSubview(test)
                 y -= 36
             case .netatmo:
                 note("Créez une application sur dev.netatmo.com et déclarez l'adresse de retour ci-dessous. La connexion se fait dans une fenêtre Netatmo : BUD ne voit pas votre mot de passe.")
@@ -656,12 +674,24 @@ final class AddBridgeSheetView: NSView, NSTextFieldDelegate {
                 field("redirect", "Adresse de retour", value: p["redirect"] ?? NetatmoHeatingProvider.defaultRedirect)
                 let go = GlassButton(frame: NSRect(x: 170, y: y - 26, width: 210, height: 28), title: "Se connecter à Netatmo", icon: "person.badge.key.fill", compact: true)
                 go.onClick = { [weak self] _ in self?.netatmoConnect() }
-                card.addSubview(go)
+                form.addSubview(go)
                 y -= 36
             case .hap, .appleHome:
                 break
             }
         }
+
+        // Le contenu posé, on le ramène à sa vraie hauteur et on montre le haut.
+        let used = 4000 - y + 8
+        for v in form.subviews { v.frame.origin.y -= 4000 - used }
+        form.frame = NSRect(x: 0, y: 0, width: formScroll.contentSize.width, height: max(used, formScroll.contentSize.height))
+        if used < formScroll.contentSize.height {
+            for v in form.subviews { v.frame.origin.y += formScroll.contentSize.height - used }
+        }
+        formScroll.documentView = form
+        formScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, form.bounds.height - formScroll.contentSize.height)))
+        formScroll.reflectScrolledClipView(formScroll.contentView)
+        card.addSubview(formScroll)
 
         status.frame = NSRect(x: 20, y: 52, width: W - 40, height: 44)
         status.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
@@ -1239,7 +1269,8 @@ final class HomeHubView: NSView {
         let list = hub.devices.filter { (room == "Toutes" || $0.room == room) && !["bridge", "scene"].contains($0.native["card"] ?? "") }
             .sorted { ($0.kind.rawValue, $0.room, $0.name) < ($1.kind.rawValue, $1.room, $1.name) }
         let W = scroll.contentSize.width
-        let cols = max(2, Int((W + 10) / 200))
+        // Des tuiles d'au moins 230 points : noms et messages restent lisibles.
+        let cols = max(1, Int((W + 10) / 240))
         let tw = (W - CGFloat(cols - 1) * 10) / CGFloat(cols)
         let th: CGFloat = 150
         if list.isEmpty {
