@@ -2,6 +2,21 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.41 — Coins de l'île · thème foncé · menu rangé · agents dans le chat du notch
+
+**Les coins de l'île.** macOS repoussait la fenêtre du notch sous la barre des menus : sur un écran sans encoche, les oreilles concaves pendaient dans le vide. L'île touche maintenant le bord haut de l'écran (par-dessus la barre des menus, comme Coucou), dans tous ses états : les oreilles s'y raccordent.
+
+**Haute résolution.** Les 30 poses de BUD (240 px) étaient réduites d'un seul coup à ~30 px, ce qui crénelait le dessin, surtout sur un écran externe non Retina. Elles sont maintenant réduites par moitiés successives jusqu'à la taille réelle en pixels de l'écran, en haute qualité, et mises en cache.
+
+**Thème foncé plus profond.** Noir légèrement bleuté (#08090B) et verre bien plus opaque (88 % au lieu de 60 % au réglage par défaut) : le fond d'écran ne remonte plus à travers le texte. La barre latérale a un fond à peine plus clair que le contenu, arrondi avec l'île. Le thème clair ne change pas.
+
+**Menu réorganisé.** Quatre sections pour l'usage courant — **Assistant** (Compagnon, Chat, Agents, Flux), **Communication** (Courrier, Téléphone), **Organisation** (Tâches & notes, Focus), **Maison** (Maison, Météo, Musique) — et une section **Réglages** repliable en bas, qui range les onglets moins utilisés : Général, Stockage, Nettoyage, Rangement, Snippets, Presse-papiers. Un clic sur son titre l'ouvre (chevron qui tourne) ; elle s'ouvre seule si on choisit un de ses onglets ailleurs (raccourci, notification). Tout tient sans défiler quand elle est fermée.
+
+**Le chat du notch a ses petits onglets d'agents.** En haut de la page Chat : **BUD** (la conversation habituelle), puis chaque agent à sa couleur, avec une pastille d'état. Choisir un agent change la puce et l'invite du champ :
+- un agent qui prend un texte le reçoit (un lien à vérifier pour Cybersécurité) ; sinon **Entrée le lance** ;
+- sa bulle tourne pendant le travail et affiche sa ligne d'avancement, puis son **résultat réel** (titre, principaux chiffres, texte produit) ; « Valider… » mène à la fiche d'approbation, « Ouvrir » au fichier produit ;
+- c'est le vrai agent, le même que dans le Flux : rien de simulé.
+
 ## 26.40 — Agents et chat dans le notch · île haute qualité
 
 **L'aperçu du notch a des onglets, comme Coucou : Aperçu · Agents · Chat** (`BudNotchHub.swift`).

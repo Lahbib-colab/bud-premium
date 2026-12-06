@@ -261,10 +261,17 @@ struct Theme {
     var glass = 1
     var accent = accentPalette[0].1
 
+    /// Sombre : un noir légèrement bleuté (#08090B), celui de Coucou.
     var base: NSColor {
-        dark ? NSColor(calibratedWhite: 0.045, alpha: 1) : NSColor(calibratedWhite: 0.97, alpha: 1)
+        dark ? NSColor(calibratedRed: 0.031, green: 0.035, blue: 0.043, alpha: 1)
+             : NSColor(calibratedWhite: 0.97, alpha: 1)
     }
-    var baseAlpha: CGFloat { glass == 0 ? 1.0 : (glass == 1 ? 0.60 : 0.28) }
+    /// En sombre, le verre reste discret : le fond d'écran ne doit pas
+    /// remonter à travers le texte. En clair, l'ancien dosage.
+    var baseAlpha: CGFloat {
+        if dark { return glass == 0 ? 1.0 : (glass == 1 ? 0.88 : 0.62) }
+        return glass == 0 ? 1.0 : (glass == 1 ? 0.60 : 0.28)
+    }
     var text: NSColor { dark ? .white : NSColor(calibratedWhite: 0.10, alpha: 1) }
     func fill(_ a: CGFloat) -> NSColor {
         dark ? NSColor(calibratedWhite: 1, alpha: a) : NSColor(calibratedWhite: 0.15, alpha: a * 0.85)
@@ -719,7 +726,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.40"
+let budVersion = "26.41"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult

@@ -1563,6 +1563,11 @@ final class NotchPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    /// macOS repousse toute fenêtre sous la barre des menus. L'île, elle,
+    /// doit toucher le bord haut de l'écran : sinon ses oreilles pendent
+    /// dans le vide sous la barre, au lieu de s'y raccorder.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
     /// Les vues d'abord (⌘A dans la liste du Courrier), puis le relais
     /// des raccourcis d'édition vers le champ qui a le focus.
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
@@ -1941,6 +1946,64 @@ final class ShortcutsWindow: NSWindowController {
             if let i = PreviewChips.catalogue.firstIndex(where: { $0.key == keys[slot] }) {
                 pop.selectItem(at: i)
             }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Titre de section de la barre latérale
+//
+//  Petites capitales espacées, comme Coucou. Une section
+//  repliable porte un chevron et s'ouvre ou se ferme au clic.
+// ═══════════════════════════════════════════════════════════
+
+final class NavSectionHeader: NSView {
+    let title: String
+    let foldable: Bool
+    var open = false { didSet { if open != oldValue { needsDisplay = true } } }
+    var onToggle: (() -> Void)?
+    private var hovering = false
+
+    init(frame: NSRect, title: String, foldable: Bool) {
+        self.title = title
+        self.foldable = foldable
+        super.init(frame: frame)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        guard foldable else { return }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+    override func mouseEntered(with e: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with e: NSEvent) { hovering = false; needsDisplay = true }
+    override func mouseUp(with e: NSEvent) { if foldable { onToggle?() } }
+    override func resetCursorRects() { if foldable { addCursorRect(bounds, cursor: .pointingHand) } }
+
+    override func draw(_ dirty: NSRect) {
+        let b = bounds
+        if foldable && hovering {
+            TH.fill(0.05).setFill()
+            NSBezierPath(roundedRect: b.insetBy(dx: 0, dy: 2), xRadius: 8, yRadius: 8).fill()
+        }
+        let s = NSAttributedString(string: title.uppercased(), attributes: [
+            .font: NSFont.systemFont(ofSize: 10, weight: .bold), .kern: 1.2,
+            .foregroundColor: TH.dim(foldable && hovering ? 0.62 : 0.38)])
+        let h = s.size().height
+        s.draw(at: NSPoint(x: 8, y: (b.height - h) / 2 - 2))
+        if foldable {
+            // Le chevron tourne d'un quart de tour à l'ouverture.
+            let c = NSPoint(x: b.maxX - 14, y: b.height / 2 - 1)
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+            ctx.saveGState()
+            ctx.translateBy(x: c.x, y: c.y)
+            ctx.rotate(by: open ? -.pi / 2 : 0)
+            ctx.translateBy(x: -c.x, y: -c.y)
+            drawSymbol("chevron.right", center: c, size: 9, weight: .bold, color: TH.dim(foldable && hovering ? 0.7 : 0.4))
+            ctx.restoreGState()
         }
     }
 }

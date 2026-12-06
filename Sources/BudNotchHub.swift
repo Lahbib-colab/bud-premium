@@ -146,6 +146,7 @@ final class NotchHub: NSView {
         chatView.onActivity = { [weak self] in self?.onActivity?() }
         chatView.onSend = { [weak self] t in self?.onSend?(t) }
         chatView.onEscape = { [weak self] in self?.onEscape?() }
+        chatView.onReview = { [weak self] id in self?.onReview?(id) }
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -700,11 +701,19 @@ final class HubChatView: NSView, NSTextFieldDelegate {
     var onActivity: (() -> Void)?
     var onSend: ((String) -> Void)?
     var onEscape: (() -> Void)?
+    /// Un agent attend une validation : la file des approbations.
+    var onReview: ((String) -> Void)?
 
+    private let tabs = HubAgentTabs(frame: .zero)
     private let scroll = NSScrollView(frame: .zero)
     private let thread = HubThreadView(frame: .zero)
     private let bar = HubInputBar(frame: .zero)
     private var observer: NSObjectProtocol?
+    /// L'agent à qui l'on parle ; nil : BUD, comme l'onglet Discussion.
+    private var target: String?
+    /// Agent lancé depuis le chat → la bulle qui attend son résultat.
+    private var pending: [String: UUID] = [:]
+    private static var watching = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -716,10 +725,25 @@ final class HubChatView: NSView, NSTextFieldDelegate {
         scroll.borderType = .noBorder
         scroll.documentView = thread
         scroll.contentView.drawsBackground = false
+        addSubview(tabs)
         addSubview(scroll)
         addSubview(bar)
         bar.field.delegate = self
         bar.onSend = { [weak self] in self?.send() }
+        tabs.onSelect = { [weak self] id in
+            guard let s = self else { return }
+            s.target = id
+            s.bar.target = id.flatMap { BudAgentManager.shared.agent($0) }
+            s.window?.makeFirstResponder(s.bar.field)
+            s.onActivity?()
+        }
+        // Le résultat d'un agent lancé d'ici revient dans sa bulle. Un seul
+        // abonnement : le gestionnaire ne sait pas en retirer.
+        if !Self.watching {
+            Self.watching = true
+            BudAgentManager.shared.observe { id in HubChatView.live?.agentChanged(id) }
+        }
+        Self.live = self
         thread.onActivity = { [weak self] in self?.onActivity?() }
         observer = NotificationCenter.default.addObserver(forName: .budChatChanged, object: nil,
                                                           queue: .main) { [weak self] _ in
@@ -730,12 +754,14 @@ final class HubChatView: NSView, NSTextFieldDelegate {
     }
     required init?(coder: NSCoder) { fatalError() }
     deinit { if let o = observer { NotificationCenter.default.removeObserver(o) } }
+    private static weak var live: HubChatView?
 
     override func layout() {
         super.layout()
         let b = bounds
         bar.frame = NSRect(x: 0, y: 0, width: b.width, height: 38)
-        scroll.frame = NSRect(x: 0, y: 46, width: b.width, height: max(0, b.height - 46))
+        tabs.frame = NSRect(x: 0, y: b.height - 24, width: b.width, height: 24)
+        scroll.frame = NSRect(x: 0, y: 46, width: b.width, height: max(0, b.height - 46 - 30))
         thread.width = scroll.contentSize.width
         reload()
     }
@@ -752,6 +778,7 @@ final class HubChatView: NSView, NSTextFieldDelegate {
 
     func step() {
         thread.step()
+        tabs.step()
         bar.needsDisplay = bar.focused
     }
 
@@ -762,11 +789,93 @@ final class HubChatView: NSView, NSTextFieldDelegate {
 
     private func send() {
         let t = bar.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let id = target {
+            bar.field.stringValue = ""
+            bar.needsDisplay = true
+            sendToAgent(id, t)
+            onActivity?()
+            return
+        }
         guard !t.isEmpty else { return }
         bar.field.stringValue = ""
         bar.needsDisplay = true
         onSend?(t)
         onActivity?()
+    }
+
+    // ── Parler à un agent ──
+    //
+    // Le vrai agent, comme depuis le Flux : un texte va à son champ s'il
+    // en a un (un lien pour Cybersécurité), sinon Entrée le lance. Sa
+    // bulle tourne pendant le travail, puis porte son résultat réel. Ce
+    // qui demande une décision renvoie à la fiche d'approbation.
+
+    private func sendToAgent(_ id: String, _ text: String) {
+        let m = BudAgentManager.shared
+        guard let a = m.agent(id) else { return }
+        let store = ChatStore.shared
+        store.append(ChatMsg(fromBud: false, text: text.isEmpty ? "Lancer « \(a.name) »" : text, date: Date()))
+        if m.state(id).status == .running {
+            var busy = ChatMsg(fromBud: true, text: "\(a.name) est déjà au travail : son résultat arrive ici.", date: Date())
+            busy.tool = ToolBubble(icon: a.icon, tint: a.tint, phase: .working)
+            store.append(busy)
+            if pending[id] == nil { pending[id] = busy.id }
+            return
+        }
+        var bubble = ChatMsg(fromBud: true, text: "\(a.name) : au travail…", date: Date())
+        bubble.tool = ToolBubble(icon: a.icon, tint: a.tint, phase: .working)
+        store.append(bubble)
+        pending[id] = bubble.id
+        if !text.isEmpty && a.inputPrompt != nil {
+            a.accept(input: text)
+        } else {
+            if !text.isEmpty {
+                // Cet agent n'a pas de champ : le texte n'est pas transmis,
+                // on le dit plutôt que de faire croire qu'il l'a lu.
+                store.append(ChatMsg(fromBud: true,
+                                     text: "\(a.name) ne prend pas de texte ; je le lance tel quel.", date: Date()))
+            }
+            m.run(id)
+        }
+        // Lancement refusé (rien à faire, déjà fini…) : on conclut tout de suite.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.agentChanged(id) }
+    }
+
+    fileprivate func agentChanged(_ id: String) {
+        tabs.needsDisplay = true
+        guard let bid = pending[id] else { return }
+        let m = BudAgentManager.shared
+        let st = m.state(id)
+        if st.status == .running {
+            ChatStore.shared.update(bid) { msg in
+                if !st.line.isEmpty, let a = m.agent(id) { msg.text = "\(a.name) : \(st.line)" }
+            }
+            return
+        }
+        pending[id] = nil
+        let name = m.agent(id)?.name ?? "L'agent"
+        let r = st.result
+        var lines: [String] = [r?.headline ?? (st.line.isEmpty ? "\(name) n'a rien rendu." : st.line)]
+        for c in (r?.cards ?? []).prefix(4) {
+            var l = "• \(c.title) : \(c.value)"
+            if !c.detail.isEmpty { l += " — \(c.detail)" }
+            lines.append(l)
+        }
+        if let out = r?.outputText, !out.isEmpty { lines.append(String(out.prefix(600))) }
+        ChatStore.shared.update(bid) { msg in
+            msg.text = lines.joined(separator: "\n")
+            msg.tool?.phase = (st.status == .failure) ? .failed : .ok
+            var acts: [ChatAction] = []
+            if st.status == .needsApproval {
+                acts.append(ChatAction(title: "Valider…", icon: "hand.raised.fill",
+                                       perform: { [weak self] in self?.onReview?(id) }))
+            }
+            if let u = r?.outputURL {
+                acts.append(ChatAction(title: "Ouvrir", icon: "arrow.up.forward.square",
+                                       perform: { NSWorkspace.shared.activateFileViewerSelecting([u]) }))
+            }
+            msg.actions = acts
+        }
     }
 
     // ── Le champ ──
@@ -794,6 +903,21 @@ final class HubChatView: NSView, NSTextFieldDelegate {
 final class HubInputBar: NSView {
     let field = NSTextField(frame: .zero)
     var onSend: (() -> Void)?
+    /// L'agent à qui l'on écrit (nil : BUD). Change la puce et l'invite.
+    var target: BudAgent? {
+        didSet {
+            let hint: String
+            if let a = target {
+                hint = a.inputPrompt ?? "Entrée pour lancer \(a.name)"
+            } else {
+                hint = "Demander à BUD…"
+            }
+            field.placeholderAttributedString = NSAttributedString(
+                string: hint, attributes: [.foregroundColor: Island.white(0.36), .font: NSFont.systemFont(ofSize: 13)])
+            needsLayout = true
+            needsDisplay = true
+        }
+    }
     private var sendRect = NSRect.zero
     private var chipW: CGFloat = 0
 
@@ -820,6 +944,7 @@ final class HubInputBar: NSView {
 
     /// Qui répond : le service d'IA s'il est prêt, sinon BUD seul.
     private var chipLabel: String {
+        if let a = target { return HubAgentTabs.short(a.name) }
         let ai = BudAI.shared
         guard ai.ready else { return "BUD" }
         return ai.settings.provider == .anthropic ? "Claude" : "IA locale"
@@ -856,15 +981,23 @@ final class HubInputBar: NSView {
         let label = chipLabel
         let cr = NSRect(x: 6, y: b.midY - 12, width: chipW, height: 24)
         let ready = BudAI.shared.ready
-        (ready ? TH.accent.withAlphaComponent(0.16) : Island.white(0.08)).setFill()
-        capsule(cr).fill()
-        drawSymbol(ready ? "sparkles" : "face.smiling", center: NSPoint(x: cr.minX + 12, y: cr.midY),
-                   size: 10, weight: .semibold, color: ready ? Island.light(TH.accent, 0.3) : Island.white(0.7))
+        if let a = target {
+            a.tint.withAlphaComponent(0.20).setFill()
+            capsule(cr).fill()
+            drawSymbol(a.icon, center: NSPoint(x: cr.minX + 12, y: cr.midY),
+                       size: 10, weight: .semibold, color: Island.light(a.tint, 0.3))
+        } else {
+            (ready ? TH.accent.withAlphaComponent(0.16) : Island.white(0.08)).setFill()
+            capsule(cr).fill()
+            drawSymbol(ready ? "sparkles" : "face.smiling", center: NSPoint(x: cr.minX + 12, y: cr.midY),
+                       size: 10, weight: .semibold, color: ready ? Island.light(TH.accent, 0.3) : Island.white(0.7))
+        }
         drawString(label, in: NSRect(x: cr.minX + 20, y: cr.midY - 7, width: cr.width - 22, height: 14),
                    size: 10.5, weight: .semibold, color: Island.white(0.85))
 
         // L'envoi : accent dès qu'il y a quelque chose à envoyer.
-        let has = !field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
+        // Vers un agent, Entrée suffit à le lancer : le bouton est actif.
+        let has = target != nil || !field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
         (has ? TH.accent : Island.white(0.12)).setFill()
         NSBezierPath(ovalIn: sendRect).fill()
         drawSymbol("arrow.up", center: NSPoint(x: sendRect.midX, y: sendRect.midY), size: 12, weight: .bold,
@@ -1034,6 +1167,109 @@ final class HubThreadView: NSView {
                 drawString(a.1, in: NSRect(x: a.0.minX + 22, y: a.0.midY - 7.5, width: a.0.width - 26, height: 15),
                            size: 11, weight: .semibold, color: Island.white(0.9))
             }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Les petits onglets d'agents, en haut du chat
+//
+//  « BUD » d'abord (la conversation habituelle), puis chaque
+//  agent à sa couleur, avec une pastille d'état. On écrit à
+//  celui qui est choisi.
+// ─────────────────────────────────────────────────────────
+
+final class HubAgentTabs: NSView {
+    var onSelect: ((String?) -> Void)?
+    private(set) var selected: String?
+    private var rects: [(String?, NSRect)] = []
+    private var hover = -1
+    private var offset: CGFloat = 0
+    private var pulse: CGFloat = 0
+
+    /// « Nettoyage & Rangement » → « Nettoyage ».
+    static func short(_ name: String) -> String {
+        let first = name.split(separator: " ").first.map(String.init) ?? name
+        return first.count >= 4 ? first : name
+    }
+
+    func step() {
+        pulse += 0.14
+        if BudAgentManager.shared.anyRunning { needsDisplay = true }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited,
+                                                               .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    private func index(at p: NSPoint) -> Int {
+        for (i, r) in rects.enumerated() where r.1.contains(p) { return i }
+        return -1
+    }
+    override func mouseMoved(with e: NSEvent) {
+        let i = index(at: convert(e.locationInWindow, from: nil))
+        if i != hover { hover = i; needsDisplay = true }
+    }
+    override func mouseExited(with e: NSEvent) { hover = -1; needsDisplay = true }
+    override func mouseUp(with e: NSEvent) {
+        let i = index(at: convert(e.locationInWindow, from: nil))
+        guard i >= 0 else { return }
+        selected = rects[i].0
+        needsDisplay = true
+        onSelect?(selected)
+    }
+    override func scrollWheel(with e: NSEvent) {
+        let total = (rects.last?.1.maxX ?? 0) + offset
+        let maxO = max(0, total - bounds.width + 2)
+        let d = abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY) ? e.scrollingDeltaX : e.scrollingDeltaY
+        offset = max(0, min(maxO, offset - d))
+        needsDisplay = true
+    }
+
+    override func draw(_ dirty: NSRect) {
+        let m = BudAgentManager.shared
+        var list: [(String?, String, String, NSColor, NodeStatus)] =
+            [(nil, "BUD", "face.smiling", TH.accent, .idle)]
+        for a in m.agents { list.append((a.id, Self.short(a.name), a.icon, a.tint, m.state(a.id).status)) }
+        rects.removeAll()
+        var x: CGFloat = 1 - offset
+        NSGraphicsContext.current?.saveGraphicsState()
+        NSBezierPath(rect: bounds).addClip()
+        for (i, t) in list.enumerated() {
+            let w = textWidth(t.1, size: 11, weight: .semibold) + 34
+            let r = NSRect(x: x, y: 1, width: w, height: bounds.height - 2)
+            rects.append((t.0, r))
+            x += w + 6
+            let on = (t.0 == selected)
+            let shape = capsule(r)
+            (on ? t.3.withAlphaComponent(0.22) : Island.white(hover == i ? 0.09 : 0.055)).setFill()
+            shape.fill()
+            (on ? t.3.withAlphaComponent(0.55) : Island.white(0.06)).setStroke()
+            shape.lineWidth = 1
+            shape.stroke()
+            drawSymbol(t.2, center: NSPoint(x: r.minX + 13, y: r.midY), size: 10, weight: .semibold,
+                       color: on ? Island.light(t.3, 0.3) : Island.white(0.62))
+            drawString(t.1, in: NSRect(x: r.minX + 23, y: r.midY - 7.5, width: w - 28, height: 15),
+                       size: 11, weight: .semibold, color: on ? Island.white(0.96) : Island.white(0.66))
+            // État de l'agent : pastille en haut à droite.
+            if t.4 != .idle && t.4 != .success {
+                let c = t.4.color
+                let a: CGFloat = t.4 == .running ? 0.55 + 0.45 * abs(sin(pulse + CGFloat(i))) : 1
+                NSColor.black.setFill()
+                NSBezierPath(ovalIn: NSRect(x: r.maxX - 9, y: r.maxY - 8, width: 8, height: 8)).fill()
+                c.withAlphaComponent(a).setFill()
+                NSBezierPath(ovalIn: NSRect(x: r.maxX - 8, y: r.maxY - 7, width: 6, height: 6)).fill()
+            }
+        }
+        NSGraphicsContext.current?.restoreGraphicsState()
+        // Ça déborde à droite : un fondu le dit.
+        if x - 6 > bounds.width {
+            NSGradient(starting: NSColor.black.withAlphaComponent(0), ending: NSColor.black)?
+                .draw(in: NSRect(x: bounds.width - 22, y: 0, width: 22, height: bounds.height), angle: 0)
         }
     }
 }

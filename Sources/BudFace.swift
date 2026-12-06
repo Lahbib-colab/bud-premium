@@ -68,6 +68,38 @@ enum BudPose: String, CaseIterable {
 
     var image: NSImage? { BudArt.letter("budx-\(rawValue)") }
 
+    /// La pose réduite proprement à la taille d'affichage. Réduire 240 px
+    /// à 30 d'un seul coup crénèle le dessin (surtout sur un écran non
+    /// Retina) : on divise par deux tant qu'on peut, puis on finit à la
+    /// taille voulue, en haute qualité. Le résultat garde la taille en
+    /// points de l'original : seul le nombre de pixels change.
+    func image(forPixels px: CGFloat) -> NSImage? {
+        guard let base = image,
+              let cg = base.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return image }
+        let target = max(16, Int((px / 8).rounded(.up) * 8))
+        guard target < cg.width else { return base }
+        let key = "\(rawValue)@\(target)"
+        if let hit = BudPose.scaledCache[key] { return hit }
+        var cur = cg
+        while cur.width / 2 >= target, let half = BudPose.resample(cur, cur.width / 2) { cur = half }
+        if cur.width != target, let fin = BudPose.resample(cur, target) { cur = fin }
+        let img = NSImage(cgImage: cur, size: base.size)
+        BudPose.scaledCache[key] = img
+        return img
+    }
+
+    private static var scaledCache: [String: NSImage] = [:]
+
+    private static func resample(_ cg: CGImage, _ w: Int) -> CGImage? {
+        let h = max(1, Int((CGFloat(cg.height) * CGFloat(w) / CGFloat(cg.width)).rounded()))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
+    }
+
     /// Les yeux ouverts de la pose (pour le clignement), s'il y en a.
     var eyes: [BudEye]? { BudPose.eyeTable[rawValue] }
     private static let eyeTable: [String: [BudEye]] = {
@@ -676,9 +708,12 @@ final class BudSprite {
         ctx.rotate(by: (tilt + m.rot) * up)
         ctx.scaleBy(x: scaleX * m.sx * (1 - speak * 0.4), y: scaleY * m.sy * (1 + speak))
         let r = NSRect(x: -D / 2, y: flipped ? -D * 0.93 : -D * 0.07, width: D, height: D)
+        // Pixels réels occupés par la pose (échelle de l'écran comprise).
+        let dev = ctx.userSpaceToDeviceSpaceTransform
+        let px = D * max(1, sqrt(dev.a * dev.a + dev.c * dev.c))
         func paint(_ p: BudPose, alpha: CGFloat) {
-            p.image?.draw(in: r, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
-                          hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            p.image(forPixels: px)?.draw(in: r, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
+                                         hints: [.interpolation: NSImageInterpolation.high.rawValue])
         }
         if let prev = posePrev { paint(prev, alpha: 1 - mix) }
         paint(pose, alpha: posePrev == nil ? 1 : mix)

@@ -63,17 +63,25 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                            NavEntry(icon: "iphone", title: "Téléphone", tab: tabPhone)]),
         ("Organisation",  [NavEntry(icon: "checklist", title: "Tâches & notes", tab: tabReminders),
                            NavEntry(icon: "timer", title: "Focus", tab: tabFocus),
-                           NavEntry(icon: "text.badge.plus", title: "Snippets", tab: tabSnippets),
-                           NavEntry(icon: "doc.on.clipboard", title: "Presse-papiers", tab: tabClipboard),
                            NavEntry(icon: "note.text", title: "Notes", tab: tabNotes, hidden: true)]),
         ("Maison",        [NavEntry(icon: "house.fill", title: "Maison", tab: tabHome),
                            NavEntry(icon: "cloud.sun.fill", title: "Météo", tab: tabWeather),
                            NavEntry(icon: "music.note", title: "Musique", tab: tabMusic)]),
-        ("Mac",           [NavEntry(icon: "internaldrive.fill", title: "Stockage", tab: tabStorage),
+        // Les onglets d'usage moins fréquent, rangés sous Réglages : la
+        // section se replie, et s'ouvre seule si on y choisit un onglet.
+        ("Réglages",      [NavEntry(icon: "slider.horizontal.3", title: "Général", tab: tabSettings),
+                           NavEntry(icon: "internaldrive.fill", title: "Stockage", tab: tabStorage),
                            NavEntry(icon: "sparkles", title: "Nettoyage", tab: tabClean),
-                           NavEntry(icon: "tray.full.fill", title: "Rangement", tab: tabSorting)])
+                           NavEntry(icon: "tray.full.fill", title: "Rangement", tab: tabSorting),
+                           NavEntry(icon: "text.badge.plus", title: "Snippets", tab: tabSnippets),
+                           NavEntry(icon: "doc.on.clipboard", title: "Presse-papiers", tab: tabClipboard)])
     ]
-    private let settingsEntry = NavEntry(icon: "slider.horizontal.3", title: "Réglages", tab: 17)
+    /// La section repliable (la dernière) et son état.
+    private let foldSection = "Réglages"
+    private var foldOpen = false
+    private var navDoc: NSView!
+    private var navHeads: [(String, NSView)] = []
+    private var navRows: [(String, NavEntry, SidebarItem)] = []
     private let tabCompanion = 0, tabChat = 1, tabAgents = 2, tabFlow = 3, tabMail = 4,
                 tabPhone = 5, tabReminders = 6, tabMusic = 7, tabWeather = 8,
                 tabHome = 9, tabStorage = 10, tabClean = 11, tabFocus = 12,
@@ -101,9 +109,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var bubbleLabel: NSTextField!
     private var updateCard: UpdateCardView!
     private var navScroll: NSScrollView!
-    private var settingsItem: SidebarItem?
     /// Le bas de la navigation qui défile : au-dessus de Réglages et de la pastille d'état.
-    private let navBottom: CGFloat = 92
+    private let navBottom: CGFloat = 58
     private var updateBanner: BudUpdateView!
     private var focusTime: NSTextField!, focusPhaseLabel: NSTextField!, focusStats: NSTextField!
     private var focusBar: ProgressBar!, focusBtn: GlassButton!
@@ -1008,10 +1015,71 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
 
+    /// Place sections et entrées de haut en bas. La section repliable ne
+    /// montre ses entrées qu'ouverte ; le document se règle à la hauteur.
+    private func layoutNav(animated: Bool) {
+        guard let doc = navDoc else { return }
+        let rowH: CGFloat = 28, headH: CGFloat = 26, gap: CGFloat = 6
+        func visible(_ sec: String, _ e: NavEntry) -> Bool {
+            !e.hidden && (sec != foldSection || foldOpen)
+        }
+        var total: CGFloat = 6
+        for (sec, _) in navHeads {
+            total += headH + gap
+            total += CGFloat(navRows.filter { $0.0 == sec && visible(sec, $0.1) }.count) * rowH
+        }
+        let docH = max(total, navScroll.bounds.height)
+        doc.frame = NSRect(x: 0, y: 0, width: sidebarW, height: docH)
+        var y = docH - 6
+        let apply = { (v: NSView, r: NSRect) in
+            if animated { v.animator().frame = r } else { v.frame = r }
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = animated ? 0.22 : 0
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.9, 0.3, 1)
+            for (sec, head) in navHeads {
+                apply(head, NSRect(x: 12, y: y - headH, width: sidebarW - 26, height: headH))
+                (head as? NavSectionHeader)?.open = foldOpen
+                y -= headH
+                for (rs, e, item) in navRows where rs == sec {
+                    let show = visible(sec, e)
+                    if show {
+                        item.isHidden = false
+                        apply(item, NSRect(x: 10, y: y - rowH, width: sidebarW - 24, height: rowH))
+                        y -= rowH
+                    } else {
+                        item.isHidden = true
+                        item.frame = NSRect(x: 10, y: y, width: sidebarW - 24, height: 0)
+                    }
+                }
+                y -= gap
+            }
+        }
+        // L'indicateur suit l'entrée choisie, ou disparaît si elle est repliée.
+        if sidebarItems.indices.contains(currentTab) {
+            let it = sidebarItems[currentTab]
+            navIndicator.isHidden = it.isHidden || it.superview !== doc
+            if !navIndicator.isHidden {
+                let target = NSRect(x: 10, y: it.frame.minY + 1, width: sidebarW - 24, height: it.frame.height - 2)
+                apply(navIndicator, target)
+            }
+        }
+    }
+
     private func buildContent() {
         let W = sizeOpen.width, H = sizeOpen.height
 
         // ── Barre latérale ──
+        // Un fond à peine plus clair la distingue du contenu, comme dans
+        // Coucou ; son coin bas gauche suit l'arrondi de l'île.
+        let side = NSView(frame: NSRect(x: 0, y: 0, width: sidebarW, height: H))
+        side.wantsLayer = true
+        side.layer?.backgroundColor = TH.fill(0.03).cgColor
+        side.layer?.cornerRadius = 30
+        side.layer?.maskedCorners = [.layerMinXMinYCorner]
+        ThemeRegistry.shared.register(box: side, alpha: 0.03)
+        content.addSubview(side)
+
         let sep = NSView(frame: NSRect(x: sidebarW, y: 0, width: 1, height: H))
         sep.wantsLayer = true
         sep.layer?.backgroundColor = TH.fill(0.08).cgColor
@@ -1024,7 +1092,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         content.addSubview(mkFitLabel("BUD Premium", x: 66, y: H - 50, 14.5, .bold))
         content.addSubview(mkFitLabel("\(budVersion) · \(budSignature)", x: 66, y: H - 66, 10.5, .medium, alpha: 0.42))
 
-        // La navigation défile entre l'en-tête et Réglages, épinglé en bas.
+        // La navigation défile entre l'en-tête et la pastille d'état.
         navScroll = NSScrollView(frame: NSRect(x: 0, y: navBottom, width: sidebarW, height: H - 92 - navBottom))
         navScroll.hasVerticalScroller = true
         navScroll.scrollerStyle = .overlay
@@ -1033,10 +1101,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         navScroll.autohidesScrollers = true
         content.addSubview(navScroll)
 
-        let rowH: CGFloat = 30, headH: CGFloat = 24, gap: CGFloat = 8
-        var contentH: CGFloat = 4
-        for (_, entries) in nav { contentH += headH + CGFloat(entries.filter { !$0.hidden }.count) * rowH + gap }
-        let navDoc = NSView(frame: NSRect(x: 0, y: 0, width: sidebarW, height: max(contentH, navScroll.bounds.height)))
+        navDoc = NSView(frame: NSRect(x: 0, y: 0, width: sidebarW, height: navScroll.bounds.height))
         navScroll.documentView = navDoc
 
         navIndicator = NSView(frame: .zero)
@@ -1050,35 +1115,32 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // Les entrées sont rangées par section, mais indexées par onglet :
         // les badges et la sélection désignent toujours le bon panneau.
         var byTab: [Int: SidebarItem] = [:]
-        var y = navDoc.bounds.height - 4
         for (section, entries) in nav {
-            let head = mkLabel(section.uppercased(), NSRect(x: 20, y: y - 17, width: sidebarW - 32, height: 13),
-                               10, .bold, alpha: 0.36)
-            head.attributedStringValue = NSAttributedString(string: section.uppercased(), attributes: [
-                .font: NSFont.systemFont(ofSize: 10, weight: .bold), .kern: 1.1,
-                .foregroundColor: TH.dim(0.36)])
+            let head = NavSectionHeader(frame: .zero, title: section, foldable: section == foldSection)
+            head.onToggle = { [weak self] in
+                guard let s = self else { return }
+                s.foldOpen.toggle()
+                s.layoutNav(animated: true)
+                if s.foldOpen {
+                    // On fait défiler pour montrer ce qui vient de s'ouvrir.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                        s.navScroll.contentView.scroll(to: .zero)
+                        s.navScroll.reflectScrolledClipView(s.navScroll.contentView)
+                    }
+                }
+            }
             navDoc.addSubview(head)
-            y -= headH
+            navHeads.append((section, head))
             for e in entries {
-                let item = SidebarItem(frame: NSRect(x: 10, y: y - rowH, width: sidebarW - 24, height: rowH),
-                                       icon: e.icon, title: e.title, index: e.tab)
+                let item = SidebarItem(frame: .zero, icon: e.icon, title: e.title, index: e.tab)
                 item.onClick = { [weak self] i in self?.selectTab(i) }
-                item.isHidden = e.hidden
                 navDoc.addSubview(item)
                 byTab[e.tab] = item
-                if !e.hidden { y -= rowH }
+                navRows.append((section, e, item))
             }
-            y -= gap
         }
-        // Réglages, épinglé au-dessus de la pastille d'état.
-        let set = SidebarItem(frame: NSRect(x: 10, y: 56, width: sidebarW - 24, height: rowH),
-                              icon: settingsEntry.icon, title: settingsEntry.title, index: settingsEntry.tab)
-        set.drawsSelection = true
-        set.onClick = { [weak self] i in self?.selectTab(i) }
-        content.addSubview(set)
-        byTab[settingsEntry.tab] = set
-        settingsItem = set
         sidebarItems = (0...tabSettings).map { byTab[$0] ?? SidebarItem(frame: .zero, icon: "", title: "", index: $0) }
+        layoutNav(animated: false)
         navScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, navDoc.bounds.height - navScroll.bounds.height)))
 
         let pill = mkCard(content, NSRect(x: 10, y: 14, width: sidebarW - 20, height: 36), radius: 12, alpha: 0.07)
@@ -1099,9 +1161,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         updateBanner.onVisibility = { [weak self] shown in
             guard let s = self else { return }
             let lift: CGFloat = shown ? BudUpdateView.height + 6 : 0
-            s.settingsItem?.frame.origin.y = 56 + lift
             let bottom = s.navBottom + lift
             s.navScroll.frame = NSRect(x: 0, y: bottom, width: s.sidebarW, height: H - 92 - bottom)
+            s.layoutNav(animated: false)
         }
         content.addSubview(updateBanner)
         wireUpdates()
@@ -3408,9 +3470,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             if i == tabCompanion { avatar?.wave() } else { avatar?.react() }
         }
 
+        // Un onglet rangé sous Réglages : la section s'ouvre d'elle-même.
+        if !foldOpen, navRows.contains(where: { $0.0 == foldSection && $0.1.tab == i }) {
+            foldOpen = true
+            layoutNav(animated: false)
+        }
         // L'indicateur de sélection glisse d'une entrée à l'autre
-        navIndicator.isHidden = (i == tabSettings)
-        if sidebarItems.indices.contains(i), i != tabSettings {
+        navIndicator.isHidden = false
+        if sidebarItems.indices.contains(i), !sidebarItems[i].isHidden {
             sidebarItems[i].scrollToVisible(sidebarItems[i].bounds.insetBy(dx: 0, dy: -8))
             let target = sidebarItems[i].frame.insetBy(dx: 0, dy: 1)
             if navIndicator.frame == .zero {

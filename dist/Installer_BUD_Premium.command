@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.40 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.41 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -721,17 +721,25 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                            NavEntry(icon: "iphone", title: "Téléphone", tab: tabPhone)]),
         ("Organisation",  [NavEntry(icon: "checklist", title: "Tâches & notes", tab: tabReminders),
                            NavEntry(icon: "timer", title: "Focus", tab: tabFocus),
-                           NavEntry(icon: "text.badge.plus", title: "Snippets", tab: tabSnippets),
-                           NavEntry(icon: "doc.on.clipboard", title: "Presse-papiers", tab: tabClipboard),
                            NavEntry(icon: "note.text", title: "Notes", tab: tabNotes, hidden: true)]),
         ("Maison",        [NavEntry(icon: "house.fill", title: "Maison", tab: tabHome),
                            NavEntry(icon: "cloud.sun.fill", title: "Météo", tab: tabWeather),
                            NavEntry(icon: "music.note", title: "Musique", tab: tabMusic)]),
-        ("Mac",           [NavEntry(icon: "internaldrive.fill", title: "Stockage", tab: tabStorage),
+        // Les onglets d'usage moins fréquent, rangés sous Réglages : la
+        // section se replie, et s'ouvre seule si on y choisit un onglet.
+        ("Réglages",      [NavEntry(icon: "slider.horizontal.3", title: "Général", tab: tabSettings),
+                           NavEntry(icon: "internaldrive.fill", title: "Stockage", tab: tabStorage),
                            NavEntry(icon: "sparkles", title: "Nettoyage", tab: tabClean),
-                           NavEntry(icon: "tray.full.fill", title: "Rangement", tab: tabSorting)])
+                           NavEntry(icon: "tray.full.fill", title: "Rangement", tab: tabSorting),
+                           NavEntry(icon: "text.badge.plus", title: "Snippets", tab: tabSnippets),
+                           NavEntry(icon: "doc.on.clipboard", title: "Presse-papiers", tab: tabClipboard)])
     ]
-    private let settingsEntry = NavEntry(icon: "slider.horizontal.3", title: "Réglages", tab: 17)
+    /// La section repliable (la dernière) et son état.
+    private let foldSection = "Réglages"
+    private var foldOpen = false
+    private var navDoc: NSView!
+    private var navHeads: [(String, NSView)] = []
+    private var navRows: [(String, NavEntry, SidebarItem)] = []
     private let tabCompanion = 0, tabChat = 1, tabAgents = 2, tabFlow = 3, tabMail = 4,
                 tabPhone = 5, tabReminders = 6, tabMusic = 7, tabWeather = 8,
                 tabHome = 9, tabStorage = 10, tabClean = 11, tabFocus = 12,
@@ -759,9 +767,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var bubbleLabel: NSTextField!
     private var updateCard: UpdateCardView!
     private var navScroll: NSScrollView!
-    private var settingsItem: SidebarItem?
     /// Le bas de la navigation qui défile : au-dessus de Réglages et de la pastille d'état.
-    private let navBottom: CGFloat = 92
+    private let navBottom: CGFloat = 58
     private var updateBanner: BudUpdateView!
     private var focusTime: NSTextField!, focusPhaseLabel: NSTextField!, focusStats: NSTextField!
     private var focusBar: ProgressBar!, focusBtn: GlassButton!
@@ -1666,10 +1673,71 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
 
+    /// Place sections et entrées de haut en bas. La section repliable ne
+    /// montre ses entrées qu'ouverte ; le document se règle à la hauteur.
+    private func layoutNav(animated: Bool) {
+        guard let doc = navDoc else { return }
+        let rowH: CGFloat = 28, headH: CGFloat = 26, gap: CGFloat = 6
+        func visible(_ sec: String, _ e: NavEntry) -> Bool {
+            !e.hidden && (sec != foldSection || foldOpen)
+        }
+        var total: CGFloat = 6
+        for (sec, _) in navHeads {
+            total += headH + gap
+            total += CGFloat(navRows.filter { $0.0 == sec && visible(sec, $0.1) }.count) * rowH
+        }
+        let docH = max(total, navScroll.bounds.height)
+        doc.frame = NSRect(x: 0, y: 0, width: sidebarW, height: docH)
+        var y = docH - 6
+        let apply = { (v: NSView, r: NSRect) in
+            if animated { v.animator().frame = r } else { v.frame = r }
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = animated ? 0.22 : 0
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.9, 0.3, 1)
+            for (sec, head) in navHeads {
+                apply(head, NSRect(x: 12, y: y - headH, width: sidebarW - 26, height: headH))
+                (head as? NavSectionHeader)?.open = foldOpen
+                y -= headH
+                for (rs, e, item) in navRows where rs == sec {
+                    let show = visible(sec, e)
+                    if show {
+                        item.isHidden = false
+                        apply(item, NSRect(x: 10, y: y - rowH, width: sidebarW - 24, height: rowH))
+                        y -= rowH
+                    } else {
+                        item.isHidden = true
+                        item.frame = NSRect(x: 10, y: y, width: sidebarW - 24, height: 0)
+                    }
+                }
+                y -= gap
+            }
+        }
+        // L'indicateur suit l'entrée choisie, ou disparaît si elle est repliée.
+        if sidebarItems.indices.contains(currentTab) {
+            let it = sidebarItems[currentTab]
+            navIndicator.isHidden = it.isHidden || it.superview !== doc
+            if !navIndicator.isHidden {
+                let target = NSRect(x: 10, y: it.frame.minY + 1, width: sidebarW - 24, height: it.frame.height - 2)
+                apply(navIndicator, target)
+            }
+        }
+    }
+
     private func buildContent() {
         let W = sizeOpen.width, H = sizeOpen.height
 
         // ── Barre latérale ──
+        // Un fond à peine plus clair la distingue du contenu, comme dans
+        // Coucou ; son coin bas gauche suit l'arrondi de l'île.
+        let side = NSView(frame: NSRect(x: 0, y: 0, width: sidebarW, height: H))
+        side.wantsLayer = true
+        side.layer?.backgroundColor = TH.fill(0.03).cgColor
+        side.layer?.cornerRadius = 30
+        side.layer?.maskedCorners = [.layerMinXMinYCorner]
+        ThemeRegistry.shared.register(box: side, alpha: 0.03)
+        content.addSubview(side)
+
         let sep = NSView(frame: NSRect(x: sidebarW, y: 0, width: 1, height: H))
         sep.wantsLayer = true
         sep.layer?.backgroundColor = TH.fill(0.08).cgColor
@@ -1682,7 +1750,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         content.addSubview(mkFitLabel("BUD Premium", x: 66, y: H - 50, 14.5, .bold))
         content.addSubview(mkFitLabel("\(budVersion) · \(budSignature)", x: 66, y: H - 66, 10.5, .medium, alpha: 0.42))
 
-        // La navigation défile entre l'en-tête et Réglages, épinglé en bas.
+        // La navigation défile entre l'en-tête et la pastille d'état.
         navScroll = NSScrollView(frame: NSRect(x: 0, y: navBottom, width: sidebarW, height: H - 92 - navBottom))
         navScroll.hasVerticalScroller = true
         navScroll.scrollerStyle = .overlay
@@ -1691,10 +1759,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         navScroll.autohidesScrollers = true
         content.addSubview(navScroll)
 
-        let rowH: CGFloat = 30, headH: CGFloat = 24, gap: CGFloat = 8
-        var contentH: CGFloat = 4
-        for (_, entries) in nav { contentH += headH + CGFloat(entries.filter { !$0.hidden }.count) * rowH + gap }
-        let navDoc = NSView(frame: NSRect(x: 0, y: 0, width: sidebarW, height: max(contentH, navScroll.bounds.height)))
+        navDoc = NSView(frame: NSRect(x: 0, y: 0, width: sidebarW, height: navScroll.bounds.height))
         navScroll.documentView = navDoc
 
         navIndicator = NSView(frame: .zero)
@@ -1708,35 +1773,32 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // Les entrées sont rangées par section, mais indexées par onglet :
         // les badges et la sélection désignent toujours le bon panneau.
         var byTab: [Int: SidebarItem] = [:]
-        var y = navDoc.bounds.height - 4
         for (section, entries) in nav {
-            let head = mkLabel(section.uppercased(), NSRect(x: 20, y: y - 17, width: sidebarW - 32, height: 13),
-                               10, .bold, alpha: 0.36)
-            head.attributedStringValue = NSAttributedString(string: section.uppercased(), attributes: [
-                .font: NSFont.systemFont(ofSize: 10, weight: .bold), .kern: 1.1,
-                .foregroundColor: TH.dim(0.36)])
+            let head = NavSectionHeader(frame: .zero, title: section, foldable: section == foldSection)
+            head.onToggle = { [weak self] in
+                guard let s = self else { return }
+                s.foldOpen.toggle()
+                s.layoutNav(animated: true)
+                if s.foldOpen {
+                    // On fait défiler pour montrer ce qui vient de s'ouvrir.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                        s.navScroll.contentView.scroll(to: .zero)
+                        s.navScroll.reflectScrolledClipView(s.navScroll.contentView)
+                    }
+                }
+            }
             navDoc.addSubview(head)
-            y -= headH
+            navHeads.append((section, head))
             for e in entries {
-                let item = SidebarItem(frame: NSRect(x: 10, y: y - rowH, width: sidebarW - 24, height: rowH),
-                                       icon: e.icon, title: e.title, index: e.tab)
+                let item = SidebarItem(frame: .zero, icon: e.icon, title: e.title, index: e.tab)
                 item.onClick = { [weak self] i in self?.selectTab(i) }
-                item.isHidden = e.hidden
                 navDoc.addSubview(item)
                 byTab[e.tab] = item
-                if !e.hidden { y -= rowH }
+                navRows.append((section, e, item))
             }
-            y -= gap
         }
-        // Réglages, épinglé au-dessus de la pastille d'état.
-        let set = SidebarItem(frame: NSRect(x: 10, y: 56, width: sidebarW - 24, height: rowH),
-                              icon: settingsEntry.icon, title: settingsEntry.title, index: settingsEntry.tab)
-        set.drawsSelection = true
-        set.onClick = { [weak self] i in self?.selectTab(i) }
-        content.addSubview(set)
-        byTab[settingsEntry.tab] = set
-        settingsItem = set
         sidebarItems = (0...tabSettings).map { byTab[$0] ?? SidebarItem(frame: .zero, icon: "", title: "", index: $0) }
+        layoutNav(animated: false)
         navScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, navDoc.bounds.height - navScroll.bounds.height)))
 
         let pill = mkCard(content, NSRect(x: 10, y: 14, width: sidebarW - 20, height: 36), radius: 12, alpha: 0.07)
@@ -1757,9 +1819,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         updateBanner.onVisibility = { [weak self] shown in
             guard let s = self else { return }
             let lift: CGFloat = shown ? BudUpdateView.height + 6 : 0
-            s.settingsItem?.frame.origin.y = 56 + lift
             let bottom = s.navBottom + lift
             s.navScroll.frame = NSRect(x: 0, y: bottom, width: s.sidebarW, height: H - 92 - bottom)
+            s.layoutNav(animated: false)
         }
         content.addSubview(updateBanner)
         wireUpdates()
@@ -4066,9 +4128,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             if i == tabCompanion { avatar?.wave() } else { avatar?.react() }
         }
 
+        // Un onglet rangé sous Réglages : la section s'ouvre d'elle-même.
+        if !foldOpen, navRows.contains(where: { $0.0 == foldSection && $0.1.tab == i }) {
+            foldOpen = true
+            layoutNav(animated: false)
+        }
         // L'indicateur de sélection glisse d'une entrée à l'autre
-        navIndicator.isHidden = (i == tabSettings)
-        if sidebarItems.indices.contains(i), i != tabSettings {
+        navIndicator.isHidden = false
+        if sidebarItems.indices.contains(i), !sidebarItems[i].isHidden {
             sidebarItems[i].scrollToVisible(sidebarItems[i].bounds.insetBy(dx: 0, dy: -8))
             let target = sidebarItems[i].frame.insetBy(dx: 0, dy: 1)
             if navIndicator.frame == .zero {
@@ -11072,10 +11139,17 @@ struct Theme {
     var glass = 1
     var accent = accentPalette[0].1
 
+    /// Sombre : un noir légèrement bleuté (#08090B), celui de Coucou.
     var base: NSColor {
-        dark ? NSColor(calibratedWhite: 0.045, alpha: 1) : NSColor(calibratedWhite: 0.97, alpha: 1)
+        dark ? NSColor(calibratedRed: 0.031, green: 0.035, blue: 0.043, alpha: 1)
+             : NSColor(calibratedWhite: 0.97, alpha: 1)
     }
-    var baseAlpha: CGFloat { glass == 0 ? 1.0 : (glass == 1 ? 0.60 : 0.28) }
+    /// En sombre, le verre reste discret : le fond d'écran ne doit pas
+    /// remonter à travers le texte. En clair, l'ancien dosage.
+    var baseAlpha: CGFloat {
+        if dark { return glass == 0 ? 1.0 : (glass == 1 ? 0.88 : 0.62) }
+        return glass == 0 ? 1.0 : (glass == 1 ? 0.60 : 0.28)
+    }
     var text: NSColor { dark ? .white : NSColor(calibratedWhite: 0.10, alpha: 1) }
     func fill(_ a: CGFloat) -> NSColor {
         dark ? NSColor(calibratedWhite: 1, alpha: a) : NSColor(calibratedWhite: 0.15, alpha: a * 0.85)
@@ -11530,7 +11604,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.40"
+let budVersion = "26.41"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -12792,6 +12866,38 @@ enum BudPose: String, CaseIterable {
 
     var image: NSImage? { BudArt.letter("budx-\(rawValue)") }
 
+    /// La pose réduite proprement à la taille d'affichage. Réduire 240 px
+    /// à 30 d'un seul coup crénèle le dessin (surtout sur un écran non
+    /// Retina) : on divise par deux tant qu'on peut, puis on finit à la
+    /// taille voulue, en haute qualité. Le résultat garde la taille en
+    /// points de l'original : seul le nombre de pixels change.
+    func image(forPixels px: CGFloat) -> NSImage? {
+        guard let base = image,
+              let cg = base.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return image }
+        let target = max(16, Int((px / 8).rounded(.up) * 8))
+        guard target < cg.width else { return base }
+        let key = "\(rawValue)@\(target)"
+        if let hit = BudPose.scaledCache[key] { return hit }
+        var cur = cg
+        while cur.width / 2 >= target, let half = BudPose.resample(cur, cur.width / 2) { cur = half }
+        if cur.width != target, let fin = BudPose.resample(cur, target) { cur = fin }
+        let img = NSImage(cgImage: cur, size: base.size)
+        BudPose.scaledCache[key] = img
+        return img
+    }
+
+    private static var scaledCache: [String: NSImage] = [:]
+
+    private static func resample(_ cg: CGImage, _ w: Int) -> CGImage? {
+        let h = max(1, Int((CGFloat(cg.height) * CGFloat(w) / CGFloat(cg.width)).rounded()))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
+    }
+
     /// Les yeux ouverts de la pose (pour le clignement), s'il y en a.
     var eyes: [BudEye]? { BudPose.eyeTable[rawValue] }
     private static let eyeTable: [String: [BudEye]] = {
@@ -13400,9 +13506,12 @@ final class BudSprite {
         ctx.rotate(by: (tilt + m.rot) * up)
         ctx.scaleBy(x: scaleX * m.sx * (1 - speak * 0.4), y: scaleY * m.sy * (1 + speak))
         let r = NSRect(x: -D / 2, y: flipped ? -D * 0.93 : -D * 0.07, width: D, height: D)
+        // Pixels réels occupés par la pose (échelle de l'écran comprise).
+        let dev = ctx.userSpaceToDeviceSpaceTransform
+        let px = D * max(1, sqrt(dev.a * dev.a + dev.c * dev.c))
         func paint(_ p: BudPose, alpha: CGFloat) {
-            p.image?.draw(in: r, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
-                          hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            p.image(forPixels: px)?.draw(in: r, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
+                                         hints: [.interpolation: NSImageInterpolation.high.rawValue])
         }
         if let prev = posePrev { paint(prev, alpha: 1 - mix) }
         paint(pose, alpha: posePrev == nil ? 1 : mix)
@@ -33836,6 +33945,7 @@ final class NotchHub: NSView {
         chatView.onActivity = { [weak self] in self?.onActivity?() }
         chatView.onSend = { [weak self] t in self?.onSend?(t) }
         chatView.onEscape = { [weak self] in self?.onEscape?() }
+        chatView.onReview = { [weak self] id in self?.onReview?(id) }
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -34390,11 +34500,19 @@ final class HubChatView: NSView, NSTextFieldDelegate {
     var onActivity: (() -> Void)?
     var onSend: ((String) -> Void)?
     var onEscape: (() -> Void)?
+    /// Un agent attend une validation : la file des approbations.
+    var onReview: ((String) -> Void)?
 
+    private let tabs = HubAgentTabs(frame: .zero)
     private let scroll = NSScrollView(frame: .zero)
     private let thread = HubThreadView(frame: .zero)
     private let bar = HubInputBar(frame: .zero)
     private var observer: NSObjectProtocol?
+    /// L'agent à qui l'on parle ; nil : BUD, comme l'onglet Discussion.
+    private var target: String?
+    /// Agent lancé depuis le chat → la bulle qui attend son résultat.
+    private var pending: [String: UUID] = [:]
+    private static var watching = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -34406,10 +34524,25 @@ final class HubChatView: NSView, NSTextFieldDelegate {
         scroll.borderType = .noBorder
         scroll.documentView = thread
         scroll.contentView.drawsBackground = false
+        addSubview(tabs)
         addSubview(scroll)
         addSubview(bar)
         bar.field.delegate = self
         bar.onSend = { [weak self] in self?.send() }
+        tabs.onSelect = { [weak self] id in
+            guard let s = self else { return }
+            s.target = id
+            s.bar.target = id.flatMap { BudAgentManager.shared.agent($0) }
+            s.window?.makeFirstResponder(s.bar.field)
+            s.onActivity?()
+        }
+        // Le résultat d'un agent lancé d'ici revient dans sa bulle. Un seul
+        // abonnement : le gestionnaire ne sait pas en retirer.
+        if !Self.watching {
+            Self.watching = true
+            BudAgentManager.shared.observe { id in HubChatView.live?.agentChanged(id) }
+        }
+        Self.live = self
         thread.onActivity = { [weak self] in self?.onActivity?() }
         observer = NotificationCenter.default.addObserver(forName: .budChatChanged, object: nil,
                                                           queue: .main) { [weak self] _ in
@@ -34420,12 +34553,14 @@ final class HubChatView: NSView, NSTextFieldDelegate {
     }
     required init?(coder: NSCoder) { fatalError() }
     deinit { if let o = observer { NotificationCenter.default.removeObserver(o) } }
+    private static weak var live: HubChatView?
 
     override func layout() {
         super.layout()
         let b = bounds
         bar.frame = NSRect(x: 0, y: 0, width: b.width, height: 38)
-        scroll.frame = NSRect(x: 0, y: 46, width: b.width, height: max(0, b.height - 46))
+        tabs.frame = NSRect(x: 0, y: b.height - 24, width: b.width, height: 24)
+        scroll.frame = NSRect(x: 0, y: 46, width: b.width, height: max(0, b.height - 46 - 30))
         thread.width = scroll.contentSize.width
         reload()
     }
@@ -34442,6 +34577,7 @@ final class HubChatView: NSView, NSTextFieldDelegate {
 
     func step() {
         thread.step()
+        tabs.step()
         bar.needsDisplay = bar.focused
     }
 
@@ -34452,11 +34588,93 @@ final class HubChatView: NSView, NSTextFieldDelegate {
 
     private func send() {
         let t = bar.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let id = target {
+            bar.field.stringValue = ""
+            bar.needsDisplay = true
+            sendToAgent(id, t)
+            onActivity?()
+            return
+        }
         guard !t.isEmpty else { return }
         bar.field.stringValue = ""
         bar.needsDisplay = true
         onSend?(t)
         onActivity?()
+    }
+
+    // ── Parler à un agent ──
+    //
+    // Le vrai agent, comme depuis le Flux : un texte va à son champ s'il
+    // en a un (un lien pour Cybersécurité), sinon Entrée le lance. Sa
+    // bulle tourne pendant le travail, puis porte son résultat réel. Ce
+    // qui demande une décision renvoie à la fiche d'approbation.
+
+    private func sendToAgent(_ id: String, _ text: String) {
+        let m = BudAgentManager.shared
+        guard let a = m.agent(id) else { return }
+        let store = ChatStore.shared
+        store.append(ChatMsg(fromBud: false, text: text.isEmpty ? "Lancer « \(a.name) »" : text, date: Date()))
+        if m.state(id).status == .running {
+            var busy = ChatMsg(fromBud: true, text: "\(a.name) est déjà au travail : son résultat arrive ici.", date: Date())
+            busy.tool = ToolBubble(icon: a.icon, tint: a.tint, phase: .working)
+            store.append(busy)
+            if pending[id] == nil { pending[id] = busy.id }
+            return
+        }
+        var bubble = ChatMsg(fromBud: true, text: "\(a.name) : au travail…", date: Date())
+        bubble.tool = ToolBubble(icon: a.icon, tint: a.tint, phase: .working)
+        store.append(bubble)
+        pending[id] = bubble.id
+        if !text.isEmpty && a.inputPrompt != nil {
+            a.accept(input: text)
+        } else {
+            if !text.isEmpty {
+                // Cet agent n'a pas de champ : le texte n'est pas transmis,
+                // on le dit plutôt que de faire croire qu'il l'a lu.
+                store.append(ChatMsg(fromBud: true,
+                                     text: "\(a.name) ne prend pas de texte ; je le lance tel quel.", date: Date()))
+            }
+            m.run(id)
+        }
+        // Lancement refusé (rien à faire, déjà fini…) : on conclut tout de suite.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.agentChanged(id) }
+    }
+
+    fileprivate func agentChanged(_ id: String) {
+        tabs.needsDisplay = true
+        guard let bid = pending[id] else { return }
+        let m = BudAgentManager.shared
+        let st = m.state(id)
+        if st.status == .running {
+            ChatStore.shared.update(bid) { msg in
+                if !st.line.isEmpty, let a = m.agent(id) { msg.text = "\(a.name) : \(st.line)" }
+            }
+            return
+        }
+        pending[id] = nil
+        let name = m.agent(id)?.name ?? "L'agent"
+        let r = st.result
+        var lines: [String] = [r?.headline ?? (st.line.isEmpty ? "\(name) n'a rien rendu." : st.line)]
+        for c in (r?.cards ?? []).prefix(4) {
+            var l = "• \(c.title) : \(c.value)"
+            if !c.detail.isEmpty { l += " — \(c.detail)" }
+            lines.append(l)
+        }
+        if let out = r?.outputText, !out.isEmpty { lines.append(String(out.prefix(600))) }
+        ChatStore.shared.update(bid) { msg in
+            msg.text = lines.joined(separator: "\n")
+            msg.tool?.phase = (st.status == .failure) ? .failed : .ok
+            var acts: [ChatAction] = []
+            if st.status == .needsApproval {
+                acts.append(ChatAction(title: "Valider…", icon: "hand.raised.fill",
+                                       perform: { [weak self] in self?.onReview?(id) }))
+            }
+            if let u = r?.outputURL {
+                acts.append(ChatAction(title: "Ouvrir", icon: "arrow.up.forward.square",
+                                       perform: { NSWorkspace.shared.activateFileViewerSelecting([u]) }))
+            }
+            msg.actions = acts
+        }
     }
 
     // ── Le champ ──
@@ -34484,6 +34702,21 @@ final class HubChatView: NSView, NSTextFieldDelegate {
 final class HubInputBar: NSView {
     let field = NSTextField(frame: .zero)
     var onSend: (() -> Void)?
+    /// L'agent à qui l'on écrit (nil : BUD). Change la puce et l'invite.
+    var target: BudAgent? {
+        didSet {
+            let hint: String
+            if let a = target {
+                hint = a.inputPrompt ?? "Entrée pour lancer \(a.name)"
+            } else {
+                hint = "Demander à BUD…"
+            }
+            field.placeholderAttributedString = NSAttributedString(
+                string: hint, attributes: [.foregroundColor: Island.white(0.36), .font: NSFont.systemFont(ofSize: 13)])
+            needsLayout = true
+            needsDisplay = true
+        }
+    }
     private var sendRect = NSRect.zero
     private var chipW: CGFloat = 0
 
@@ -34510,6 +34743,7 @@ final class HubInputBar: NSView {
 
     /// Qui répond : le service d'IA s'il est prêt, sinon BUD seul.
     private var chipLabel: String {
+        if let a = target { return HubAgentTabs.short(a.name) }
         let ai = BudAI.shared
         guard ai.ready else { return "BUD" }
         return ai.settings.provider == .anthropic ? "Claude" : "IA locale"
@@ -34546,15 +34780,23 @@ final class HubInputBar: NSView {
         let label = chipLabel
         let cr = NSRect(x: 6, y: b.midY - 12, width: chipW, height: 24)
         let ready = BudAI.shared.ready
-        (ready ? TH.accent.withAlphaComponent(0.16) : Island.white(0.08)).setFill()
-        capsule(cr).fill()
-        drawSymbol(ready ? "sparkles" : "face.smiling", center: NSPoint(x: cr.minX + 12, y: cr.midY),
-                   size: 10, weight: .semibold, color: ready ? Island.light(TH.accent, 0.3) : Island.white(0.7))
+        if let a = target {
+            a.tint.withAlphaComponent(0.20).setFill()
+            capsule(cr).fill()
+            drawSymbol(a.icon, center: NSPoint(x: cr.minX + 12, y: cr.midY),
+                       size: 10, weight: .semibold, color: Island.light(a.tint, 0.3))
+        } else {
+            (ready ? TH.accent.withAlphaComponent(0.16) : Island.white(0.08)).setFill()
+            capsule(cr).fill()
+            drawSymbol(ready ? "sparkles" : "face.smiling", center: NSPoint(x: cr.minX + 12, y: cr.midY),
+                       size: 10, weight: .semibold, color: ready ? Island.light(TH.accent, 0.3) : Island.white(0.7))
+        }
         drawString(label, in: NSRect(x: cr.minX + 20, y: cr.midY - 7, width: cr.width - 22, height: 14),
                    size: 10.5, weight: .semibold, color: Island.white(0.85))
 
         // L'envoi : accent dès qu'il y a quelque chose à envoyer.
-        let has = !field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
+        // Vers un agent, Entrée suffit à le lancer : le bouton est actif.
+        let has = target != nil || !field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
         (has ? TH.accent : Island.white(0.12)).setFill()
         NSBezierPath(ovalIn: sendRect).fill()
         drawSymbol("arrow.up", center: NSPoint(x: sendRect.midX, y: sendRect.midY), size: 12, weight: .bold,
@@ -34724,6 +34966,109 @@ final class HubThreadView: NSView {
                 drawString(a.1, in: NSRect(x: a.0.minX + 22, y: a.0.midY - 7.5, width: a.0.width - 26, height: 15),
                            size: 11, weight: .semibold, color: Island.white(0.9))
             }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Les petits onglets d'agents, en haut du chat
+//
+//  « BUD » d'abord (la conversation habituelle), puis chaque
+//  agent à sa couleur, avec une pastille d'état. On écrit à
+//  celui qui est choisi.
+// ─────────────────────────────────────────────────────────
+
+final class HubAgentTabs: NSView {
+    var onSelect: ((String?) -> Void)?
+    private(set) var selected: String?
+    private var rects: [(String?, NSRect)] = []
+    private var hover = -1
+    private var offset: CGFloat = 0
+    private var pulse: CGFloat = 0
+
+    /// « Nettoyage & Rangement » → « Nettoyage ».
+    static func short(_ name: String) -> String {
+        let first = name.split(separator: " ").first.map(String.init) ?? name
+        return first.count >= 4 ? first : name
+    }
+
+    func step() {
+        pulse += 0.14
+        if BudAgentManager.shared.anyRunning { needsDisplay = true }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited,
+                                                               .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    private func index(at p: NSPoint) -> Int {
+        for (i, r) in rects.enumerated() where r.1.contains(p) { return i }
+        return -1
+    }
+    override func mouseMoved(with e: NSEvent) {
+        let i = index(at: convert(e.locationInWindow, from: nil))
+        if i != hover { hover = i; needsDisplay = true }
+    }
+    override func mouseExited(with e: NSEvent) { hover = -1; needsDisplay = true }
+    override func mouseUp(with e: NSEvent) {
+        let i = index(at: convert(e.locationInWindow, from: nil))
+        guard i >= 0 else { return }
+        selected = rects[i].0
+        needsDisplay = true
+        onSelect?(selected)
+    }
+    override func scrollWheel(with e: NSEvent) {
+        let total = (rects.last?.1.maxX ?? 0) + offset
+        let maxO = max(0, total - bounds.width + 2)
+        let d = abs(e.scrollingDeltaX) > abs(e.scrollingDeltaY) ? e.scrollingDeltaX : e.scrollingDeltaY
+        offset = max(0, min(maxO, offset - d))
+        needsDisplay = true
+    }
+
+    override func draw(_ dirty: NSRect) {
+        let m = BudAgentManager.shared
+        var list: [(String?, String, String, NSColor, NodeStatus)] =
+            [(nil, "BUD", "face.smiling", TH.accent, .idle)]
+        for a in m.agents { list.append((a.id, Self.short(a.name), a.icon, a.tint, m.state(a.id).status)) }
+        rects.removeAll()
+        var x: CGFloat = 1 - offset
+        NSGraphicsContext.current?.saveGraphicsState()
+        NSBezierPath(rect: bounds).addClip()
+        for (i, t) in list.enumerated() {
+            let w = textWidth(t.1, size: 11, weight: .semibold) + 34
+            let r = NSRect(x: x, y: 1, width: w, height: bounds.height - 2)
+            rects.append((t.0, r))
+            x += w + 6
+            let on = (t.0 == selected)
+            let shape = capsule(r)
+            (on ? t.3.withAlphaComponent(0.22) : Island.white(hover == i ? 0.09 : 0.055)).setFill()
+            shape.fill()
+            (on ? t.3.withAlphaComponent(0.55) : Island.white(0.06)).setStroke()
+            shape.lineWidth = 1
+            shape.stroke()
+            drawSymbol(t.2, center: NSPoint(x: r.minX + 13, y: r.midY), size: 10, weight: .semibold,
+                       color: on ? Island.light(t.3, 0.3) : Island.white(0.62))
+            drawString(t.1, in: NSRect(x: r.minX + 23, y: r.midY - 7.5, width: w - 28, height: 15),
+                       size: 11, weight: .semibold, color: on ? Island.white(0.96) : Island.white(0.66))
+            // État de l'agent : pastille en haut à droite.
+            if t.4 != .idle && t.4 != .success {
+                let c = t.4.color
+                let a: CGFloat = t.4 == .running ? 0.55 + 0.45 * abs(sin(pulse + CGFloat(i))) : 1
+                NSColor.black.setFill()
+                NSBezierPath(ovalIn: NSRect(x: r.maxX - 9, y: r.maxY - 8, width: 8, height: 8)).fill()
+                c.withAlphaComponent(a).setFill()
+                NSBezierPath(ovalIn: NSRect(x: r.maxX - 8, y: r.maxY - 7, width: 6, height: 6)).fill()
+            }
+        }
+        NSGraphicsContext.current?.restoreGraphicsState()
+        // Ça déborde à droite : un fondu le dit.
+        if x - 6 > bounds.width {
+            NSGradient(starting: NSColor.black.withAlphaComponent(0), ending: NSColor.black)?
+                .draw(in: NSRect(x: bounds.width - 22, y: 0, width: 22, height: bounds.height), angle: 0)
         }
     }
 }
@@ -44874,6 +45219,11 @@ final class NotchPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    /// macOS repousse toute fenêtre sous la barre des menus. L'île, elle,
+    /// doit toucher le bord haut de l'écran : sinon ses oreilles pendent
+    /// dans le vide sous la barre, au lieu de s'y raccorder.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
     /// Les vues d'abord (⌘A dans la liste du Courrier), puis le relais
     /// des raccourcis d'édition vers le champ qui a le focus.
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
@@ -45252,6 +45602,64 @@ final class ShortcutsWindow: NSWindowController {
             if let i = PreviewChips.catalogue.firstIndex(where: { $0.key == keys[slot] }) {
                 pop.selectItem(at: i)
             }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+//  Titre de section de la barre latérale
+//
+//  Petites capitales espacées, comme Coucou. Une section
+//  repliable porte un chevron et s'ouvre ou se ferme au clic.
+// ═══════════════════════════════════════════════════════════
+
+final class NavSectionHeader: NSView {
+    let title: String
+    let foldable: Bool
+    var open = false { didSet { if open != oldValue { needsDisplay = true } } }
+    var onToggle: (() -> Void)?
+    private var hovering = false
+
+    init(frame: NSRect, title: String, foldable: Bool) {
+        self.title = title
+        self.foldable = foldable
+        super.init(frame: frame)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        guard foldable else { return }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+    override func mouseEntered(with e: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with e: NSEvent) { hovering = false; needsDisplay = true }
+    override func mouseUp(with e: NSEvent) { if foldable { onToggle?() } }
+    override func resetCursorRects() { if foldable { addCursorRect(bounds, cursor: .pointingHand) } }
+
+    override func draw(_ dirty: NSRect) {
+        let b = bounds
+        if foldable && hovering {
+            TH.fill(0.05).setFill()
+            NSBezierPath(roundedRect: b.insetBy(dx: 0, dy: 2), xRadius: 8, yRadius: 8).fill()
+        }
+        let s = NSAttributedString(string: title.uppercased(), attributes: [
+            .font: NSFont.systemFont(ofSize: 10, weight: .bold), .kern: 1.2,
+            .foregroundColor: TH.dim(foldable && hovering ? 0.62 : 0.38)])
+        let h = s.size().height
+        s.draw(at: NSPoint(x: 8, y: (b.height - h) / 2 - 2))
+        if foldable {
+            // Le chevron tourne d'un quart de tour à l'ouverture.
+            let c = NSPoint(x: b.maxX - 14, y: b.height / 2 - 1)
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+            ctx.saveGState()
+            ctx.translateBy(x: c.x, y: c.y)
+            ctx.rotate(by: open ? -.pi / 2 : 0)
+            ctx.translateBy(x: -c.x, y: -c.y)
+            drawSymbol("chevron.right", center: c, size: 9, weight: .bold, color: TH.dim(foldable && hovering ? 0.7 : 0.4))
+            ctx.restoreGState()
         }
     }
 }
