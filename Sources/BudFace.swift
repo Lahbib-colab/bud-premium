@@ -42,6 +42,60 @@ enum BudStyle { case flat, premium, metal, logo, animated }
 //  des menus et Flux en profitent sans autre code.
 // ═══════════════════════════════════════════════════════════
 
+/// Les 30 expressions 3D de BUD (Art/budx-<nom>.png, détourées de la
+/// planche de référence, alignées sur ses deux boules). L'habillage
+/// « Animé » les joue : une pose par humeur, choisie parmi plusieurs pour
+/// ne pas se répéter, et animée par un mouvement propre à chacune.
+enum BudPose: String, CaseIterable {
+    case joyeux, salut, enthousiaste, sceptique, question, amour, sanglots, fache, surpris, emerveille
+    case cool, endormi, bisou, baille, etourdi, idee, triste, inquiet, clinOeil = "clin-oeil", rire
+    case boude, taquin, adore, choque, gene, stresse, determine, pleure, furieux, dort
+
+    /// Le mouvement qui fait vivre la pose.
+    enum Motion { case breathe, bounce, wave, shake, sob, sway, wobble, pop }
+
+    var motion: Motion {
+        switch self {
+        case .rire, .enthousiaste, .taquin, .emerveille, .adore, .amour: return .bounce
+        case .fache, .boude, .furieux, .stresse: return .shake
+        case .surpris, .choque: return .pop
+        case .sanglots, .pleure: return .sob
+        case .endormi, .baille, .dort: return .sway
+        case .etourdi: return .wobble
+        default: return .breathe
+        }
+    }
+
+    var image: NSImage? { BudArt.letter("budx-\(rawValue)") }
+
+    /// Disponible si chaque expression est dans les ressources de l'app.
+    static var available: Bool { loadedCount == allCases.count }
+    static var loadedCount: Int { allCases.filter { $0.image != nil }.count }
+
+    /// Les poses qui traduisent une humeur : une est tirée à chaque fois.
+    static func choices(_ m: BudMood) -> [BudPose] {
+        switch m {
+        case .calm: return [.joyeux]
+        case .speaking: return [.joyeux, .rire]
+        case .happy: return [.rire, .enthousiaste, .taquin, .amour, .adore, .emerveille, .joyeux]
+        case .proud: return [.cool, .enthousiaste]
+        case .wink: return [.clinOeil, .bisou]
+        case .alert: return [.surpris, .choque, .stresse]
+        case .sleepy: return [.endormi]
+        case .dizzy: return [.etourdi]
+        case .angry: return [.fache, .boude, .determine]
+        case .thinking: return [.sceptique, .idee]
+        case .working: return [.determine, .sceptique]
+        case .listening: return [.salut]
+        case .sad: return [.triste, .inquiet, .pleure, .sanglots]
+        case .confused: return [.question, .gene, .inquiet]
+        }
+    }
+
+    /// Les petites mimiques du repos, de temps en temps.
+    static let fidgets: [BudPose] = [.clinOeil, .rire, .cool, .enthousiaste, .taquin, .bisou]
+}
+
 enum BudAnimState: String, CaseIterable {
     case idle, hello, thinking, happy, sleep, dizzy, angry
 
@@ -411,7 +465,10 @@ final class BudSprite {
     /// réglage. Un aiguillage dupliqué est un aiguillage qu'on oublie
     /// quelque part ; il n'y en a plus qu'un.
     func render(in rect: NSRect, detail: Bool, glowColor: NSColor) {
-        if BudSprite.style == .animated && BudLottieLibrary.ready {
+        if BudSprite.style == .animated && BudPose.available {
+            drawPoses(in: rect, detail: detail, glowColor: glowColor)
+        } else if BudSprite.style == .animated && BudLottieLibrary.ready {
+            // Secours : les animations vectorielles Lottie.
             drawAnimated(in: rect, detail: detail, glowColor: glowColor)
         } else if (BudSprite.style == .logo || BudSprite.style == .animated) && BudArt.hasCompanion {
             drawLogo(in: rect)
@@ -503,6 +560,144 @@ final class BudSprite {
         if let prev = animPrev { play(prev, from: animPrevStart, alpha: 1 - mix) }
         play(animShown, from: animStart, alpha: animPrev == nil ? 1 : mix)
         ctx.restoreGState()
+    }
+
+    // ═══════════ Habillage animé : les 30 expressions ═══════════
+
+    private var pose: BudPose = .joyeux
+    private var poseSince: CGFloat = 0
+    private var posePrev: BudPose?
+    private var posePrevSince: CGFloat = 0
+    private var poseMood: BudMood?
+    private var poseMoodSince: CGFloat = 0
+    private var poseChosen: BudPose = .joyeux
+    private var fidget: BudPose?
+    private var fidgetUntil: CGFloat = 0
+    private var nextFidget: CGFloat = 12
+
+    /// La pose du moment : le salut d'abord, puis l'humeur, avec ce qui
+    /// dépend de la durée (s'endormir, s'énerver vraiment, mimiques).
+    private func currentPose(_ t: CGFloat) -> BudPose {
+        let m = effectiveMood
+        if Date() < helloUntil && (m == .calm || m == .happy || m == .wink) { return .joyeux }
+        if m != poseMood {
+            poseMood = m
+            poseMoodSince = t
+            let c = BudPose.choices(m)
+            poseChosen = c.count > 1 ? (c.filter { $0 != pose }.randomElement() ?? c[0]) : c[0]
+        }
+        let held = t - poseMoodSince
+        switch m {
+        case .sleepy:
+            return held < 3.5 ? .baille : (held > 60 ? .dort : .endormi)
+        case .angry:
+            return held > 6 ? .furieux : poseChosen
+        case .calm:
+            if t >= nextFidget {
+                fidget = BudPose.fidgets.randomElement()
+                fidgetUntil = t + 1.9
+                nextFidget = t + CGFloat.random(in: 14...26)
+            }
+            if t < fidgetUntil, let f = fidget { return f }
+            return poseChosen
+        default:
+            return poseChosen
+        }
+    }
+
+    /// Le mouvement d'une pose, `u` secondes après son entrée : décalages
+    /// (en centièmes de la taille), rotation, étirements.
+    private func motion(_ p: BudPose, _ u: CGFloat, waving: Bool)
+        -> (dx: CGFloat, dy: CGFloat, rot: CGFloat, sx: CGFloat, sy: CGFloat) {
+        let tau = 2 * CGFloat.pi
+        // L'entrée : un petit « pop » amorti.
+        let pop = 1 - 0.07 * exp(-9 * u) * cos(16 * u)
+        var dx: CGFloat = 0, dy: CGFloat = 0, rot: CGFloat = 0, sx = pop, sy = pop
+        switch waving ? .wave : p.motion {
+        case .breathe:
+            let b = sin(tau * u / 3.2)
+            dy = 0.8 * b; sy *= 1 + 0.016 * b; sx *= 1 - 0.006 * b
+        case .bounce:
+            let b = abs(sin(.pi * 1.7 * u))
+            let squash = pow(1 - b, 4)
+            dy = 4.5 * b; sy *= 1 - 0.06 * squash; sx *= 1 + 0.05 * squash
+        case .wave:
+            rot = 0.07 * sin(tau * 1.6 * u)
+            dy = 1.2 * abs(sin(tau * 1.6 * u))
+        case .shake:
+            let burst: CGFloat = u.truncatingRemainder(dividingBy: 1.7) < 0.5 ? 1 : 0
+            dx = 1.4 * sin(tau * 11 * u) * burst
+            sy *= 1 + 0.01 * sin(tau * u / 1.7)
+        case .pop:
+            dx = 0.8 * sin(tau * 13 * u) * max(0, 1 - u / 0.7)
+            sy *= 1 + 0.012 * sin(tau * u / 2.4)
+        case .sob:
+            let b = abs(sin(tau * 2.1 * u))
+            dy = 1.1 * b; sy *= 1 - 0.018 * b
+        case .sway:
+            let b = sin(tau * u / 4.6)
+            rot = 0.035 * b; sy *= 1 + 0.022 * b; dy = 0.5 * b
+        case .wobble:
+            rot = 0.11 * sin(tau * 1.1 * u); dx = 1.8 * cos(tau * 1.1 * u)
+        }
+        return (dx, dy, rot, sx, sy)
+    }
+
+    /// Dessine l'expression du moment, animée, avec un fondu au changement
+    /// et les ressorts communs à tous les habillages (rebond au clic, danse
+    /// en musique, balancement, voix).
+    func drawPoses(in rect: NSRect, detail: Bool, glowColor: NSColor) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let t = clock
+        let target = currentPose(t)
+        if target != pose {
+            posePrev = pose
+            posePrevSince = poseSince
+            pose = target
+            poseSince = t
+        }
+        let mix = min(1, (t - poseSince) / 0.18)
+        if mix >= 1 { posePrev = nil }
+        let waving = Date() < helloUntil && pose == .joyeux
+
+        let side = min(rect.width, rect.height)
+        let s = side * 0.80
+        let flipped = NSGraphicsContext.current?.isFlipped ?? false
+        let up: CGFloat = flipped ? -1 : 1
+        // La toile fait 240 points ; le personnage, environ 200 : il occupe
+        // ainsi la même place que les autres habillages.
+        let D = side * 1.08
+        let unit = side / 100
+
+        if detail {
+            let a: CGFloat = effectiveMood == .alert ? 0.30 : 0.13
+            if let halo = NSGradient(colors: [glowColor.withAlphaComponent(a), glowColor.withAlphaComponent(a * 0.5),
+                                              glowColor.withAlphaComponent(0)],
+                                     atLocations: [0, 0.45, 1], colorSpace: .deviceRGB) {
+                let r = s * (0.58 + 0.025 * sin(glow))
+                halo.draw(fromCenter: NSPoint(x: rect.midX, y: rect.midY), radius: s * 0.30,
+                          toCenter: NSPoint(x: rect.midX, y: rect.midY), radius: r, options: [])
+            }
+        }
+
+        let speak = BudSprite.speechLevel * 0.035
+        // Le pivot : sous les pieds, pour que s'écraser et rebondir partent du sol.
+        let foot = NSPoint(x: rect.midX, y: rect.midY - up * D * 0.43)
+
+        func paint(_ p: BudPose, since: CGFloat, alpha: CGFloat) {
+            guard let img = p.image else { return }
+            let m = motion(p, t - since, waving: waving && p == .joyeux)
+            ctx.saveGState()
+            ctx.translateBy(x: foot.x + sway * (s / 160) + m.dx * unit, y: foot.y + (jump + m.dy * unit) * up)
+            ctx.rotate(by: (tilt + m.rot) * up)
+            ctx.scaleBy(x: scaleX * m.sx * (1 - speak * 0.4), y: scaleY * m.sy * (1 + speak))
+            let r = NSRect(x: -D / 2, y: flipped ? -D * 0.93 : -D * 0.07, width: D, height: D)
+            img.draw(in: r, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
+                     hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            ctx.restoreGState()
+        }
+        if let prev = posePrev { paint(prev, since: posePrevSince, alpha: 1 - mix) }
+        paint(pose, since: poseSince, alpha: posePrev == nil ? 1 : mix)
     }
 
     func drawLogo(in rect: NSRect) {

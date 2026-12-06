@@ -138,7 +138,7 @@ jobs:
 
       # Le lecteur Lottie de BUD sur les vraies animations : chargement,
       # fonctions toutes rendues, mouvement, coût ; planche d'images réelle.
-      - name: Test des animations Lottie
+      - name: Test des animations (30 expressions et Lottie)
         if: matrix.os == 'macos-latest'
         run: |
           xcrun swiftc -O Sources/BudLottie.swift Tests/lottie/main.swift -o "$RUNNER_TEMP/lottietest"

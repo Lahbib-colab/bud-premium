@@ -2,6 +2,17 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.36 — 30 expressions animées pour BUD
+
+**L'habillage « Animé » joue désormais les 30 expressions 3D de BUD**, tirées de votre planche : joyeux, salut, enthousiaste, sceptique, question, amour, sanglots, fâché, surpris, émerveillé, cool, endormi, bisou, bâillement, étourdi, idée, triste, inquiet, clin d'œil, rire, boude, taquin, adore, choqué, gêné, stressé, déterminé, pleure, furieux, dort.
+- **Détourées et alignées** : le fond vert est retiré (bords nettoyés du reflet vert), chaque expression est posée sur une toile de 240 points, les deux boules au même endroit — les changements d'expression ne font pas sauter le personnage.
+- **Chaque humeur a ses expressions**, tirées au hasard pour ne pas se répéter : content → rire, enthousiaste, taquin, amour, adore, émerveillé ; triste → triste, inquiet, pleure, sanglots ; alerte → surpris, choqué, stressé ; réfléchit → sceptique, idée ; travaille → déterminé ; écoute → salut ; perplexe → question, gêné, inquiet ; fier → cool ; clin d'œil → clin d'œil, bisou.
+- **Ce qui dépend du temps** : en veille, BUD bâille, puis s'endort (zzz), puis dort couché après une minute ; une contrariété qui dure plus de six secondes vire au rouge (furieux) ; au repos, une petite mimique toutes les 15 à 25 secondes (clin d'œil, rire, lunettes de soleil…).
+- **Chaque expression bouge à sa façon** : respiration au repos, rebonds quand il est content, tremblement quand il est fâché, sursaut quand il est surpris, sanglots, balancement en dormant, tournis quand il est étourdi, et un salut qui se balance au lancement et au clic. Entrée de chaque expression par un petit « pop » amorti, fondu de 0,18 s entre deux.
+- Rebond au clic, danse en musique, halo et voix s'appliquent toujours.
+- Les animations vectorielles Lottie de la 26.35 restent en secours, si les images venaient à manquer.
+- **Vérifié à la compilation** : les 30 images sont présentes, à fond transparent, sans vert résiduel, et alignées (haut des boules à 5 pixels près).
+
 ## 26.35 — BUD animé (Lottie)
 
 **Un nouvel habillage, « Animé »** (Réglages → Habillage) : le compagnon BUD joue les sept animations Lottie fournies, partout où il apparaît — notch, panneau, pilule flottante, barre des menus, Flux.

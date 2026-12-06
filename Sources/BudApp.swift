@@ -527,14 +527,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// Les quatre humeurs à la suite, pour les voir. Joué une fois quand
     /// vous choisissez l'habillage BUDs : une démonstration qu'on ne
     /// demande pas deux fois vaut mieux qu'un écran de réglages de plus.
-    /// Les sept animations, deux secondes chacune : salut, puis chaque état.
+    /// La démonstration des expressions : salut, puis une humeur toutes les 2 s.
     private func demoAnimations() {
         avatar?.sprite.wave()
         chrome.sprite.wave()
-        setStatus("Animation : Salut (\(BudLottieLibrary.loadedCount)/7 chargées)")
+        setStatus(BudPose.available ? "Animation : Salut (\(BudPose.loadedCount)/\(BudPose.allCases.count) expressions)"
+                                    : "Animation : Salut (\(BudLottieLibrary.loadedCount)/7 animations vectorielles)")
         let show: [(BudMood, String)] = [
             (.thinking, "Réfléchit"), (.happy, "Content"), (.sleepy, "Endormi"),
-            (.dizzy, "Étourdi"), (.angry, "Contrarié"), (.calm, "Repos")
+            (.dizzy, "Étourdi"), (.angry, "Contrarié"), (.sad, "Triste"), (.alert, "Surpris"),
+            (.proud, "Fier"), (.confused, "Perplexe"), (.wink, "Clin d'œil"), (.calm, "Repos")
         ]
         for (i, s) in show.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.2 + Double(i) * 2.2) { [weak self] in
@@ -1285,7 +1287,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         applyBudStyle()
         avatar?.react()
         if state.budSkin == 4 {
-            if BudLottieLibrary.ready {
+            if BudPose.available || BudLottieLibrary.ready {
                 demoAnimations()
             } else {
                 setStatus("Animations introuvables : \(BudLottieLibrary.problems.first ?? "ressources absentes"). Logo conservé.")
