@@ -32,30 +32,35 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private struct NavEntry {
         let icon: String; let title: String
+        /// L'onglet (son panneau) : l'ordre d'affichage ne le change pas.
+        let tab: Int
         /// Gardée pour l'ordre des onglets, mais absente de la barre : l'ancien
         /// onglet Notes vit désormais dans « Tâches & notes ».
         var hidden = false
     }
-    private let nav: [(String, [NavEntry])] = [
-        ("Essentiel",     [NavEntry(icon: "face.smiling", title: "Compagnon"),
-                           NavEntry(icon: "bubble.left.and.bubble.right.fill", title: "Chat"),
-                           NavEntry(icon: "bell.badge.fill", title: "Agents"),
-                           NavEntry(icon: "point.3.connected.trianglepath.dotted", title: "Flux")]),
-        ("Communication", [NavEntry(icon: "envelope.fill", title: "Courrier"),
-                           NavEntry(icon: "iphone", title: "Téléphone"),
-                           NavEntry(icon: "checklist", title: "Tâches & notes"),
-                           NavEntry(icon: "music.note", title: "Musique")]),
-        ("Maison",        [NavEntry(icon: "cloud.sun.fill", title: "Météo"),
-                           NavEntry(icon: "house.fill", title: "Maison")]),
-        ("Travail",       [NavEntry(icon: "internaldrive.fill", title: "Stockage"),
-                           NavEntry(icon: "sparkles", title: "Nettoyage"),
-                           NavEntry(icon: "timer", title: "Focus"),
-                           NavEntry(icon: "note.text", title: "Notes", hidden: true),
-                           NavEntry(icon: "text.badge.plus", title: "Snippets"),
-                           NavEntry(icon: "doc.on.clipboard", title: "Presse-papiers"),
-                           NavEntry(icon: "tray.full.fill", title: "Rangement")]),
-        ("Système",       [NavEntry(icon: "slider.horizontal.3", title: "Réglages")])
+    /// La barre latérale, rangée comme celle de Coucou : peu de sections,
+    /// chacune de trois ou quatre onglets qui vont ensemble. Réglages n'y
+    /// est pas : il est épinglé en bas, toujours visible.
+    private lazy var nav: [(String, [NavEntry])] = [
+        ("Assistant",     [NavEntry(icon: "face.smiling", title: "Compagnon", tab: tabCompanion),
+                           NavEntry(icon: "bubble.left.and.bubble.right.fill", title: "Chat", tab: tabChat),
+                           NavEntry(icon: "bell.badge.fill", title: "Agents", tab: tabAgents),
+                           NavEntry(icon: "point.3.connected.trianglepath.dotted", title: "Flux", tab: tabFlow)]),
+        ("Communication", [NavEntry(icon: "envelope.fill", title: "Courrier", tab: tabMail),
+                           NavEntry(icon: "iphone", title: "Téléphone", tab: tabPhone)]),
+        ("Organisation",  [NavEntry(icon: "checklist", title: "Tâches & notes", tab: tabReminders),
+                           NavEntry(icon: "timer", title: "Focus", tab: tabFocus),
+                           NavEntry(icon: "text.badge.plus", title: "Snippets", tab: tabSnippets),
+                           NavEntry(icon: "doc.on.clipboard", title: "Presse-papiers", tab: tabClipboard),
+                           NavEntry(icon: "note.text", title: "Notes", tab: tabNotes, hidden: true)]),
+        ("Maison",        [NavEntry(icon: "house.fill", title: "Maison", tab: tabHome),
+                           NavEntry(icon: "cloud.sun.fill", title: "Météo", tab: tabWeather),
+                           NavEntry(icon: "music.note", title: "Musique", tab: tabMusic)]),
+        ("Mac",           [NavEntry(icon: "internaldrive.fill", title: "Stockage", tab: tabStorage),
+                           NavEntry(icon: "sparkles", title: "Nettoyage", tab: tabClean),
+                           NavEntry(icon: "tray.full.fill", title: "Rangement", tab: tabSorting)])
     ]
+    private let settingsEntry = NavEntry(icon: "slider.horizontal.3", title: "Réglages", tab: 17)
     private let tabCompanion = 0, tabChat = 1, tabAgents = 2, tabFlow = 3, tabMail = 4,
                 tabPhone = 5, tabReminders = 6, tabMusic = 7, tabWeather = 8,
                 tabHome = 9, tabStorage = 10, tabClean = 11, tabFocus = 12,
@@ -83,6 +88,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var bubbleLabel: NSTextField!
     private var updateCard: UpdateCardView!
     private var navScroll: NSScrollView!
+    private var settingsItem: SidebarItem?
+    /// Le bas de la navigation qui défile : au-dessus de Réglages et de la pastille d'état.
+    private let navBottom: CGFloat = 92
     private var updateBanner: BudUpdateView!
     private var focusTime: NSTextField!, focusPhaseLabel: NSTextField!, focusStats: NSTextField!
     private var focusBar: ProgressBar!, focusBtn: GlassButton!
@@ -295,9 +303,52 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     // ═══════════ Fenêtre ═══════════
 
+    // ═══════════ Le vrai notch ═══════════
+    //
+    // Comme Coucou : l'île replié prend la largeur et la hauteur réelles du
+    // notch de l'écran, et ce qu'elle montre vit dans deux « ailes » de part
+    // et d'autre de la caméra — BUD à gauche, l'heure, la musique ou les
+    // alertes à droite. Avant, BUD et l'heure tombaient en partie sous la
+    // caméra, invisibles. Sans notch : l'ancienne barre de 214 points.
+
+    /// Largeur et hauteur du notch de l'écran de BUD (0 : pas de notch).
+    private var notchGap: CGFloat = 0
+    private var notchH: CGFloat = 0
+    /// L'île s'écarte un peu quand la souris arrive : BUD sort la tête.
+    private var peeking = false
+    private let wing: CGFloat = 66
+    private let peekExtra: CGFloat = 20
+
+    /// L'écran de l'île : celui qui a un notch, sinon l'écran principal.
+    private func islandScreen() -> NSScreen {
+        if #available(macOS 12.0, *), let s = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) { return s }
+        return NSScreen.main ?? NSScreen.screens[0]
+    }
+
+    private func measureNotch() {
+        let sc = islandScreen()
+        if #available(macOS 12.0, *), sc.safeAreaInsets.top > 0,
+           let l = sc.auxiliaryTopLeftArea, let r = sc.auxiliaryTopRightArea {
+            notchGap = max(0, sc.frame.width - l.width - r.width)
+            notchH = sc.safeAreaInsets.top
+        } else {
+            notchGap = 0
+            notchH = 0
+        }
+        chrome?.notchGap = notchGap
+    }
+
+    private var collapsedSize: NSSize {
+        let extra = peeking ? 2 * peekExtra : 0
+        if notchGap > 0 {
+            return NSSize(width: notchGap + 2 * wing + extra, height: max(28, min(40, notchH)))
+        }
+        return NSSize(width: sizeCollapsed.width + extra, height: sizeCollapsed.height)
+    }
+
     private func sizeFor(_ s: NotchState) -> NSSize {
         switch s {
-        case .collapsed: return sizeCollapsed
+        case .collapsed: return collapsedSize
         case .glance: return sizeGlance
         case .approval: return sizeApproval
         case .open: return sizeOpen
@@ -305,13 +356,24 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     private func frameFor(_ s: NotchState) -> NSRect {
-        let sf = (NSScreen.main ?? NSScreen.screens[0]).frame
+        let sf = islandScreen().frame
         let size = sizeFor(s)
         return NSRect(x: (sf.midX - size.width / 2).rounded(),
                       y: sf.maxY - size.height, width: size.width, height: size.height)
     }
 
     private func buildWindow() {
+        measureNotch()
+        // Écran branché, débranché, capot fermé, résolution : l'île se
+        // remesure et se replace.
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            guard let s = self, s.panel != nil else { return }
+            s.measureNotch()
+            s.panel.setFrame(s.frameFor(s.notchState), display: true)
+            s.backdrop?.needsLayout = true
+            s.chrome?.needsDisplay = true
+        }
         panel = NotchPanel(contentRect: frameFor(.collapsed),
                            styleMask: [.borderless, .nonactivatingPanel],
                            backing: .buffered, defer: false)
@@ -349,6 +411,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         chrome.onClick = { [weak self] in self?.notchClicked() }
         chrome.onChipClick = { [weak self] i in self?.openChip(i) }
         chrome.onPlayer = { [weak self] a in self?.playerAction(a) }
+        chrome.notchGap = notchGap
         host.addSubview(chrome)
 
         buildApprovalBar()
@@ -912,7 +975,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         content.addSubview(mkFitLabel("BUD Premium", x: 66, y: H - 50, 14.5, .bold))
         content.addSubview(mkFitLabel("\(budVersion) · \(budSignature)", x: 66, y: H - 66, 10.5, .medium, alpha: 0.42))
 
-        navScroll = NSScrollView(frame: NSRect(x: 0, y: 58, width: sidebarW, height: H - 150))
+        // La navigation défile entre l'en-tête et Réglages, épinglé en bas.
+        navScroll = NSScrollView(frame: NSRect(x: 0, y: navBottom, width: sidebarW, height: H - 92 - navBottom))
         navScroll.hasVerticalScroller = true
         navScroll.scrollerStyle = .overlay
         navScroll.drawsBackground = false
@@ -920,8 +984,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         navScroll.autohidesScrollers = true
         content.addSubview(navScroll)
 
-        var contentH: CGFloat = 8
-        for (_, entries) in nav { contentH += 20 + CGFloat(entries.count) * 30 + 6 }
+        let rowH: CGFloat = 30, headH: CGFloat = 24, gap: CGFloat = 8
+        var contentH: CGFloat = 4
+        for (_, entries) in nav { contentH += headH + CGFloat(entries.filter { !$0.hidden }.count) * rowH + gap }
         let navDoc = NSView(frame: NSRect(x: 0, y: 0, width: sidebarW, height: max(contentH, navScroll.bounds.height)))
         navScroll.documentView = navDoc
 
@@ -933,24 +998,38 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         navIndicator.layer?.borderColor = TH.accent.withAlphaComponent(0.30).cgColor
         navDoc.addSubview(navIndicator)
 
+        // Les entrées sont rangées par section, mais indexées par onglet :
+        // les badges et la sélection désignent toujours le bon panneau.
+        var byTab: [Int: SidebarItem] = [:]
         var y = navDoc.bounds.height - 4
-        var index = 0
         for (section, entries) in nav {
-            navDoc.addSubview(mkLabel(section.uppercased(), NSRect(x: 20, y: y - 14, width: sidebarW - 32, height: 14),
-                                      9.5, .bold, alpha: 0.3))
-            y -= 20
+            let head = mkLabel(section.uppercased(), NSRect(x: 20, y: y - 17, width: sidebarW - 32, height: 13),
+                               10, .bold, alpha: 0.36)
+            head.attributedStringValue = NSAttributedString(string: section.uppercased(), attributes: [
+                .font: NSFont.systemFont(ofSize: 10, weight: .bold), .kern: 1.1,
+                .foregroundColor: TH.dim(0.36)])
+            navDoc.addSubview(head)
+            y -= headH
             for e in entries {
-                let item = SidebarItem(frame: NSRect(x: 10, y: y - 28, width: sidebarW - 24, height: 30),
-                                       icon: e.icon, title: e.title, index: index)
+                let item = SidebarItem(frame: NSRect(x: 10, y: y - rowH, width: sidebarW - 24, height: rowH),
+                                       icon: e.icon, title: e.title, index: e.tab)
                 item.onClick = { [weak self] i in self?.selectTab(i) }
-                navDoc.addSubview(item)
-                sidebarItems.append(item)
                 item.isHidden = e.hidden
-                if !e.hidden { y -= 30 }
-                index += 1
+                navDoc.addSubview(item)
+                byTab[e.tab] = item
+                if !e.hidden { y -= rowH }
             }
-            y -= 6
+            y -= gap
         }
+        // Réglages, épinglé au-dessus de la pastille d'état.
+        let set = SidebarItem(frame: NSRect(x: 10, y: 56, width: sidebarW - 24, height: rowH),
+                              icon: settingsEntry.icon, title: settingsEntry.title, index: settingsEntry.tab)
+        set.drawsSelection = true
+        set.onClick = { [weak self] i in self?.selectTab(i) }
+        content.addSubview(set)
+        byTab[settingsEntry.tab] = set
+        settingsItem = set
+        sidebarItems = (0...tabSettings).map { byTab[$0] ?? SidebarItem(frame: .zero, icon: "", title: "", index: $0) }
         navScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, navDoc.bounds.height - navScroll.bounds.height)))
 
         let pill = mkCard(content, NSRect(x: 10, y: 14, width: sidebarW - 20, height: 36), radius: 12, alpha: 0.07)
@@ -970,7 +1049,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         updateBanner.isHidden = true
         updateBanner.onVisibility = { [weak self] shown in
             guard let s = self else { return }
-            let bottom: CGFloat = shown ? 56 + BudUpdateView.height + 6 : 58
+            let lift: CGFloat = shown ? BudUpdateView.height + 6 : 0
+            s.settingsItem?.frame.origin.y = 56 + lift
+            let bottom = s.navBottom + lift
             s.navScroll.frame = NSRect(x: 0, y: bottom, width: s.sidebarW, height: H - 92 - bottom)
         }
         content.addSubview(updateBanner)
@@ -2562,6 +2643,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private func setState(_ s: NotchState, animated: Bool = true) {
         guard notchState != s else { return }
         let opening = (s == .open)
+        peeking = false
+        chrome.peeking = false
         notchState = s
         // En mode pilule, le panneau n'apparaît que déplié, et se range
         // une fois replié.
@@ -2589,15 +2672,26 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         let target = frameFor(s)
         if animated {
+            // Comme l'île de Coucou : elle grandit sur un ressort qui dépasse
+            // à peine sa taille, et se replie sans rebond, plus vite.
+            let growing = target.width * target.height > panel.frame.width * panel.frame.height
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = opening ? 0.32 : 0.24
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.9, 0.3, 1.0)
+                ctx.duration = growing ? (opening ? 0.46 : 0.40) : 0.30
+                ctx.timingFunction = growing ? CAMediaTimingFunction(controlPoints: 0.32, 1.18, 0.42, 1.0)
+                                             : CAMediaTimingFunction(controlPoints: 0.45, 0.0, 0.2, 1.0)
                 self.panel.animator().setFrame(target, display: true)
             }, completionHandler: { [weak self] in
                 guard let self = self else { return }
                 if self.notchState == .open {
                     self.content.frame = NSRect(origin: .zero, size: self.sizeOpen)
+                    // Le contenu arrive une fois l'île ouverte, en fondu.
+                    self.content.alphaValue = 0
                     self.content.isHidden = false
+                    NSAnimationContext.runAnimationGroup { c in
+                        c.duration = 0.22
+                        c.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        self.content.animator().alphaValue = 1
+                    }
                     self.panel.makeKeyAndOrderFront(nil)
                     NSApp.activate(ignoringOtherApps: true)
                     self.avatar.wave()
@@ -2620,12 +2714,25 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                 if let r = AgentCenter.shared.requests.last, pendingAgents > 0 {
                     showApproval(r)
                 } else {
-                    let g = timeGreeting()
-                    chrome.greeting = g.0
-                    chrome.subtitle = longDateString() + " · " + clockString()
-                    refreshChips()
-                    setState(.glance)
+                    // D'abord BUD sort la tête et salue ; l'aperçu ne s'ouvre
+                    // que si la souris reste un instant — passer devant le
+                    // notch pour aller au menu n'ouvre plus rien.
+                    setPeek(true)
+                    chrome.sprite.wave()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                        guard let s = self, s.peeking, s.notchState == .collapsed, s.mouseInside() else { return }
+                        let g = timeGreeting()
+                        s.chrome.greeting = g.0
+                        s.chrome.subtitle = longDateString() + " · " + clockString()
+                        s.refreshChips()
+                        s.setState(.glance)
+                    }
                 }
+            }
+        } else if peeking {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let s = self, s.peeking, !s.mouseInside() else { return }
+                s.setPeek(false)
             }
         } else if (notchState == .glance || notchState == .approval) && Date() > holdUntil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -2637,6 +2744,22 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     private func mouseInside() -> Bool { panel.frame.contains(NSEvent.mouseLocation) }
+
+    /// L'île replié s'écarte (ou se resserre) de quelques points.
+    private func setPeek(_ on: Bool) {
+        guard peeking != on, notchState == .collapsed else { return }
+        peeking = on
+        chrome.peeking = on
+        let target = frameFor(.collapsed)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = on ? 0.32 : 0.24
+            ctx.timingFunction = on ? CAMediaTimingFunction(controlPoints: 0.32, 1.25, 0.42, 1.0)
+                                    : CAMediaTimingFunction(controlPoints: 0.45, 0.0, 0.2, 1.0)
+            panel.animator().setFrame(target, display: true)
+        }
+        backdrop.needsLayout = true
+        chrome.needsDisplay = true
+    }
 
     /// Suit un clic fait hors de BUD panneau ouvert. Relâché sans glisser :
     /// c'est un clic, BUD se replie. Bouton tenu et presse-papiers de glisser
@@ -3132,7 +3255,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
 
         // L'indicateur de sélection glisse d'une entrée à l'autre
-        if sidebarItems.indices.contains(i) {
+        navIndicator.isHidden = (i == tabSettings)
+        if sidebarItems.indices.contains(i), i != tabSettings {
+            sidebarItems[i].scrollToVisible(sidebarItems[i].bounds.insetBy(dx: 0, dy: -8))
             let target = sidebarItems[i].frame.insetBy(dx: 0, dy: 1)
             if navIndicator.frame == .zero {
                 navIndicator.frame = target

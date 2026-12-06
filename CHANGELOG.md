@@ -2,6 +2,21 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.39 — Barre latérale rangée · notch façon Coucou
+
+**Les onglets sont rangés par sections**, à la manière de Coucou : petits titres en capitales espacées, lignes compactes.
+- **Assistant** (Accueil, Discussion, Agents…), **Communication**, **Organisation**, **Maison**, **Mac** : l'ordre d'affichage ne dépend plus de l'ordre interne des panneaux.
+- **Réglages est épinglé en bas**, toujours visible même quand la liste défile (il remonte quand le bandeau de mise à jour s'affiche).
+- **Fini les lignes qui restent en surbrillance** : le survol est vérifié à chaque dessin (souris réellement dans la ligne et dans la zone visible), et réinitialisé quand la fenêtre change.
+- La ligne sélectionnée défile automatiquement dans la vue ; infobulle avec le nom complet.
+
+**Le notch épouse le vrai notch du Mac.**
+- Sa largeur est mesurée sur l'écran (zones `auxiliaryTopLeftArea` / `auxiliaryTopRightArea`, macOS 12+) et recalculée quand on change d'écran ou de résolution.
+- Replié, l'île est **noir franc** et prolonge la caméra : **BUD dans l'aile gauche**, et à droite **les alertes**, sinon **la musique** (pochette + égaliseur), sinon **l'heure** ; plus rien n'est caché sous la caméra.
+- **Survol en deux temps** : l'île s'écarte aussitôt et BUD salue (*peek*), puis l'aperçu s'ouvre après 0,45 s si la souris reste ; elle se referme si on repart avant.
+- **Animations à ressort** (ouverture 0,32 s légèrement rebondie, fermeture 0,24 s amortie) et contenu qui apparaît en fondu une fois l'île agrandie.
+- Sans notch (écran externe, Mac plus ancien) : l'ancienne présentation est conservée.
+
 ## 26.38 — Nouvel écran de lancement
 
 **Le splash est maintenant la vidéo de BUD** (8 s, le mot BUD qui s'anime, le Ü qui salue, rubans, bulles et confettis), dans une carte aux coins arrondis au centre de l'écran.

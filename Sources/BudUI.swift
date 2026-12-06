@@ -548,6 +548,9 @@ final class SidebarItem: NSView {
     var badgeCount = 0 { didSet { needsDisplay = true } }
     var idx = 0
     var onClick: ((Int) -> Void)?
+    /// Une entrée hors de la liste (Réglages, épinglé) dessine elle-même sa
+    /// sélection : l'indicateur glissant ne vit que dans la liste.
+    var drawsSelection = false
     private var hover = false
 
     init(frame: NSRect, icon: String, title: String, index: Int) {
@@ -556,6 +559,7 @@ final class SidebarItem: NSView {
         self.idx = index
         super.init(frame: frame)
         wantsLayer = true
+        toolTip = title
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -567,21 +571,42 @@ final class SidebarItem: NSView {
     }
     override func mouseEntered(with e: NSEvent) { hover = true; needsDisplay = true }
     override func mouseExited(with e: NSEvent) { hover = false; needsDisplay = true }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); hover = false }
     override func mouseUp(with e: NSEvent) {
         if bounds.contains(convert(e.locationInWindow, from: nil)) { onClick?(idx) }
     }
 
+    /// Le survol vérifié au dessin : une sortie manquée (défilement rapide,
+    /// panneau replié pendant le survol) laissait des entrées surlignées.
+    private var hovering: Bool {
+        guard hover, let w = window, w.isVisible else { return false }
+        let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        let inside = bounds.contains(p) && (enclosingScrollView.map { sv in
+            sv.contentView.bounds.contains(sv.contentView.convert(p, from: self))
+        } ?? true)
+        if !inside { DispatchQueue.main.async { [weak self] in self?.hover = false } }
+        return inside
+    }
+
     override func draw(_ dirty: NSRect) {
         let r = bounds.insetBy(dx: 0, dy: 1)
-        if hover && !selected {
+        let h = hovering
+        if selected && drawsSelection {
+            let sel = NSBezierPath(roundedRect: r, xRadius: 9, yRadius: 9)
+            TH.accent.withAlphaComponent(0.16).setFill()
+            sel.fill()
+            TH.accent.withAlphaComponent(0.30).setStroke()
+            sel.lineWidth = 1
+            sel.stroke()
+        } else if h && !selected {
             TH.fill(0.06).setFill()
             NSBezierPath(roundedRect: r, xRadius: 9, yRadius: 9).fill()
         }
-        let fg = selected ? TH.text : TH.dim(hover ? 0.8 : 0.6)
+        let fg = selected ? TH.text : TH.dim(h ? 0.85 : 0.62)
         drawSymbol(iconName, center: NSPoint(x: r.minX + 20, y: r.midY), size: 14,
-                   weight: selected ? .semibold : .regular, color: selected ? TH.accent : fg)
-        drawString(title, in: NSRect(x: r.minX + 38, y: r.midY - 8, width: r.width - 72, height: 17),
-                   size: 12.5, weight: selected ? .semibold : .regular, color: fg)
+                   weight: selected ? .semibold : .medium, color: selected ? TH.accent : fg)
+        drawString(title, in: NSRect(x: r.minX + 38, y: r.midY - 8.5, width: r.width - 72, height: 17),
+                   size: 13, weight: selected ? .semibold : .regular, color: fg)
         if badgeCount > 0 {
             let txt = badgeCount > 9 ? "9+" : "\(badgeCount)"
             let w = max(18, textWidth(txt, size: 9.5, weight: .bold) + 12)
@@ -776,6 +801,11 @@ final class NotchChrome: NSView {
     var badge: NSColor?
     var alertCount = 0
     var dropActive = false { didSet { needsDisplay = true } }
+    /// Largeur du vrai notch (0 sans notch) : replié, l'île dessine dans
+    /// les deux ailes de part et d'autre de la caméra.
+    var notchGap: CGFloat = 0 { didSet { needsDisplay = true } }
+    /// La souris arrive : l'île s'écarte et BUD sort la tête.
+    var peeking = false { didSet { needsDisplay = true } }
     var onHover: ((Bool) -> Void)?
     var onClick: (() -> Void)?
 
@@ -921,9 +951,63 @@ final class NotchChrome: NSView {
         return -1
     }
 
+    /// Replié autour du notch : BUD dans l'aile gauche ; à droite, dans
+    /// l'ordre, les alertes, la musique en cours, ou l'heure.
+    private func drawWings(_ b: NSRect) {
+        let wing = (b.width - notchGap) / 2
+        sprite.render(in: budRect(), detail: false, glowColor: alertCount > 0 ? warnColor : TH.accent)
+        let right = NSRect(x: b.maxX - wing, y: 0, width: wing, height: b.height)
+        let white = NSColor.white
+        if alertCount > 0 {
+            let txt = alertCount > 9 ? "9+" : "\(alertCount)"
+            let w = max(20, textWidth(txt, size: 10.5, weight: .bold) + 12)
+            let br = NSRect(x: right.midX - w / 2 - 2, y: b.midY - 9, width: w, height: 18)
+            dangerColor.setFill()
+            capsule(br).fill()
+            drawString(txt, in: NSRect(x: br.minX, y: br.minY + 2.5, width: br.width, height: 13),
+                       size: 10.5, weight: .bold, color: .white, align: .center, mono: true)
+            return
+        }
+        if musicPlaying {
+            var x = right.midX - (nowPlayingArt != nil ? 22 : 11) - 2
+            if let art = nowPlayingArt {
+                let ar = NSRect(x: x, y: b.midY - 9, width: 18, height: 18)
+                let cp = NSBezierPath(roundedRect: ar, xRadius: 5, yRadius: 5)
+                NSGraphicsContext.current?.saveGraphicsState()
+                cp.addClip()
+                let sz = art.size
+                if sz.width > 0 && sz.height > 0 {
+                    let k = max(ar.width / sz.width, ar.height / sz.height)
+                    art.draw(in: NSRect(x: ar.midX - sz.width * k / 2, y: ar.midY - sz.height * k / 2,
+                                        width: sz.width * k, height: sz.height * k))
+                }
+                NSGraphicsContext.current?.restoreGraphicsState()
+                x = ar.maxX + 6
+            }
+            drawEqBars(in: NSRect(x: x, y: b.midY - 7, width: 20, height: 14))
+            return
+        }
+        let t = clockString()
+        let tw = textWidth(t, size: 13, weight: .semibold, mono: true)
+        drawString(t, in: NSRect(x: right.midX - tw / 2 - 2, y: b.midY - 8.5, width: tw + 4, height: 18),
+                   size: 13, weight: .semibold, color: white.withAlphaComponent(0.92), mono: true)
+        if let badge = badge {
+            let p = 5 + sin(phase) * 1.0
+            badge.setFill()
+            NSBezierPath(ovalIn: NSRect(x: right.minX + 6 - p / 2, y: b.midY - p / 2, width: p, height: p)).fill()
+        }
+    }
+
     private func budRect() -> NSRect {
         switch state {
-        case .collapsed: return NSRect(x: 9, y: bounds.midY - 16, width: 34, height: 32)
+        case .collapsed:
+            if notchGap > 0 {
+                // Dans l'aile gauche, centré.
+                let wing = (bounds.width - notchGap) / 2
+                let s = min(bounds.height - 2, wing - 10)
+                return NSRect(x: wing / 2 - s / 2 + 2, y: bounds.midY - s / 2, width: s, height: s)
+            }
+            return NSRect(x: 9, y: bounds.midY - 16, width: 34, height: 32)
         default:         return NSRect(x: 14, y: bounds.maxY - 94, width: 74, height: 74)
         }
     }
@@ -1015,8 +1099,21 @@ final class NotchChrome: NSView {
 
     override func draw(_ dirty: NSRect) {
         let b = bounds
-        let radius: CGFloat = state == .collapsed ? 15 : (state == .open ? 30 : 26)
+        let radius: CGFloat = state == .collapsed ? (notchGap > 0 ? min(14, b.height / 2) : 15) : (state == .open ? 30 : 26)
         let shape = notchShape(b, radius: radius)
+        // Replié autour d'un vrai notch : noir franc, comme la caméra, pour
+        // que l'île la prolonge au lieu de s'en distinguer.
+        if state == .collapsed && notchGap > 0 && !dropActive {
+            NSColor.black.setFill()
+            shape.fill()
+            if alertCount > 0 {
+                warnColor.withAlphaComponent(0.22 + 0.18 * CGFloat(abs(sin(phase)))).setStroke()
+                shape.lineWidth = 2
+                shape.stroke()
+            }
+            drawWings(b)
+            return
+        }
         TH.base.withAlphaComponent(TH.baseAlpha).setFill()
         shape.fill()
         if alertCount > 0 && state != .open {
