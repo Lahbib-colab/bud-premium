@@ -2,6 +2,17 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.35 — BUD animé (Lottie)
+
+**Un nouvel habillage, « Animé »** (Réglages → Habillage) : le compagnon BUD joue les sept animations Lottie fournies, partout où il apparaît — notch, panneau, pilule flottante, barre des menus, Flux.
+- **Les états suivent ce que fait BUD** : *idle* au repos, *hello* au lancement et quand on clique ou salue, *thinking* quand il réfléchit, travaille ou écoute, *happy* quand une tâche réussit, *sleep* en veille, *dizzy* quand il n'a pas compris, *angry* sur une alerte ou un échec. Fondu de deux dixièmes entre deux états.
+- **Rien de perdu** : rebond au clic, danse pendant la musique, balancement, halo d'ambiance et léger étirement quand il parle s'appliquent aussi à l'habillage animé. Les quatre autres habillages restent au choix.
+- Une installation restée sur le logo **BUDs** passe à sa version animée, une seule fois ; un autre choix (à plat, nacré, métal) est gardé. Retour possible à tout moment dans Réglages → Habillage.
+- **Lecteur Lottie natif** (`BudLottie.swift`, CoreGraphics) : BUD se compile sans Xcode ni gestionnaire de paquets, la bibliothèque Lottie d'Airbnb n'y avait pas sa place. Il lit les fichiers Lottie tels quels (calques de formes, ellipses, rectangles, tracés, remplissages, contours, transformations, images clés avec courbes d'accélération) et nomme ce qu'il ne sait pas rendre au lieu de l'ignorer. Moins de 0,2 ms par image.
+- **Animations corrigées** : dans le kit, l'ordre des calques était inversé (le corps cachait le visage, dans n'importe quel lecteur Lottie) et le sourire de *idle* était hors du personnage. `Tools/fix-bud-lottie.py` documente et applique les deux corrections.
+- **Ressources** : les sept fichiers sont dans `Art/`, embarqués par l'installeur et copiés dans l'app par `build.sh`, comme les illustrations. S'ils manquaient, BUD retomberait sur le logo, sans erreur, et le dirait dans les Réglages.
+- **Vérifié à chaque compilation** : les sept animations sont chargées, toutes leurs fonctions rendues, le visage visible au-dessus du corps, le mouvement réel d'une image à l'autre, le coût mesuré ; une planche d'images réelles est produite.
+
 ## 26.34 — Matter · Maison lisible
 
 **Matter, directement.** BUD a son propre réseau Matter, sur ce Mac (framework Matter d'Apple, macOS 13.3 ou plus récent) :
