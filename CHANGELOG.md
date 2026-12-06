@@ -2,6 +2,22 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.37 — BUD plus vivant · boutons Pilule et Réduire
+
+**Des animations plus réalistes.** Les 30 expressions ne bougent plus par des sinusoïdes, mais par un petit corps physique (`BudBodyMotion.swift`) :
+- **Il cligne des yeux** : sur les 12 expressions aux yeux ouverts, une paupière de la couleur de sa peau descend en 60 ms, tient, remonte en 110 ms, à intervalles irréguliers (2,4 à 5,8 s), parfois deux fois de suite. Pas quand il dort ni pendant un changement d'expression. Les yeux sont repérés une fois pour toutes (`Tools/bud-eyes.py` → `Art/budx-eyes.json`).
+- **Il respire** : inspiration rapide, expiration lente, rythme qui varie un peu, plus ample en dormant.
+- **Il conserve son volume** : étiré, il s'amincit ; écrasé, il s'élargit.
+- **Il saute pour de vrai** quand il est content : accroupissement avant le saut, décollage étiré, gravité, écrasement à l'atterrissage d'autant plus fort que la chute était rapide, hauteur variable d'un saut à l'autre.
+- **Le poids change de pied**, le corps penche vers le curseur avec un temps de retard, comme un corps qui a de l'inertie.
+- **Chaque émotion a son corps** : tremblements par saccades quand il est fâché, sursaut puis frisson quand il est surpris, hoquets quand il pleure, cercle de tournis, balancement lent en dormant.
+- **Les changements d'expression** commencent par un petit tassement qui masque le passage d'une image à l'autre (fondu de 0,12 s pendant le tassement).
+- **Vérifié à la compilation** : stabilité des ressorts pour les 8 mouvements, sauts et impacts, clignements (et aucun en dormant), tassement d'entrée, et une planche d'images réelles des expressions qui sautent et clignent.
+
+**Boutons Pilule et Réduire** : ils étaient posés à cheval sur le haut des panneaux et recouvraient la pastille du bandeau (« Vert menthe » dans Réglages) ainsi que des boutons et tuiles d'autres onglets (Maison, Flux, Courrier, Tâches, Stockage…). Ils sont maintenant dans la marge au-dessus des panneaux, avec une bulle d'aide.
+
+**Réglages → Comportement** : les libellés des interrupteurs ne sont plus coupés (« Pilule flot… », « Regard s… », « Alertes a… ») : icône et interrupteur se resserrent, et un libellé trop long passe sur deux lignes. Le nom complet s'affiche aussi au survol.
+
 ## 26.36 — 30 expressions animées pour BUD
 
 **L'habillage « Animé » joue désormais les 30 expressions 3D de BUD**, tirées de votre planche : joyeux, salut, enthousiaste, sceptique, question, amour, sanglots, fâché, surpris, émerveillé, cool, endormi, bisou, bâillement, étourdi, idée, triste, inquiet, clin d'œil, rire, boude, taquin, adore, choqué, gêné, stressé, déterminé, pleure, furieux, dort.
