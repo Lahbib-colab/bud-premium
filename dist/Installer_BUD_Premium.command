@@ -1185,6 +1185,23 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// Les quatre humeurs à la suite, pour les voir. Joué une fois quand
     /// vous choisissez l'habillage BUDs : une démonstration qu'on ne
     /// demande pas deux fois vaut mieux qu'un écran de réglages de plus.
+    /// Les sept animations, deux secondes chacune : salut, puis chaque état.
+    private func demoAnimations() {
+        avatar?.sprite.wave()
+        chrome.sprite.wave()
+        setStatus("Animation : Salut (\(BudLottieLibrary.loadedCount)/7 chargées)")
+        let show: [(BudMood, String)] = [
+            (.thinking, "Réfléchit"), (.happy, "Content"), (.sleepy, "Endormi"),
+            (.dizzy, "Étourdi"), (.angry, "Contrarié"), (.calm, "Repos")
+        ]
+        for (i, s) in show.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.2 + Double(i) * 2.2) { [weak self] in
+                self?.mood(s.0, 2.3)
+                self?.setStatus("Animation : \(s.1)")
+            }
+        }
+    }
+
     private func demoMoods() {
         // Les sept visages, une humeur pour chacun : la démonstration
         // montre les rendus, pas les treize humeurs qui se les partagent.
@@ -1899,7 +1916,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                                items: [SegmentedBar.Item(title: "À plat", icon: "square.fill"),
                                        SegmentedBar.Item(title: "Nacré", icon: "sparkle"),
                                        SegmentedBar.Item(title: "Métal", icon: "cpu"),
-                                       SegmentedBar.Item(title: "BUDs", icon: "face.smiling")],
+                                       SegmentedBar.Item(title: "BUDs", icon: "face.smiling"),
+                                       SegmentedBar.Item(title: "Animé", icon: "play.circle.fill")],
                                selected: state.budSkin)
         skinSeg.onSelect = { [weak self] i in self?.setBudSkin(i) }
         p.addSubview(skinSeg)
@@ -1916,7 +1934,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// Change l'habillage du personnage et le fait réagir, pour qu'on voie
     /// aussitôt le nouveau rendu bouger.
     private func setBudSkin(_ i: Int) {
-        state.budSkin = max(0, min(3, i))
+        state.budSkin = max(0, min(4, i))
         // L'ancien drapeau v17 reste dans le fichier pour les retours en
         // arrière : on le garde cohérent, sinon la migration au prochain
         // lancement réimposerait le nacré.
@@ -1924,7 +1942,13 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         BudStore.shared.save(state)
         applyBudStyle()
         avatar?.react()
-        if state.budSkin == 3 && BudArt.hasCompanion {
+        if state.budSkin == 4 {
+            if BudLottieLibrary.ready {
+                demoAnimations()
+            } else {
+                setStatus("Animations introuvables : \(BudLottieLibrary.problems.first ?? "ressources absentes"). Logo conservé.")
+            }
+        } else if state.budSkin == 3 && BudArt.hasCompanion {
             demoMoods()
         } else {
             setStatus(["Compagnon à plat", "Compagnon nacré", "Compagnon métal",
@@ -3612,6 +3636,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// le redessin des deux vues qui montrent BUD.
     private func applyBudStyle() {
         switch state.budSkin {
+        case 4:  BudSprite.style = .animated
         case 3:  BudSprite.style = .logo
         case 2:  BudSprite.style = .metal
         case 1:  BudSprite.style = .premium
@@ -10136,12 +10161,16 @@ struct BudState: Codable {
     /// La ville météo choisie dans les suggestions, avec ses coordonnées.
     var weatherPlace: WeatherPlace? = nil
     var budPremium: Bool = false      // v17 : conservé pour la migration
-    /// 0 à plat · 1 nacré-or · 2 métal · 3 logo.
+    /// 0 à plat · 1 nacré-or · 2 métal · 3 logo · 4 animé (Lottie, depuis la 26.35).
     ///
     /// Le logo par défaut depuis la 25.0 : c'est votre illustration, et
     /// l'application doit ressembler à sa marque sans qu'on ait à le
     /// demander. Les trois dessins vectoriels restent au choix.
-    var budSkin: Int = 3
+    var budSkin: Int = 4
+    /// Vrai une fois que l'habillage animé (Lottie) a été proposé : une
+    /// installation restée sur le logo BUDs passe à sa version animée,
+    /// une seule fois ; un autre choix (à plat, nacré, métal) est gardé.
+    var sawAnimatedSkin: Bool = true
     /// Vrai une fois que l'habillage logo a été proposé à une
     /// installation qui existait avant lui. Sans ce témoin, on ne saurait
     /// pas distinguer « il a choisi À plat » de « il n'a jamais choisi ».
@@ -10239,13 +10268,18 @@ struct BudState: Codable {
         // donc pas au redémarrage. Un défaut à corriger, pas seulement à
         // élargir — une borne qu'on oublie d'étendre est le genre de bug
         // qui ne se voit qu'au deuxième lancement.
-        if budSkin < 0 || budSkin > 3 { budSkin = 0 }
+        if budSkin < 0 || budSkin > 4 { budSkin = 0 }
         // Une installation d'avant le logo garde son habillage si elle en
         // avait choisi un ; celle qui n'avait jamais touché au réglage
         // reçoit le logo. On ne remplace pas un choix, on comble un vide.
         if !sawLogoSkin {
             if budSkin == 0 && !budPremium { budSkin = 3 }
             sawLogoSkin = true
+        }
+        sawAnimatedSkin = try c.decodeIfPresent(Bool.self, forKey: .sawAnimatedSkin) ?? false
+        if !sawAnimatedSkin {
+            if budSkin == 3 { budSkin = 4 }
+            sawAnimatedSkin = true
         }
     }
 }
@@ -11970,8 +12004,76 @@ enum BudMood {
     case working
 }
 
-/// Trois habillages : à plat, nacré-or, et métal.
-enum BudStyle { case flat, premium, metal, logo }
+/// Les habillages : à plat, nacré-or, métal, logo (BUDs), et animé (Lottie).
+enum BudStyle { case flat, premium, metal, logo, animated }
+
+// ═══════════════════════════════════════════════════════════
+//  L'habillage « Animé » : les animations Lottie de BUD
+//
+//  Sept états, un fichier chacun dans les ressources de l'app
+//  (Art/bud_<état>.json, copiés par build.sh). Ils sont lus par le
+//  lecteur natif (BudLottie.swift) et dessinés par BudSprite, à
+//  la place du dessin vectoriel : notch, panneau, pilule, barre
+//  des menus et Flux en profitent sans autre code.
+// ═══════════════════════════════════════════════════════════
+
+enum BudAnimState: String, CaseIterable {
+    case idle, hello, thinking, happy, sleep, dizzy, angry
+
+    /// L'état qui traduit une humeur. Chaque humeur garde son sens : on
+    /// réfléchit en travaillant ou en écoutant, on est contrarié par une
+    /// alerte ou une déception, étourdi quand on n'a pas compris.
+    static func of(_ m: BudMood) -> BudAnimState {
+        switch m {
+        case .calm, .speaking: return .idle
+        case .happy, .proud, .wink: return .happy
+        case .thinking, .working, .listening: return .thinking
+        case .sleepy: return .sleep
+        case .dizzy, .confused: return .dizzy
+        case .angry, .alert, .sad: return .angry
+        }
+    }
+}
+
+enum BudLottieLibrary {
+    private static var cache: [BudAnimState: LottieAnimation] = [:]
+    private static var loaded = false
+    /// Ce qui n'a pas pu être chargé ou rendu, en clair.
+    private(set) static var problems: [String] = []
+
+    /// Le personnage seul, sans le vide de la toile de 600 × 600.
+    static let crop = CGRect(x: 55, y: 50, width: 490, height: 490)
+
+    private static func load() {
+        guard !loaded else { return }
+        loaded = true
+        for st in BudAnimState.allCases {
+            let file = "bud_\(st.rawValue)"
+            guard let url = Bundle.main.url(forResource: file, withExtension: "json") else {
+                problems.append("\(file).json absent des ressources de l'app")
+                continue
+            }
+            do {
+                let a = try LottieAnimation(url: url)
+                if !a.unsupported.isEmpty { problems.append("\(file) : non rendu — \(a.unsupported.sorted().joined(separator: ", "))") }
+                cache[st] = a
+            } catch {
+                problems.append((error as? LottieError)?.message ?? "\(file) : \(error.localizedDescription)")
+            }
+        }
+        if !problems.isEmpty { NSLog("BUD animations : %@", problems.joined(separator: " ; ")) }
+    }
+
+    /// Prêt si l'état de repos au moins est chargé ; sinon l'habillage
+    /// retombe sur le logo ou le dessin vectoriel, sans rien casser.
+    static var ready: Bool { load(); return cache[.idle] != nil }
+    static var loadedCount: Int { load(); return cache.count }
+
+    static func animation(_ st: BudAnimState) -> LottieAnimation? {
+        load()
+        return cache[st] ?? cache[.idle]
+    }
+}
 
 /// Palette du personnage, indépendante du thème de l'interface.
 enum BudSkin {
@@ -12146,6 +12248,7 @@ final class BudSprite {
         closing = true
         blinkTimer = 0
         if joyful {
+            helloUntil = Date().addingTimeInterval(2.6)
             winkUntil = Date().addingTimeInterval(0.55)
             happyUntil = Date().addingTimeInterval(1.9)
         }
@@ -12153,6 +12256,7 @@ final class BudSprite {
 
     /// Petit salut : le compagnon se balance deux fois.
     func wave() {
+        helloUntil = Date().addingTimeInterval(3.2)
         waveUntil = Date().addingTimeInterval(1.6)
         tiltVel += 0.22
         happyUntil = Date().addingTimeInterval(1.8)
@@ -12282,11 +12386,98 @@ final class BudSprite {
     /// réglage. Un aiguillage dupliqué est un aiguillage qu'on oublie
     /// quelque part ; il n'y en a plus qu'un.
     func render(in rect: NSRect, detail: Bool, glowColor: NSColor) {
-        if BudSprite.style == .logo && BudArt.hasCompanion {
+        if BudSprite.style == .animated && BudLottieLibrary.ready {
+            drawAnimated(in: rect, detail: detail, glowColor: glowColor)
+        } else if (BudSprite.style == .logo || BudSprite.style == .animated) && BudArt.hasCompanion {
             drawLogo(in: rect)
         } else {
             draw(in: rect, detail: detail, glowColor: glowColor)
         }
+    }
+
+    // ═══════════ Habillage animé (Lottie) ═══════════
+
+    /// Le salut : au lancement, puis à chaque clic joyeux ou `wave()`.
+    private var helloUntil = Date().addingTimeInterval(3.0)
+    private var animShown: BudAnimState = .hello
+    private var animStart: CGFloat = 0
+    private var animPrev: BudAnimState?
+    private var animPrevStart: CGFloat = 0
+    private var animSince: CGFloat = -10
+
+    /// L'état animé du moment : le salut d'abord, sinon l'humeur.
+    var animState: BudAnimState {
+        let m = effectiveMood
+        // Une humeur passagère explicite (colère, réflexion…) passe avant
+        // le salut ; le repos, non.
+        if Date() < helloUntil && (m == .calm || m == .happy || m == .wink) { return .hello }
+        return BudAnimState.of(m)
+    }
+
+    /// Dessine l'animation de l'état courant, avec un fondu de deux
+    /// dixièmes au changement, et les ressorts communs à tous les
+    /// habillages : rebond au clic, danse en musique, balancement,
+    /// et la bouche qui suit la voix par un léger étirement.
+    func drawAnimated(in rect: NSRect, detail: Bool, glowColor: NSColor) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let t = clock
+        let target = animState
+        if target != animShown {
+            animPrev = animShown
+            animPrevStart = animStart
+            animShown = target
+            animStart = t
+            animSince = t
+        }
+        let mix = min(1, (t - animSince) / 0.22)
+        if mix >= 1 { animPrev = nil }
+
+        let side = min(rect.width, rect.height)
+        let s = side * 0.80
+        let crop = BudLottieLibrary.crop
+        let k = side / max(crop.width, crop.height)
+        let flipped = NSGraphicsContext.current?.isFlipped ?? false
+        let up: CGFloat = flipped ? -1 : 1
+
+        // Halo d'ambiance, comme les autres habillages : un dégradé, jamais un disque.
+        if detail {
+            let a: CGFloat = effectiveMood == .alert ? 0.30 : 0.14
+            if let halo = NSGradient(colors: [glowColor.withAlphaComponent(a), glowColor.withAlphaComponent(a * 0.5),
+                                              glowColor.withAlphaComponent(0)],
+                                     atLocations: [0, 0.45, 1], colorSpace: .deviceRGB) {
+                let r = s * (0.58 + 0.025 * sin(glow))
+                halo.draw(fromCenter: NSPoint(x: rect.midX, y: rect.midY), radius: s * 0.30,
+                          toCenter: NSPoint(x: rect.midX, y: rect.midY), radius: r, options: [])
+            }
+        }
+
+        ctx.saveGState()
+        // Les ressorts du sprite : mêmes valeurs que le dessin vectoriel.
+        let speak = BudSprite.speechLevel * 0.035
+        ctx.translateBy(x: rect.midX + sway * (s / 160), y: rect.midY + jump * up)
+        ctx.rotate(by: tilt * up)
+        ctx.scaleBy(x: scaleX * (1 - speak * 0.4), y: scaleY * (1 + speak))
+        // Le repère de la composition : Y vers le bas, centré sur le personnage.
+        ctx.scaleBy(x: k, y: flipped ? k : -k)
+        ctx.translateBy(x: -crop.midX, y: -crop.midY)
+
+        func play(_ st: BudAnimState, from start: CGFloat, alpha: CGFloat) {
+            guard let anim = BudLottieLibrary.animation(st) else { return }
+            let f = anim.frame(at: TimeInterval(t - start), loop: true)
+            if alpha < 1 {
+                ctx.saveGState()
+                ctx.setAlpha(alpha)
+                ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                anim.draw(in: ctx, frame: f)
+                ctx.endTransparencyLayer()
+                ctx.restoreGState()
+            } else {
+                anim.draw(in: ctx, frame: f)
+            }
+        }
+        if let prev = animPrev { play(prev, from: animPrevStart, alpha: 1 - mix) }
+        play(animShown, from: animStart, alpha: animPrev == nil ? 1 : mix)
+        ctx.restoreGState()
     }
 
     func drawLogo(in rect: NSRect) {

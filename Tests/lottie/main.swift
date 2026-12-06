@@ -14,7 +14,9 @@ let dir = URL(fileURLWithPath: args.count > 1 ? args[1] : "Art")
 let sheetURL = URL(fileURLWithPath: args.count > 2 ? args[2] : "lottie-sheet.png")
 let states = ["idle", "hello", "thinking", "happy", "sleep", "dizzy", "angry"]
 let frames: [CGFloat] = [0, 30, 60, 90, 120, 150]
-let cell = 220
+let cell = 150
+/// Le cadrage utilisé dans l'app (BudLottieLibrary.crop).
+let appCrop = CGRect(x: 55, y: 50, width: 490, height: 490)
 var failed = false
 func check(_ ok: Bool, _ what: String) {
     print(ok ? "✓ \(what)" : "✕ ÉCHEC : \(what)")
@@ -63,7 +65,7 @@ for (row, st) in states.enumerated() {
         if col == 0 { check(px.opaque > 160 * 160 / 8, "\(st) : image 0 dessinée (\(px.opaque) pixels)") }
         sheet.saveGState()
         // La planche est en Y montant : la rangée 0 en haut.
-        place(sheet, anim, x: CGFloat(col * cell) + 10, y: CGFloat((states.count - 1 - row) * cell) + 10, side: CGFloat(cell - 20))
+        place(sheet, anim, x: CGFloat(col * cell) + 5, y: CGFloat((states.count - 1 - row) * cell) + 5, side: CGFloat(cell - 10), crop: appCrop)
         anim.draw(in: sheet, frame: f)
         sheet.restoreGState()
     }
@@ -89,6 +91,14 @@ if let img = sheet.makeImage(), let d = CGImageDestinationCreateWithURL(sheetURL
     CGImageDestinationAddImage(d, img, nil)
     CGImageDestinationFinalize(d)
     print("planche : \(sheetURL.path)")
+    // Recopiée dans le journal : les artefacts ne sont pas toujours lisibles.
+    if let png = try? Data(contentsOf: sheetURL) {
+        print("PLANCHE-BASE64-DEBUT")
+        let b = png.base64EncodedString()
+        var i = b.startIndex
+        while i < b.endIndex { let j = b.index(i, offsetBy: 120, limitedBy: b.endIndex) ?? b.endIndex; print(b[i..<j]); i = j }
+        print("PLANCHE-BASE64-FIN")
+    }
 }
 print(failed ? "DES TESTS LOTTIE ONT ÉCHOUÉ" : "TOUS LES TESTS LOTTIE SONT PASSÉS")
 exit(failed ? 1 : 0)

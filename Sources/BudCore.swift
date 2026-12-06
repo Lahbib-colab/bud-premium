@@ -72,12 +72,16 @@ struct BudState: Codable {
     /// La ville météo choisie dans les suggestions, avec ses coordonnées.
     var weatherPlace: WeatherPlace? = nil
     var budPremium: Bool = false      // v17 : conservé pour la migration
-    /// 0 à plat · 1 nacré-or · 2 métal · 3 logo.
+    /// 0 à plat · 1 nacré-or · 2 métal · 3 logo · 4 animé (Lottie, depuis la 26.35).
     ///
     /// Le logo par défaut depuis la 25.0 : c'est votre illustration, et
     /// l'application doit ressembler à sa marque sans qu'on ait à le
     /// demander. Les trois dessins vectoriels restent au choix.
-    var budSkin: Int = 3
+    var budSkin: Int = 4
+    /// Vrai une fois que l'habillage animé (Lottie) a été proposé : une
+    /// installation restée sur le logo BUDs passe à sa version animée,
+    /// une seule fois ; un autre choix (à plat, nacré, métal) est gardé.
+    var sawAnimatedSkin: Bool = true
     /// Vrai une fois que l'habillage logo a été proposé à une
     /// installation qui existait avant lui. Sans ce témoin, on ne saurait
     /// pas distinguer « il a choisi À plat » de « il n'a jamais choisi ».
@@ -175,13 +179,18 @@ struct BudState: Codable {
         // donc pas au redémarrage. Un défaut à corriger, pas seulement à
         // élargir — une borne qu'on oublie d'étendre est le genre de bug
         // qui ne se voit qu'au deuxième lancement.
-        if budSkin < 0 || budSkin > 3 { budSkin = 0 }
+        if budSkin < 0 || budSkin > 4 { budSkin = 0 }
         // Une installation d'avant le logo garde son habillage si elle en
         // avait choisi un ; celle qui n'avait jamais touché au réglage
         // reçoit le logo. On ne remplace pas un choix, on comble un vide.
         if !sawLogoSkin {
             if budSkin == 0 && !budPremium { budSkin = 3 }
             sawLogoSkin = true
+        }
+        sawAnimatedSkin = try c.decodeIfPresent(Bool.self, forKey: .sawAnimatedSkin) ?? false
+        if !sawAnimatedSkin {
+            if budSkin == 3 { budSkin = 4 }
+            sawAnimatedSkin = true
         }
     }
 }

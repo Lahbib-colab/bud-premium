@@ -527,6 +527,23 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// Les quatre humeurs à la suite, pour les voir. Joué une fois quand
     /// vous choisissez l'habillage BUDs : une démonstration qu'on ne
     /// demande pas deux fois vaut mieux qu'un écran de réglages de plus.
+    /// Les sept animations, deux secondes chacune : salut, puis chaque état.
+    private func demoAnimations() {
+        avatar?.sprite.wave()
+        chrome.sprite.wave()
+        setStatus("Animation : Salut (\(BudLottieLibrary.loadedCount)/7 chargées)")
+        let show: [(BudMood, String)] = [
+            (.thinking, "Réfléchit"), (.happy, "Content"), (.sleepy, "Endormi"),
+            (.dizzy, "Étourdi"), (.angry, "Contrarié"), (.calm, "Repos")
+        ]
+        for (i, s) in show.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.2 + Double(i) * 2.2) { [weak self] in
+                self?.mood(s.0, 2.3)
+                self?.setStatus("Animation : \(s.1)")
+            }
+        }
+    }
+
     private func demoMoods() {
         // Les sept visages, une humeur pour chacun : la démonstration
         // montre les rendus, pas les treize humeurs qui se les partagent.
@@ -1241,7 +1258,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                                items: [SegmentedBar.Item(title: "À plat", icon: "square.fill"),
                                        SegmentedBar.Item(title: "Nacré", icon: "sparkle"),
                                        SegmentedBar.Item(title: "Métal", icon: "cpu"),
-                                       SegmentedBar.Item(title: "BUDs", icon: "face.smiling")],
+                                       SegmentedBar.Item(title: "BUDs", icon: "face.smiling"),
+                                       SegmentedBar.Item(title: "Animé", icon: "play.circle.fill")],
                                selected: state.budSkin)
         skinSeg.onSelect = { [weak self] i in self?.setBudSkin(i) }
         p.addSubview(skinSeg)
@@ -1258,7 +1276,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// Change l'habillage du personnage et le fait réagir, pour qu'on voie
     /// aussitôt le nouveau rendu bouger.
     private func setBudSkin(_ i: Int) {
-        state.budSkin = max(0, min(3, i))
+        state.budSkin = max(0, min(4, i))
         // L'ancien drapeau v17 reste dans le fichier pour les retours en
         // arrière : on le garde cohérent, sinon la migration au prochain
         // lancement réimposerait le nacré.
@@ -1266,7 +1284,13 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         BudStore.shared.save(state)
         applyBudStyle()
         avatar?.react()
-        if state.budSkin == 3 && BudArt.hasCompanion {
+        if state.budSkin == 4 {
+            if BudLottieLibrary.ready {
+                demoAnimations()
+            } else {
+                setStatus("Animations introuvables : \(BudLottieLibrary.problems.first ?? "ressources absentes"). Logo conservé.")
+            }
+        } else if state.budSkin == 3 && BudArt.hasCompanion {
             demoMoods()
         } else {
             setStatus(["Compagnon à plat", "Compagnon nacré", "Compagnon métal",
@@ -2954,6 +2978,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// le redessin des deux vues qui montrent BUD.
     private func applyBudStyle() {
         switch state.budSkin {
+        case 4:  BudSprite.style = .animated
         case 3:  BudSprite.style = .logo
         case 2:  BudSprite.style = .metal
         case 1:  BudSprite.style = .premium
