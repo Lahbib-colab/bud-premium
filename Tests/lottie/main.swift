@@ -1,0 +1,94 @@
+import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+
+// Test du lecteur Lottie de BUD sur les vraies animations :
+// chargement, fonctions toutes rendues, images non vides, mouvement
+// réel entre deux images, coût du rendu. Écrit une planche PNG.
+//   lottietest <dossier des JSON> <planche.png>
+
+setvbuf(stdout, nil, _IONBF, 0)
+let args = CommandLine.arguments
+let dir = URL(fileURLWithPath: args.count > 1 ? args[1] : "Art")
+let sheetURL = URL(fileURLWithPath: args.count > 2 ? args[2] : "lottie-sheet.png")
+let states = ["idle", "hello", "thinking", "happy", "sleep", "dizzy", "angry"]
+let frames: [CGFloat] = [0, 30, 60, 90, 120, 150]
+let cell = 220
+var failed = false
+func check(_ ok: Bool, _ what: String) {
+    print(ok ? "✓ \(what)" : "✕ ÉCHEC : \(what)")
+    if !ok { failed = true }
+}
+
+let space = CGColorSpace(name: CGColorSpace.sRGB)!
+func context(_ w: Int, _ h: Int) -> CGContext {
+    CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+}
+/// Le repère de la composition (Y vers le bas) inscrit dans un carré.
+func place(_ ctx: CGContext, _ a: LottieAnimation, x: CGFloat, y: CGFloat, side: CGFloat, crop: CGRect? = nil) {
+    let src = crop ?? CGRect(x: 0, y: 0, width: a.width, height: a.height)
+    let k = side / max(src.width, src.height)
+    ctx.translateBy(x: x, y: y + side)
+    ctx.scaleBy(x: k, y: -k)
+    ctx.translateBy(x: -src.minX, y: -src.minY)
+}
+func pixels(_ ctx: CGContext) -> (opaque: Int, sum: Int) {
+    let w = ctx.width, h = ctx.height, bpr = ctx.bytesPerRow
+    let p = ctx.data!.assumingMemoryBound(to: UInt8.self)
+    var n = 0, s = 0
+    for yy in 0..<h { for xx in 0..<w { let a = Int(p[yy * bpr + xx * 4 + 3]); if a > 8 { n += 1 }; s &+= a &* (xx + 1) &* (yy + 1) } }
+    return (n, s)
+}
+
+let sheet = context(cell * frames.count, cell * states.count)
+sheet.setFillColor(CGColor(srgbRed: 0.10, green: 0.11, blue: 0.12, alpha: 1))
+sheet.fill(CGRect(x: 0, y: 0, width: sheet.width, height: sheet.height))
+
+for (row, st) in states.enumerated() {
+    let url = dir.appendingPathComponent("bud_\(st).json")
+    let anim: LottieAnimation
+    do { anim = try LottieAnimation(url: url) } catch {
+        check(false, "\(st) : chargement — \((error as? LottieError)?.message ?? "\(error)")"); continue
+    }
+    check(true, "\(st) : \(anim.layers.count) calques, \(Int(anim.frames)) images à \(Int(anim.frameRate)) i/s (\(String(format: "%.1f", anim.duration)) s)")
+    check(anim.unsupported.isEmpty, "\(st) : toutes les fonctions rendues" + (anim.unsupported.isEmpty ? "" : " — manque : \(anim.unsupported.sorted())"))
+    var sums: [Int] = []
+    for (col, f) in frames.enumerated() {
+        let c = context(160, 160)
+        c.saveGState(); place(c, anim, x: 0, y: 0, side: 160); anim.draw(in: c, frame: f); c.restoreGState()
+        let px = pixels(c)
+        sums.append(px.sum)
+        if col == 0 { check(px.opaque > 160 * 160 / 8, "\(st) : image 0 dessinée (\(px.opaque) pixels)") }
+        sheet.saveGState()
+        // La planche est en Y montant : la rangée 0 en haut.
+        place(sheet, anim, x: CGFloat(col * cell) + 10, y: CGFloat((states.count - 1 - row) * cell) + 10, side: CGFloat(cell - 20))
+        anim.draw(in: sheet, frame: f)
+        sheet.restoreGState()
+    }
+    check(Set(sums).count > 1, "\(st) : l'animation bouge d'une image à l'autre")
+    // Coût : une boucle complète à la taille du panneau.
+    let c = context(200, 200)
+    let t0 = Date()
+    for f in 0..<Int(anim.frames) {
+        c.clear(CGRect(x: 0, y: 0, width: 200, height: 200))
+        c.saveGState(); place(c, anim, x: 0, y: 0, side: 200); anim.draw(in: c, frame: CGFloat(f)); c.restoreGState()
+    }
+    let ms = Date().timeIntervalSince(t0) * 1000 / Double(anim.frames)
+    check(ms < 8, String(format: "\(st) : %.2f ms par image (200 pt)", ms))
+}
+
+// Ce qui est vérifié aussi : une courbe d'accélération et une valeur tenue.
+check(abs(LottieProperty.ease(0.5, 0.333, 0, 0.667, 1) - 0.5) < 0.01, "courbe d'accélération symétrique : milieu à 0,5")
+let held = LottieProperty(fixed: [], keys: [.init(t: 0, s: [1], e: [5], hold: true, outX: 0, outY: 0, inX: 1, inY: 1),
+                                          .init(t: 10, s: [5], e: nil, hold: false, outX: 0, outY: 0, inX: 1, inY: 1)])
+check(held.scalar(5) == 1 && held.scalar(12) == 5, "image clé tenue (h) respectée")
+
+if let img = sheet.makeImage(), let d = CGImageDestinationCreateWithURL(sheetURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
+    CGImageDestinationAddImage(d, img, nil)
+    CGImageDestinationFinalize(d)
+    print("planche : \(sheetURL.path)")
+}
+print(failed ? "DES TESTS LOTTIE ONT ÉCHOUÉ" : "TOUS LES TESTS LOTTIE SONT PASSÉS")
+exit(failed ? 1 : 0)

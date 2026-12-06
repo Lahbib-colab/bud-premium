@@ -136,6 +136,22 @@ jobs:
           pkill dns-sd || true
           exit "$ST"
 
+      # Le lecteur Lottie de BUD sur les vraies animations : chargement,
+      # fonctions toutes rendues, mouvement, coût ; planche d'images réelle.
+      - name: Test des animations Lottie
+        if: matrix.os == 'macos-latest'
+        run: |
+          xcrun swiftc -O Sources/BudLottie.swift Tests/lottie/main.swift -o "$RUNNER_TEMP/lottietest"
+          "$RUNNER_TEMP/lottietest" Art "$RUNNER_TEMP/lottie-sheet.png"
+
+      - name: Planche des animations
+        if: matrix.os == 'macos-latest' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lottie-sheet
+          path: ${{ runner.temp }}/lottie-sheet.png
+          if-no-files-found: ignore
+
       # L'installeur d'un seul fichier est versionné dans dist/. On vérifie
       # qu'il correspond aux sources du commit, sinon un utilisateur
       # téléchargerait une version périmée.

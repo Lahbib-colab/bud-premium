@@ -24658,6 +24658,548 @@ struct StorageIntent: IntentHandler {
 }
 EOF_BUDINTENTS_SWIFT
 
+cat << 'EOF_BUDLOTTIE_SWIFT' > "$SRC_DIR/BudLottie.swift"
+import Foundation
+import CoreGraphics
+
+// ═══════════════════════════════════════════════════════════
+//  Lecteur Lottie natif
+//
+//  BUD n'est pas un projet Xcode : build.sh le compile avec swiftc,
+//  et l'installeur le recompile sur le Mac, sans gestionnaire de
+//  paquets. La bibliothèque Lottie d'Airbnb (des centaines de
+//  fichiers, téléchargée par SwiftPM) n'a donc pas sa place ici.
+//
+//  Ce lecteur lit les fichiers Lottie (Bodymovin JSON) tels quels
+//  et les dessine en CoreGraphics. Il couvre ce que les animations
+//  de BUD emploient, et un peu plus :
+//    • calques de formes (4) et aplats (1), parenté, points
+//      d'entrée et de sortie, opacité ;
+//    • transformations animées : ancre, position (y compris
+//      séparée en x/y), échelle, rotation, opacité ;
+//    • formes : groupes, ellipses, rectangles arrondis, tracés de
+//      Bézier (animés aussi), remplissages, contours, transformations
+//      de groupe ;
+//    • images clés : ancien format (s/e) et nouveau (s seul),
+//      courbes d'accélération de Bézier, maintien (h).
+//  Ce qu'il ne gère pas (masques, caches, effets, dégradés…) est
+//  relevé dans `unsupported` : rien n'est ignoré en silence.
+//
+//  CoreGraphics et Foundation seulement : la CI compile ce fichier
+//  seul, rend des images réelles de chaque animation et les vérifie.
+// ═══════════════════════════════════════════════════════════
+
+struct LottieError: Error {
+    let message: String
+    init(_ m: String) { message = m }
+}
+
+/// Une propriété : fixe, ou animée par images clés.
+struct LottieProperty {
+    struct Key {
+        let t: CGFloat
+        let s: [CGFloat]
+        let e: [CGFloat]?
+        let hold: Bool
+        let outX: CGFloat, outY: CGFloat, inX: CGFloat, inY: CGFloat
+    }
+    let fixed: [CGFloat]
+    let keys: [Key]
+
+    static let zero = LottieProperty(fixed: [0, 0, 0], keys: [])
+
+    init(fixed: [CGFloat], keys: [Key]) {
+        self.fixed = fixed
+        self.keys = keys
+    }
+
+    var animated: Bool { !keys.isEmpty }
+
+    /// La valeur à l'image `f`.
+    func value(_ f: CGFloat) -> [CGFloat] {
+        guard let first = keys.first else { return fixed }
+        if f <= first.t { return first.s }
+        for i in 0..<keys.count {
+            let k = keys[i]
+            let next = i + 1 < keys.count ? keys[i + 1] : nil
+            guard let n = next else { return k.s }
+            if f >= n.t { continue }
+            let end = k.e ?? n.s
+            if k.hold || end.count != k.s.count { return k.s }
+            let span = n.t - k.t
+            let p = span > 0 ? (f - k.t) / span : 1
+            let y = LottieProperty.ease(p, k.outX, k.outY, k.inX, k.inY)
+            return zip(k.s, end).map { $0 + ($1 - $0) * y }
+        }
+        return keys.last!.s
+    }
+
+    func scalar(_ f: CGFloat, _ i: Int = 0, _ d: CGFloat = 0) -> CGFloat {
+        let v = value(f)
+        return i < v.count ? v[i] : d
+    }
+    func point(_ f: CGFloat) -> CGPoint {
+        let v = value(f)
+        return CGPoint(x: v.first ?? 0, y: v.count > 1 ? v[1] : 0)
+    }
+
+    /// Courbe d'accélération : Bézier cubique (0,0) (ox,oy) (ix,iy) (1,1),
+    /// résolue en x par dichotomie (monotone sur [0, 1]).
+    static func ease(_ x: CGFloat, _ ox: CGFloat, _ oy: CGFloat, _ ix: CGFloat, _ iy: CGFloat) -> CGFloat {
+        if ox == oy && ix == iy { return x }      // linéaire
+        func bez(_ t: CGFloat, _ a: CGFloat, _ b: CGFloat) -> CGFloat {
+            let u = 1 - t
+            return 3 * u * u * t * a + 3 * u * t * t * b + t * t * t
+        }
+        var lo: CGFloat = 0, hi: CGFloat = 1, t = x
+        for _ in 0..<28 {
+            t = (lo + hi) / 2
+            if bez(t, ox, ix) < x { lo = t } else { hi = t }
+        }
+        return bez(t, oy, iy)
+    }
+}
+
+/// Une transformation (de calque ou de groupe).
+struct LottieTransform {
+    var anchor = LottieProperty.zero
+    var position = LottieProperty.zero
+    var positionX: LottieProperty?
+    var positionY: LottieProperty?
+    var scale = LottieProperty(fixed: [100, 100, 100], keys: [])
+    var rotation = LottieProperty(fixed: [0], keys: [])
+    var opacity = LottieProperty(fixed: [100], keys: [])
+
+    func apply(_ ctx: CGContext, _ f: CGFloat) {
+        var p = position.point(f)
+        if let x = positionX, let y = positionY { p = CGPoint(x: x.scalar(f), y: y.scalar(f)) }
+        let a = anchor.point(f)
+        let s = scale.value(f)
+        ctx.translateBy(x: p.x, y: p.y)
+        let r = rotation.scalar(f)
+        if r != 0 { ctx.rotate(by: r * .pi / 180) }
+        ctx.scaleBy(x: (s.first ?? 100) / 100, y: (s.count > 1 ? s[1] : 100) / 100)
+        ctx.translateBy(x: -a.x, y: -a.y)
+    }
+    func alpha(_ f: CGFloat) -> CGFloat { max(0, min(1, opacity.scalar(f, 0, 100) / 100)) }
+}
+
+/// Un élément de forme.
+indirect enum LottieShape {
+    case group([LottieShape], LottieTransform?)
+    case ellipse(position: LottieProperty, size: LottieProperty)
+    case rect(position: LottieProperty, size: LottieProperty, radius: LottieProperty)
+    case path(LottiePathProperty)
+    case fill(color: LottieProperty, opacity: LottieProperty, evenOdd: Bool)
+    case stroke(color: LottieProperty, opacity: LottieProperty, width: LottieProperty,
+                cap: CGLineCap, join: CGLineJoin, miter: CGFloat)
+    case transform(LottieTransform)
+
+    var isGeometry: Bool {
+        switch self {
+        case .ellipse, .rect, .path, .group: return true
+        default: return false
+        }
+    }
+}
+
+/// Un tracé de Bézier, fixe ou animé.
+struct LottiePathProperty {
+    struct Shape {
+        let v: [CGPoint], i: [CGPoint], o: [CGPoint]
+        let closed: Bool
+    }
+    struct Key {
+        let t: CGFloat
+        let s: Shape
+        let e: Shape?
+        let hold: Bool
+        let outX: CGFloat, outY: CGFloat, inX: CGFloat, inY: CGFloat
+    }
+    let fixed: Shape?
+    let keys: [Key]
+
+    func shape(_ f: CGFloat) -> Shape? {
+        guard let first = keys.first else { return fixed }
+        if f <= first.t { return first.s }
+        for i in 0..<keys.count {
+            let k = keys[i]
+            guard i + 1 < keys.count else { return k.s }
+            let n = keys[i + 1]
+            if f >= n.t { continue }
+            let end = k.e ?? n.s
+            if k.hold || end.v.count != k.s.v.count { return k.s }
+            let p = LottieProperty.ease((f - k.t) / max(0.0001, n.t - k.t), k.outX, k.outY, k.inX, k.inY)
+            func mix(_ a: [CGPoint], _ b: [CGPoint]) -> [CGPoint] {
+                zip(a, b).map { CGPoint(x: $0.x + ($1.x - $0.x) * p, y: $0.y + ($1.y - $0.y) * p) }
+            }
+            return Shape(v: mix(k.s.v, end.v), i: mix(k.s.i, end.i), o: mix(k.s.o, end.o), closed: k.s.closed)
+        }
+        return keys.last?.s
+    }
+
+    static func cgPath(_ s: Shape) -> CGPath {
+        let p = CGMutablePath()
+        guard let first = s.v.first else { return p }
+        p.move(to: first)
+        let n = s.v.count
+        let segments = s.closed ? n : n - 1
+        for k in 0..<max(0, segments) {
+            let a = s.v[k], b = s.v[(k + 1) % n]
+            let c1 = CGPoint(x: a.x + (k < s.o.count ? s.o[k].x : 0), y: a.y + (k < s.o.count ? s.o[k].y : 0))
+            let j = (k + 1) % n
+            let c2 = CGPoint(x: b.x + (j < s.i.count ? s.i[j].x : 0), y: b.y + (j < s.i.count ? s.i[j].y : 0))
+            p.addCurve(to: b, control1: c1, control2: c2)
+        }
+        if s.closed { p.closeSubpath() }
+        return p
+    }
+}
+
+struct LottieLayer {
+    let index: Int?
+    let parent: Int?
+    let name: String
+    let inPoint: CGFloat
+    let outPoint: CGFloat
+    let start: CGFloat
+    let stretch: CGFloat
+    let transform: LottieTransform
+    let shapes: [LottieShape]
+    /// Aplat (calque de type 1).
+    let solid: (color: CGColor, width: CGFloat, height: CGFloat)?
+    let hidden: Bool
+}
+
+final class LottieAnimation {
+    let name: String
+    let width: CGFloat
+    let height: CGFloat
+    let frameRate: CGFloat
+    let inPoint: CGFloat
+    let outPoint: CGFloat
+    let layers: [LottieLayer]
+    /// Les fonctions Lottie rencontrées et non rendues (vide = rendu complet).
+    private(set) var unsupported = Set<String>()
+    private let byIndex: [Int: Int]
+
+    var frames: CGFloat { outPoint - inPoint }
+    var duration: TimeInterval { TimeInterval(frames / max(1, frameRate)) }
+
+    init(data: Data, name: String) throws {
+        self.name = name
+        guard let j = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LottieError("\(name) : ce n'est pas un objet JSON")
+        }
+        guard let w = LottieAnimation.num(j["w"]), let h = LottieAnimation.num(j["h"]),
+              let fr = LottieAnimation.num(j["fr"]), let ip = LottieAnimation.num(j["ip"]),
+              let op = LottieAnimation.num(j["op"]), op > ip, fr > 0 else {
+            throw LottieError("\(name) : en-tête Lottie incomplet (w, h, fr, ip, op)")
+        }
+        width = w; height = h; frameRate = fr; inPoint = ip; outPoint = op
+        var notes = Set<String>()
+        if let assets = j["assets"] as? [[String: Any]], !assets.isEmpty { notes.insert("ressources (images, précompositions)") }
+        let raw = j["layers"] as? [[String: Any]] ?? []
+        var list: [LottieLayer] = []
+        for l in raw {
+            if let layer = LottieAnimation.layer(l, notes: &notes) { list.append(layer) }
+        }
+        guard !list.isEmpty else { throw LottieError("\(name) : aucun calque lisible") }
+        layers = list
+        var map: [Int: Int] = [:]
+        for (k, l) in list.enumerated() { if let i = l.index { map[i] = k } }
+        byIndex = map
+        unsupported = notes
+    }
+
+    convenience init(url: URL) throws {
+        try self.init(data: try Data(contentsOf: url), name: url.deletingPathExtension().lastPathComponent)
+    }
+
+    // ── Lecture ──
+
+    static func num(_ v: Any?) -> CGFloat? {
+        if let n = v as? NSNumber { return CGFloat(truncating: n) }
+        if let a = v as? [Any], let n = a.first as? NSNumber { return CGFloat(truncating: n) }
+        return nil
+    }
+    static func nums(_ v: Any?) -> [CGFloat]? {
+        if let a = v as? [Any] { let r = a.compactMap { ($0 as? NSNumber).map { CGFloat(truncating: $0) } }; return r.count == a.count ? r : nil }
+        if let n = v as? NSNumber { return [CGFloat(truncating: n)] }
+        return nil
+    }
+    static func easing(_ k: [String: Any], _ key: String, _ d: CGFloat) -> (CGFloat, CGFloat) {
+        guard let e = k[key] as? [String: Any] else { return (d, d) }
+        return (num(e["x"]) ?? d, num(e["y"]) ?? d)
+    }
+
+    static func property(_ v: Any?, _ d: [CGFloat], _ notes: inout Set<String>) -> LottieProperty {
+        guard let p = v as? [String: Any] else { return LottieProperty(fixed: d, keys: []) }
+        if p["x"] is String { notes.insert("expressions") }
+        let animated = (p["a"] as? NSNumber)?.intValue == 1
+        if !animated { return LottieProperty(fixed: nums(p["k"]) ?? d, keys: []) }
+        guard let ks = p["k"] as? [[String: Any]] else { return LottieProperty(fixed: d, keys: []) }
+        var keys: [LottieProperty.Key] = []
+        for k in ks {
+            guard let t = num(k["t"]) else { continue }
+            if k["to"] != nil || k["ti"] != nil {
+                // Trajectoires courbes : rendues en ligne droite entre les clés.
+                if let to = nums(k["to"]), to.contains(where: { $0 != 0 }) { notes.insert("trajectoires de position courbes") }
+            }
+            let s = nums(k["s"]) ?? keys.last?.e ?? keys.last?.s ?? d
+            let (ox, oy) = easing(k, "o", 0.333)
+            let (ix, iy) = easing(k, "i", 0.667)
+            keys.append(.init(t: t, s: s, e: nums(k["e"]), hold: (k["h"] as? NSNumber)?.intValue == 1,
+                              outX: ox, outY: oy, inX: ix, inY: iy))
+        }
+        return LottieProperty(fixed: d, keys: keys)
+    }
+
+    static func transform(_ ks: [String: Any]?, _ notes: inout Set<String>) -> LottieTransform {
+        var t = LottieTransform()
+        guard let ks = ks else { return t }
+        t.anchor = property(ks["a"], [0, 0, 0], &notes)
+        if let p = ks["p"] as? [String: Any], (p["s"] as? NSNumber)?.boolValue == true {
+            t.positionX = property(p["x"], [0], &notes)
+            t.positionY = property(p["y"], [0], &notes)
+        } else {
+            t.position = property(ks["p"], [0, 0, 0], &notes)
+        }
+        t.scale = property(ks["s"], [100, 100, 100], &notes)
+        t.rotation = property(ks["r"] ?? ks["rz"], [0], &notes)
+        t.opacity = property(ks["o"], [100], &notes)
+        if let sk = ks["sk"] as? [String: Any], (num(sk["k"]) ?? 0) != 0 || (sk["a"] as? NSNumber)?.intValue == 1 {
+            notes.insert("inclinaison (skew)")
+        }
+        return t
+    }
+
+    static func pathShape(_ v: Any?) -> LottiePathProperty.Shape? {
+        guard let d = (v as? [String: Any]) ?? ((v as? [Any])?.first as? [String: Any]) else { return nil }
+        func pts(_ k: String) -> [CGPoint] {
+            (d[k] as? [[Any]] ?? []).map { CGPoint(x: num($0.first) ?? 0, y: $0.count > 1 ? (num($0[1]) ?? 0) : 0) }
+        }
+        return .init(v: pts("v"), i: pts("i"), o: pts("o"), closed: (d["c"] as? NSNumber)?.boolValue ?? false)
+    }
+
+    static func pathProperty(_ v: Any?) -> LottiePathProperty {
+        guard let p = v as? [String: Any] else { return .init(fixed: nil, keys: []) }
+        if (p["a"] as? NSNumber)?.intValue != 1 { return .init(fixed: pathShape(p["k"]), keys: []) }
+        var keys: [LottiePathProperty.Key] = []
+        for k in p["k"] as? [[String: Any]] ?? [] {
+            guard let t = num(k["t"]), let s = pathShape(k["s"]) ?? keys.last?.e ?? keys.last?.s else { continue }
+            let (ox, oy) = easing(k, "o", 0.333)
+            let (ix, iy) = easing(k, "i", 0.667)
+            keys.append(.init(t: t, s: s, e: pathShape(k["e"]), hold: (k["h"] as? NSNumber)?.intValue == 1,
+                              outX: ox, outY: oy, inX: ix, inY: iy))
+        }
+        return .init(fixed: nil, keys: keys)
+    }
+
+    static func shapes(_ items: [[String: Any]], _ notes: inout Set<String>) -> [LottieShape] {
+        var out: [LottieShape] = []
+        for s in items {
+            if (s["hd"] as? NSNumber)?.boolValue == true { continue }
+            switch s["ty"] as? String ?? "" {
+            case "gr":
+                let inner = shapes(s["it"] as? [[String: Any]] ?? [], &notes)
+                out.append(.group(inner, nil))
+            case "el":
+                out.append(.ellipse(position: property(s["p"], [0, 0], &notes), size: property(s["s"], [0, 0], &notes)))
+            case "rc":
+                out.append(.rect(position: property(s["p"], [0, 0], &notes), size: property(s["s"], [0, 0], &notes),
+                                 radius: property(s["r"], [0], &notes)))
+            case "sh":
+                out.append(.path(pathProperty(s["ks"])))
+            case "fl":
+                out.append(.fill(color: property(s["c"], [0, 0, 0, 1], &notes), opacity: property(s["o"], [100], &notes),
+                                 evenOdd: (s["r"] as? NSNumber)?.intValue == 2))
+            case "st":
+                let cap: CGLineCap = [1: .butt, 2: .round, 3: .square][(s["lc"] as? NSNumber)?.intValue ?? 2] ?? .round
+                let join: CGLineJoin = [1: .miter, 2: .round, 3: .bevel][(s["lj"] as? NSNumber)?.intValue ?? 2] ?? .round
+                if s["d"] != nil { notes.insert("pointillés de contour") }
+                out.append(.stroke(color: property(s["c"], [0, 0, 0, 1], &notes), opacity: property(s["o"], [100], &notes),
+                                   width: property(s["w"], [1], &notes), cap: cap, join: join,
+                                   miter: num(s["ml"]) ?? 4))
+            case "tr":
+                out.append(.transform(transform(s, &notes)))
+            case let other:
+                let names = ["gf": "remplissages en dégradé", "gs": "contours en dégradé", "tm": "découpe de tracé",
+                             "rp": "répéteur", "sr": "étoiles et polygones", "mm": "fusion de tracés",
+                             "rd": "arrondi de coins", "op": "décalage de tracé", "tw": "torsion"]
+                notes.insert(names[other] ?? "forme « \(other) »")
+            }
+        }
+        // Un groupe porte sa transformation en dernier élément.
+        var transform: LottieTransform?
+        var body: [LottieShape] = []
+        for s in out {
+            if case .transform(let t) = s { transform = t } else { body.append(s) }
+        }
+        return transform.map { [.group(body, $0)] } ?? body
+    }
+
+    static func layer(_ l: [String: Any], notes: inout Set<String>) -> LottieLayer? {
+        let ty = (l["ty"] as? NSNumber)?.intValue ?? -1
+        if l["masksProperties"] != nil { notes.insert("masques") }
+        if l["tt"] != nil { notes.insert("caches de calque (track mattes)") }
+        if let ef = l["ef"] as? [Any], !ef.isEmpty { notes.insert("effets") }
+        if let bm = (l["bm"] as? NSNumber)?.intValue, bm != 0 { notes.insert("modes de fusion") }
+        if (l["ddd"] as? NSNumber)?.intValue == 1 { notes.insert("calques 3D") }
+        var solid: (CGColor, CGFloat, CGFloat)?
+        var shapeList: [LottieShape] = []
+        switch ty {
+        case 4: shapeList = shapes(l["shapes"] as? [[String: Any]] ?? [], &notes)
+        case 3: break     // calque vide (nul) : sert de parent
+        case 1:
+            if let hex = l["sc"] as? String, let c = color(hex: hex),
+               let w = num(l["sw"]), let h = num(l["sh"]) { solid = (c, w, h) }
+        default:
+            notes.insert(["0": "précompositions", "2": "calques d'image", "5": "calques de texte"]["\(ty)"] ?? "calque de type \(ty)")
+            return nil
+        }
+        let shapeTransform = transform(l["ks"] as? [String: Any], &notes)
+        return LottieLayer(index: (l["ind"] as? NSNumber)?.intValue, parent: (l["parent"] as? NSNumber)?.intValue,
+                           name: l["nm"] as? String ?? "", inPoint: num(l["ip"]) ?? 0, outPoint: num(l["op"]) ?? .greatestFiniteMagnitude,
+                           start: num(l["st"]) ?? 0, stretch: num(l["sr"]) ?? 1, transform: shapeTransform,
+                           shapes: shapeList, solid: solid.map { (color: $0.0, width: $0.1, height: $0.2) },
+                           hidden: (l["hd"] as? NSNumber)?.boolValue == true)
+    }
+
+    static func color(hex: String) -> CGColor? {
+        let h = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard h.count == 6, let v = UInt32(h, radix: 16) else { return nil }
+        return CGColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255,
+                       blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+    }
+
+    // ── Rendu ──
+
+    /// Dessine l'image `frame` dans le repère de la composition (Y vers le
+    /// bas, 0…width × 0…height). L'appelant place ce repère.
+    func draw(in ctx: CGContext, frame f: CGFloat) {
+        for layer in layers.reversed() where !layer.hidden {
+            guard f >= layer.inPoint && f < layer.outPoint else { continue }
+            let lf = (f - layer.start) / max(0.0001, layer.stretch)
+            ctx.saveGState()
+            // Les parents d'abord : leur transformation porte celle de l'enfant.
+            var chain: [LottieLayer] = []
+            var p = layer.parent
+            var guardCount = 0
+            while let pi = p, let k = byIndex[pi], guardCount < 32 {
+                chain.insert(layers[k], at: 0)
+                p = layers[k].parent
+                guardCount += 1
+            }
+            for parent in chain { parent.transform.apply(ctx, (f - parent.start) / max(0.0001, parent.stretch)) }
+            layer.transform.apply(ctx, lf)
+            // Un calque translucide passe par une couche à part : ses formes
+            // superposées ne doivent pas s'additionner. Opaque, c'est inutile
+            // (et coûteux à 30 images par seconde).
+            let alpha = layer.transform.alpha(lf)
+            guard alpha > 0 else { ctx.restoreGState(); continue }
+            if alpha < 1 { ctx.setAlpha(alpha); ctx.beginTransparencyLayer(auxiliaryInfo: nil) }
+            if let s = layer.solid {
+                ctx.setFillColor(s.color)
+                ctx.fill(CGRect(x: 0, y: 0, width: s.width, height: s.height))
+            }
+            LottieAnimation.render(layer.shapes, ctx, lf)
+            if alpha < 1 { ctx.endTransparencyLayer() }
+            ctx.restoreGState()
+        }
+    }
+
+    /// La géométrie d'une liste d'éléments, dans le repère courant de `ctx`.
+    private static func geometry(_ items: [LottieShape], _ f: CGFloat, _ base: CGAffineTransform, into path: CGMutablePath) {
+        for item in items {
+            switch item {
+            case .ellipse(let p, let s):
+                let c = p.point(f), z = s.value(f)
+                let w = z.first ?? 0, h = z.count > 1 ? z[1] : w
+                path.addEllipse(in: CGRect(x: c.x - w / 2, y: c.y - h / 2, width: w, height: h), transform: base)
+            case .rect(let p, let s, let r):
+                let c = p.point(f), z = s.value(f)
+                let w = z.first ?? 0, h = z.count > 1 ? z[1] : w
+                let rr = max(0, min(r.scalar(f), min(w, h) / 2))
+                let rect = CGRect(x: c.x - w / 2, y: c.y - h / 2, width: w, height: h)
+                if rr > 0 { path.addRoundedRect(in: rect, cornerWidth: rr, cornerHeight: rr, transform: base) }
+                else { path.addRect(rect, transform: base) }
+            case .path(let pp):
+                if let s = pp.shape(f) { path.addPath(LottiePathProperty.cgPath(s), transform: base) }
+            case .group(let inner, let t):
+                var m = base
+                if let t = t { m = matrix(t, f).concatenating(base) }
+                geometry(inner, f, m, into: path)
+            default:
+                break
+            }
+        }
+    }
+
+    private static func matrix(_ t: LottieTransform, _ f: CGFloat) -> CGAffineTransform {
+        var p = t.position.point(f)
+        if let x = t.positionX, let y = t.positionY { p = CGPoint(x: x.scalar(f), y: y.scalar(f)) }
+        let a = t.anchor.point(f), s = t.scale.value(f)
+        return CGAffineTransform(translationX: -a.x, y: -a.y)
+            .concatenating(CGAffineTransform(scaleX: (s.first ?? 100) / 100, y: (s.count > 1 ? s[1] : 100) / 100))
+            .concatenating(CGAffineTransform(rotationAngle: t.rotation.scalar(f) * .pi / 180))
+            .concatenating(CGAffineTransform(translationX: p.x, y: p.y))
+    }
+
+    /// Rend une liste d'éléments : chaque style (remplissage, contour)
+    /// s'applique aux formes qui le précèdent ; le premier style de la
+    /// liste est dessiné au-dessus.
+    static func render(_ items: [LottieShape], _ ctx: CGContext, _ f: CGFloat) {
+        for (idx, item) in items.enumerated().reversed() {
+            switch item {
+            case .group(let inner, let t):
+                ctx.saveGState()
+                let alpha = t?.alpha(f) ?? 1
+                t?.apply(ctx, f)
+                if alpha < 1 { ctx.setAlpha(alpha); ctx.beginTransparencyLayer(auxiliaryInfo: nil) }
+                // Les styles du groupe s'appliquent à ses propres formes.
+                if alpha > 0 { render(inner, ctx, f) }
+                if alpha < 1 { ctx.endTransparencyLayer() }
+                ctx.restoreGState()
+            case .fill(let c, let o, let evenOdd):
+                let path = CGMutablePath()
+                geometry(Array(items[..<idx]), f, .identity, into: path)
+                guard !path.isEmpty else { continue }
+                let col = c.value(f)
+                let alpha = (col.count > 3 ? col[3] : 1) * max(0, min(1, o.scalar(f, 0, 100) / 100))
+                ctx.setFillColor(CGColor(srgbRed: col.first ?? 0, green: col.count > 1 ? col[1] : 0,
+                                         blue: col.count > 2 ? col[2] : 0, alpha: alpha))
+                ctx.addPath(path)
+                ctx.fillPath(using: evenOdd ? .evenOdd : .winding)
+            case .stroke(let c, let o, let w, let cap, let join, let miter):
+                let path = CGMutablePath()
+                geometry(Array(items[..<idx]), f, .identity, into: path)
+                guard !path.isEmpty else { continue }
+                let col = c.value(f)
+                let alpha = (col.count > 3 ? col[3] : 1) * max(0, min(1, o.scalar(f, 0, 100) / 100))
+                ctx.setStrokeColor(CGColor(srgbRed: col.first ?? 0, green: col.count > 1 ? col[1] : 0,
+                                           blue: col.count > 2 ? col[2] : 0, alpha: alpha))
+                ctx.setLineWidth(max(0, w.scalar(f, 0, 1)))
+                ctx.setLineCap(cap)
+                ctx.setLineJoin(join)
+                ctx.setMiterLimit(miter)
+                ctx.addPath(path)
+                ctx.strokePath()
+            default:
+                break
+            }
+        }
+    }
+
+    /// L'image à afficher après `seconds` de lecture, en boucle ou non.
+    func frame(at seconds: TimeInterval, loop: Bool) -> CGFloat {
+        let f = CGFloat(seconds) * frameRate
+        if loop { return inPoint + f.truncatingRemainder(dividingBy: frames) }
+        return min(inPoint + f, outPoint - 1)
+    }
+}
+EOF_BUDLOTTIE_SWIFT
+
 cat << 'EOF_BUDMAIL_SWIFT' > "$SRC_DIR/BudMail.swift"
 import Cocoa
 
@@ -46867,6 +47409,14 @@ fi
 if [ -d "$ART_DIR" ]; then
   cp -f "$ART_DIR"/*.png "$ART_DIR"/*.wav "$APP_DIR/Contents/Resources/" 2>/dev/null \
     && echo "Illustrations et son copiés." || echo "Rien à copier depuis Art." 
+  # Les animations Lottie du compagnon (habillage « Animé »).
+  N_ANIM=0
+  for J in "$ART_DIR"/bud_*.json; do
+    [ -f "$J" ] || continue
+    cp -f "$J" "$APP_DIR/Contents/Resources/"
+    N_ANIM=$((N_ANIM + 1))
+  done
+  echo "Animations Lottie copiées : $N_ANIM."
 else
   # Sans illustrations, l'habillage « Logo » retombe sur le dessin
   # vectoriel et le démarrage se passe du splash. Rien ne casse.
@@ -63872,6 +64422,2054 @@ ABwAGwAaABkAFwAUABEADgALAAgABQABAAAA/f/8//v/+v/6//r/+//8//z//f/9//3//P/8//v/
 AAkABwAGAAQAAgABAAAA/v/8//v/+v/5//j/9//3//f/9//4//n/+//9////AAACAAQABgAHAAgA
 CAAIAAgACAAHAAYABQAEAAMAAgABAAAAAAD///7//v/9//3//f/9//3//f/9//7//v//////AAAA
 AAAAAAAAAA==
+EOF_BUDART_9X4
+
+base64 -D > "$ART_DIR/bud_angry.json" << 'EOF_BUDART_9X4'
+eyJ2IjoiNS43LjQiLCJmciI6MzAsImlwIjowLCJvcCI6MTgwLCJ3Ijo2MDAsImgiOjYwMCwibm0i
+OiJCVUQgYW5ncnkiLCJkZGQiOjAsImFzc2V0cyI6W10sImxheWVycyI6W3siZGRkIjowLCJpbmQi
+OjEsInR5Ijo0LCJubSI6IkZvb3QiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJy
+Ijp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlsyNTUsNDkzLDBdLCJl
+IjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19LHsidCI6NDUsInMiOlsyNTUsNDg5LDBdLCJlIjpbMjU1LDQ5MywwXSwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMi
+OlsyNTUsNDkzLDBdLCJlIjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJv
+Ijp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMjU1LDQ4OSwwXSwiZSI6WzI1
+NSw0OTMsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5Ijpb
+MF19fSx7InQiOjE3OSwicyI6WzI1NSw0OTMsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwi
+eSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlswLDAs
+MF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6InJjIiwiZCI6MSwicyI6eyJh
+IjowLCJrIjpbNDYsNDJdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MTl9
+LCJubSI6IkZvb3QgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZh
+bHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjgzLDAuODcsMC44OSwxXX0sIm8iOnsi
+YSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiRm9vdCBmaWxsIiwibW4iOiJBREJFIFZl
+Y3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJr
+IjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0s
+InIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0s
+InNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0
+IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6MiwidHkiOjQsIm5tIjoiRm9vdCIsInNyIjoxLCJr
+cyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6
+W3sidCI6MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBdLCJpIjp7IngiOlswLjY2N10s
+InkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzM0NSw0ODks
+MF0sImUiOlszNDUsNDkzLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAu
+MzMzXSwieSI6WzBdfX0seyJ0Ijo5MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBdLCJp
+Ijp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijox
+MzUsInMiOlszNDUsNDg5LDBdLCJlIjpbMzQ1LDQ5MywwXSwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMzQ1LDQ5MywwXSwi
+ZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlsw
+XX19XX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAw
+XX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMi
+Olt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls0Niw0Ml19LCJwIjp7ImEiOjAsImsi
+OlswLDBdfSwiciI6eyJhIjowLCJrIjoxOX0sIm5tIjoiRm9vdCBwYXRoIiwibW4iOiJBREJFIFZl
+Y3RvciBTaGFwZSAtIFJlY3QiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6
+WzAuODMsMC44NywwLjg5LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0i
+OiJGb290IGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNl
+fSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0s
+InMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNm
+b3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjozLCJ0
+eSI6NCwibm0iOiJMZWZ0IGFybSIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIi
+OnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI4XSwiZSI6WzIyXSwiaSI6eyJ4IjpbMC42NjddLCJ5
+IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6NDUsInMiOlsyMl0sImUiOlsy
+OF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7
+InQiOjkwLCJzIjpbMjhdLCJlIjpbMjJdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyMl0sImUiOlsyOF0sImkiOnsieCI6
+WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6
+WzI4XSwiZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19XX0sInAiOnsiYSI6MCwiayI6WzE4OCwzNTUsMF19LCJhIjp7ImEiOjAsImsiOlsw
+LDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6
+eyJhIjowLCJrIjpbNTIsMTI1XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkxlZnQgYXJt
+IHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0
+eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC44NywwLjkxLDAuOTMsMV19LCJvIjp7ImEiOjAsImsi
+OjEwMH0sInIiOjEsImJtIjowLCJubSI6IkxlZnQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9y
+IEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlsw
+LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6
+eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAs
+ImJtIjowfSx7ImRkZCI6MCwiaW5kIjo0LCJ0eSI6NCwibm0iOiJSaWdodCBhcm0iLCJzciI6MSwi
+a3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlstMjhd
+LCJlIjpbLTIyXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInki
+OlswXX19LHsidCI6NDUsInMiOlstMjJdLCJlIjpbLTI4XSwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlstMjhdLCJlIjpbLTIy
+XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsi
+dCI6MTM1LCJzIjpbLTIyXSwiZSI6Wy0yOF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6
+eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6Wy0yOF0sImUiOm51bGwsImkiOnsi
+eCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJwIjp7ImEi
+OjAsImsiOls0MTIsMzUwLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJr
+IjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwi
+YW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzUyLDEyNV19
+LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJSaWdodCBhcm0gcGF0aCIsIm1uIjoiQURCRSBW
+ZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAs
+ImsiOlswLjg3LDAuOTEsMC45MywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAs
+Im5tIjoiUmlnaHQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwi
+aGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJr
+IjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5t
+IjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwi
+aW5kIjo1LCJ0eSI6NCwibm0iOiJBbnRlbm5hIG9yYiIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAs
+ImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI1
+OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzI1OCwxMDAsMF0sImUiOlsyNTgsMTA0
+LDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0s
+eyJ0Ijo5MCwicyI6WzI1OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2N10s
+InkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyNTgsMTAw
+LDBdLCJlIjpbMjU4LDEwNCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlsw
+LjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMjU4LDEwNCwwXSwiZSI6bnVsbCwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19XX0sImEiOnsiYSI6
+MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAs
+ImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJk
+IjoxLCJzIjp7ImEiOjAsImsiOls3MCw3MF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJP
+cmIgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7
+InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjk0LDAuOTcsMC45OCwxXX0sIm8iOnsiYSI6MCwi
+ayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiT3JiIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdy
+YXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJh
+IjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJt
+IjowfSx7ImRkZCI6MCwiaW5kIjo2LCJ0eSI6NCwibm0iOiJPcmIgaGlnaGxpZ2h0Iiwic3IiOjEs
+ImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJr
+IjpbMjQ2LDg4LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAs
+InNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzE5LDEyXX0sInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJubSI6IkhpZ2hsaWdodCBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBT
+aGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzEs
+MSwxLDAuOV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkhpZ2hsaWdo
+dCBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0
+eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7
+ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAw
+fSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9
+XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6NywidHkiOjQs
+Im5tIjoiQW50ZW5uYSBvcmIiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7
+ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlszNDIsMTA0LDBdLCJlIjpb
+MzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInki
+OlswXX19LHsidCI6NDUsInMiOlszNDIsMTAwLDBdLCJlIjpbMzQyLDEwNCwwXSwiaSI6eyJ4Ijpb
+MC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlsz
+NDIsMTA0LDBdLCJlIjpbMzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7
+IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMzQyLDEwMCwwXSwiZSI6WzM0Miwx
+MDQsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19
+fSx7InQiOjE3OSwicyI6WzM0MiwxMDQsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwieSI6
+WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19
+LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjow
+LCJrIjpbNzAsNzBdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiT3JiIHBhdGgiLCJtbiI6
+IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6
+eyJhIjowLCJrIjpbMC45NCwwLjk3LDAuOTgsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEs
+ImJtIjowLCJubSI6Ik9yYiBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIs
+ImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwi
+ayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJu
+bSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAs
+ImluZCI6OCwidHkiOjQsIm5tIjoiT3JiIGhpZ2hsaWdodCIsInNyIjoxLCJrcyI6eyJvIjp7ImEi
+OjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzMzMCw4OCwwXX0s
+ImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNr
+Ijp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5
+IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlsxOSwxMl19LCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwibm0iOiJIaWdobGlnaHQgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNl
+IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlsxLDEsMSwwLjldfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJIaWdobGlnaHQgZmlsbCIsIm1uIjoi
+QURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAs
+ImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6
+MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjksInR5Ijo0LCJubSI6IkJvZHkgc2lk
+ZSBsZWZ0Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjow
+fSwicCI6eyJhIjowLCJrIjpbMjIyLDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMi
+OnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsi
+Ols3NiwyNDVdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJubSI6
+IlNpZGUgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7
+InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdy
+YXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJh
+IjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJt
+IjowfSx7ImRkZCI6MCwiaW5kIjoxMCwidHkiOjQsIm5tIjoiQm9keSBzaWRlIHJpZ2h0Iiwic3Ii
+OjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjow
+LCJrIjpbMzc4LDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6
+WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFv
+IjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls3NiwyNDVdfSwi
+cCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJubSI6IlNpZGUgcGF0aCIs
+Im1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJj
+Ijp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjox
+LCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxs
+IiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjow
+LCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0s
+Im5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6
+MCwiaW5kIjoxMSwidHkiOjQsIm5tIjoiTWFpbiBib2R5Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6
+MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjoxLCJrIjpbeyJ0IjowLCJzIjpb
+MzAwLDM0MiwwXSwiZSI6WzMwMCwzMzYsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6
+eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjQ1LCJzIjpbMzAwLDMzNiwwXSwiZSI6WzMwMCwz
+NDIsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19
+fSx7InQiOjkwLCJzIjpbMzAwLDM0MiwwXSwiZSI6WzMwMCwzMzYsMF0sImkiOnsieCI6WzAuNjY3
+XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjEzNSwicyI6WzMwMCwz
+MzYsMF0sImUiOlszMDAsMzQyLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6
+WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxNzksInMiOlszMDAsMzQyLDBdLCJlIjpudWxsLCJpIjp7
+IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX1dfSwiYSI6eyJh
+IjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6
+MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIs
+ImQiOjEsInMiOnsiYSI6MCwiayI6WzIyNCwzMDBdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5t
+IjoiQm9keSBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFs
+c2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuOTQsMC45NiwwLjk3LDFdfSwibyI6eyJh
+IjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJCb2R5IGZpbGwiLCJtbiI6IkFEQkUgVmVj
+dG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsi
+OlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwi
+ciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3Qi
+OjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMiwidHkiOjQsIm5tIjoiQmx1c2giLCJzciI6MSwi
+a3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsi
+OlsyNTgsMzU1LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAs
+InNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzMyLDE3XX0sInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJubSI6IkJsdXNoIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBl
+IC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC45OCww
+LjU1LDAuNTksMC40Ml19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkJs
+dXNoIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7
+InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMi
+OnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjox
+MDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3Jt
+In1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMywidHki
+OjQsIm5tIjoiQmx1c2giLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEi
+OjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlszNDIsMzU1LDBdfSwiYSI6eyJhIjowLCJrIjpbMCww
+LDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNh
+Ijp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsi
+YSI6MCwiayI6WzMyLDE3XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkJsdXNoIHBhdGgi
+LCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZs
+IiwiYyI6eyJhIjowLCJrIjpbMC45OCwwLjU1LDAuNTksMC40Ml19LCJvIjp7ImEiOjAsImsiOjEw
+MH0sInIiOjEsImJtIjowLCJubSI6IkJsdXNoIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBo
+aWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwi
+YSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjow
+LCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6
+MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjow
+fSx7ImRkZCI6MCwiaW5kIjoxOSwidHkiOjQsIm5tIjoiQm9keSBzaGVlbiIsInNyIjoxLCJrcyI6
+eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6OH0sInAiOnsiYSI6MCwiayI6WzIz
+NSwzMTAsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAw
+LDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hh
+cGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbNTIsMTcwXX0sInAiOnsiYSI6
+MCwiayI6WzAsMF19LCJubSI6IlNoZWVuIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0g
+RWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMSwxLDEsMC4y
+NV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IlNoZWVuIGZpbGwiLCJt
+biI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJw
+Ijp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6
+WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJh
+IjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwi
+b3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoyMCwidHkiOjQsIm5tIjoiR3Jv
+dW5kIHNoYWRvdyIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwi
+ayI6MH0sInAiOnsiYSI6MCwiayI6WzMwMCw1MjYsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19
+LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjow
+LCJrIjpbMTkwLDI0XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IlNoYWRvdyBwYXRoIiwi
+bW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIs
+ImMiOnsiYSI6MCwiayI6WzAuMDIsMC4wNCwwLjA1LDAuMThdfSwibyI6eyJhIjowLCJrIjoxMDB9
+LCJyIjoxLCJibSI6MCwibm0iOiJTaGFkb3cgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhp
+YyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJh
+Ijp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAs
+ImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9
+LHsiZGRkIjowLCJpbmQiOjIxLCJ0eSI6NCwibm0iOiJBbmdyeSBicm93Iiwic3IiOjEsImtzIjp7
+Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjoxOH0sInAiOnsiYSI6MCwiayI6WzI3
+NiwyNjksMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAw
+LDEwMF19fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6
+WzI1LDddfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiQnJvdyBwYXRoIiwibW4iOiJBREJF
+IFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6
+MCwiayI6WzAuMTIsMC4xNSwwLjE3LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6
+MCwibm0iOiJCcm93IGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQi
+OmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpb
+MCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJh
+IjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoi
+VHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5k
+IjoyMiwidHkiOjQsIm5tIjoiQW5ncnkgYnJvdyIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsi
+OjEwMH0sInIiOnsiYSI6MCwiayI6LTE4fSwicCI6eyJhIjowLCJrIjpbMzI0LDI2OSwwXX0sImEi
+OnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX19LCJhbyI6
+MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbMjUsN119LCJwIjp7
+ImEiOjAsImsiOlswLDBdfSwibm0iOiJCcm93IHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBl
+IC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC4xMiww
+LjE1LDAuMTcsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkJyb3cg
+ZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHki
+OiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJh
+IjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0s
+InNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0s
+ImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjIzLCJ0eSI6NCwi
+bm0iOiJBbmdyeSBleWUiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEi
+OjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlsyNzYsMjkzLDBdfSwiYSI6eyJhIjowLCJrIjpbMCww
+LDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfX0sImFvIjowLCJzaGFwZXMiOlt7InR5
+IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlsxMywxOV19LCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwibm0iOiJFeWUgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQi
+OmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjEyLDAuMTUsMC4xNywxXX0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiRXllIGZpbGwiLCJtbiI6IkFEQkUg
+VmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAs
+ImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBd
+fSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjow
+fSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwi
+c3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoyNCwidHkiOjQsIm5tIjoiQW5ncnkgZXllIiwi
+c3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJh
+IjowLCJrIjpbMzI0LDI5MywwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwi
+ayI6WzEwMCwxMDAsMTAwXX19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6
+eyJhIjowLCJrIjpbMTMsMTldfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiRXllIHBhdGgi
+LCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZs
+IiwiYyI6eyJhIjowLCJrIjpbMC4xMiwwLjE1LDAuMTcsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0s
+InIiOjEsImJtIjowLCJubSI6IkV5ZSBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0g
+RmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsi
+YSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6
+MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsi
+OjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJk
+ZGQiOjAsImluZCI6MjUsInR5Ijo0LCJubSI6IkFuZ3J5IG1vdXRoIiwic3IiOjEsImtzIjp7Im8i
+OnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJrIjpbMzAwLDMz
+NCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAw
+XX19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6InNoIiwia3MiOnsiYSI6MCwiayI6eyJpIjpbWzAs
+MF0sWzAsMF0sWzAsMF1dLCJvIjpbWzAsMF0sWzAsMF0sWzAsMF1dLCJ2IjpbWy0xOCw0XSxbMCwt
+NV0sWzE4LDRdXSwiYyI6ZmFsc2V9fSwibm0iOiJGcm93biBwYXRoIiwibW4iOiJBREJFIFZlY3Rv
+ciBTaGFwZSAtIEdyb3VwIiwiaGQiOmZhbHNlfSx7InR5Ijoic3QiLCJjIjp7ImEiOjAsImsiOlsw
+LjEyLDAuMTUsMC4xNywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwidyI6eyJhIjowLCJrIjo2fSwi
+bGMiOjIsImxqIjoyLCJtbCI6NCwiYm0iOjAsIm5tIjoiRnJvd24gc3Ryb2tlIiwibW4iOiJBREJF
+IFZlY3RvciBHcmFwaGljIC0gU3Ryb2tlIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEi
+OjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwx
+MDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJr
+IjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4
+MCwic3QiOjAsImJtIjowfV0sIm1hcmtlcnMiOltdfQ==
+EOF_BUDART_9X4
+
+base64 -D > "$ART_DIR/bud_dizzy.json" << 'EOF_BUDART_9X4'
+eyJ2IjoiNS43LjQiLCJmciI6MzAsImlwIjowLCJvcCI6MTgwLCJ3Ijo2MDAsImgiOjYwMCwibm0i
+OiJCVUQgZGl6enkiLCJkZGQiOjAsImFzc2V0cyI6W10sImxheWVycyI6W3siZGRkIjowLCJpbmQi
+OjEsInR5Ijo0LCJubSI6IkZvb3QiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJy
+Ijp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlsyNTUsNDkzLDBdLCJl
+IjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19LHsidCI6NDUsInMiOlsyNTUsNDg5LDBdLCJlIjpbMjU1LDQ5MywwXSwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMi
+OlsyNTUsNDkzLDBdLCJlIjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJv
+Ijp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMjU1LDQ4OSwwXSwiZSI6WzI1
+NSw0OTMsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5Ijpb
+MF19fSx7InQiOjE3OSwicyI6WzI1NSw0OTMsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwi
+eSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlswLDAs
+MF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6InJjIiwiZCI6MSwicyI6eyJh
+IjowLCJrIjpbNDYsNDJdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MTl9
+LCJubSI6IkZvb3QgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZh
+bHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjgzLDAuODcsMC44OSwxXX0sIm8iOnsi
+YSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiRm9vdCBmaWxsIiwibW4iOiJBREJFIFZl
+Y3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJr
+IjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0s
+InIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0s
+InNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0
+IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6MiwidHkiOjQsIm5tIjoiRm9vdCIsInNyIjoxLCJr
+cyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6
+W3sidCI6MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBdLCJpIjp7IngiOlswLjY2N10s
+InkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzM0NSw0ODks
+MF0sImUiOlszNDUsNDkzLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAu
+MzMzXSwieSI6WzBdfX0seyJ0Ijo5MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBdLCJp
+Ijp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijox
+MzUsInMiOlszNDUsNDg5LDBdLCJlIjpbMzQ1LDQ5MywwXSwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMzQ1LDQ5MywwXSwi
+ZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlsw
+XX19XX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAw
+XX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMi
+Olt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls0Niw0Ml19LCJwIjp7ImEiOjAsImsi
+OlswLDBdfSwiciI6eyJhIjowLCJrIjoxOX0sIm5tIjoiRm9vdCBwYXRoIiwibW4iOiJBREJFIFZl
+Y3RvciBTaGFwZSAtIFJlY3QiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6
+WzAuODMsMC44NywwLjg5LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0i
+OiJGb290IGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNl
+fSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0s
+InMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNm
+b3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjozLCJ0
+eSI6NCwibm0iOiJMZWZ0IGFybSIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIi
+OnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI4XSwiZSI6WzIyXSwiaSI6eyJ4IjpbMC42NjddLCJ5
+IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6NDUsInMiOlsyMl0sImUiOlsy
+OF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7
+InQiOjkwLCJzIjpbMjhdLCJlIjpbMjJdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyMl0sImUiOlsyOF0sImkiOnsieCI6
+WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6
+WzI4XSwiZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19XX0sInAiOnsiYSI6MCwiayI6WzE4OCwzNTUsMF19LCJhIjp7ImEiOjAsImsiOlsw
+LDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6
+eyJhIjowLCJrIjpbNTIsMTI1XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkxlZnQgYXJt
+IHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0
+eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC44NywwLjkxLDAuOTMsMV19LCJvIjp7ImEiOjAsImsi
+OjEwMH0sInIiOjEsImJtIjowLCJubSI6IkxlZnQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9y
+IEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlsw
+LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6
+eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAs
+ImJtIjowfSx7ImRkZCI6MCwiaW5kIjo0LCJ0eSI6NCwibm0iOiJSaWdodCBhcm0iLCJzciI6MSwi
+a3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlstMjhd
+LCJlIjpbLTIyXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInki
+OlswXX19LHsidCI6NDUsInMiOlstMjJdLCJlIjpbLTI4XSwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlstMjhdLCJlIjpbLTIy
+XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsi
+dCI6MTM1LCJzIjpbLTIyXSwiZSI6Wy0yOF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6
+eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6Wy0yOF0sImUiOm51bGwsImkiOnsi
+eCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJwIjp7ImEi
+OjAsImsiOls0MTIsMzUwLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJr
+IjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwi
+YW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzUyLDEyNV19
+LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJSaWdodCBhcm0gcGF0aCIsIm1uIjoiQURCRSBW
+ZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAs
+ImsiOlswLjg3LDAuOTEsMC45MywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAs
+Im5tIjoiUmlnaHQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwi
+aGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJr
+IjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5t
+IjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwi
+aW5kIjo1LCJ0eSI6NCwibm0iOiJBbnRlbm5hIG9yYiIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAs
+ImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI1
+OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzI1OCwxMDAsMF0sImUiOlsyNTgsMTA0
+LDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0s
+eyJ0Ijo5MCwicyI6WzI1OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2N10s
+InkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyNTgsMTAw
+LDBdLCJlIjpbMjU4LDEwNCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlsw
+LjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMjU4LDEwNCwwXSwiZSI6bnVsbCwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19XX0sImEiOnsiYSI6
+MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAs
+ImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJk
+IjoxLCJzIjp7ImEiOjAsImsiOls3MCw3MF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJP
+cmIgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7
+InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjk0LDAuOTcsMC45OCwxXX0sIm8iOnsiYSI6MCwi
+ayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiT3JiIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdy
+YXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJh
+IjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJt
+IjowfSx7ImRkZCI6MCwiaW5kIjo2LCJ0eSI6NCwibm0iOiJPcmIgaGlnaGxpZ2h0Iiwic3IiOjEs
+ImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJr
+IjpbMjQ2LDg4LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAs
+InNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzE5LDEyXX0sInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJubSI6IkhpZ2hsaWdodCBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBT
+aGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzEs
+MSwxLDAuOV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkhpZ2hsaWdo
+dCBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0
+eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7
+ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAw
+fSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9
+XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6NywidHkiOjQs
+Im5tIjoiQW50ZW5uYSBvcmIiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7
+ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlszNDIsMTA0LDBdLCJlIjpb
+MzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInki
+OlswXX19LHsidCI6NDUsInMiOlszNDIsMTAwLDBdLCJlIjpbMzQyLDEwNCwwXSwiaSI6eyJ4Ijpb
+MC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlsz
+NDIsMTA0LDBdLCJlIjpbMzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7
+IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMzQyLDEwMCwwXSwiZSI6WzM0Miwx
+MDQsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19
+fSx7InQiOjE3OSwicyI6WzM0MiwxMDQsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwieSI6
+WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19
+LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjow
+LCJrIjpbNzAsNzBdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiT3JiIHBhdGgiLCJtbiI6
+IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6
+eyJhIjowLCJrIjpbMC45NCwwLjk3LDAuOTgsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEs
+ImJtIjowLCJubSI6Ik9yYiBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIs
+ImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwi
+ayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJu
+bSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAs
+ImluZCI6OCwidHkiOjQsIm5tIjoiT3JiIGhpZ2hsaWdodCIsInNyIjoxLCJrcyI6eyJvIjp7ImEi
+OjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzMzMCw4OCwwXX0s
+ImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNr
+Ijp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5
+IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlsxOSwxMl19LCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwibm0iOiJIaWdobGlnaHQgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNl
+IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlsxLDEsMSwwLjldfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJIaWdobGlnaHQgZmlsbCIsIm1uIjoi
+QURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAs
+ImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6
+MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjksInR5Ijo0LCJubSI6IkJvZHkgc2lk
+ZSBsZWZ0Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjow
+fSwicCI6eyJhIjowLCJrIjpbMjIyLDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMi
+OnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsi
+Ols3NiwyNDVdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJubSI6
+IlNpZGUgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7
+InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdy
+YXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJh
+IjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJt
+IjowfSx7ImRkZCI6MCwiaW5kIjoxMCwidHkiOjQsIm5tIjoiQm9keSBzaWRlIHJpZ2h0Iiwic3Ii
+OjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjow
+LCJrIjpbMzc4LDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6
+WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFv
+IjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls3NiwyNDVdfSwi
+cCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJubSI6IlNpZGUgcGF0aCIs
+Im1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJj
+Ijp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjox
+LCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxs
+IiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjow
+LCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0s
+Im5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6
+MCwiaW5kIjoxMSwidHkiOjQsIm5tIjoiTWFpbiBib2R5Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6
+MCwiayI6MTAwfSwiciI6eyJhIjoxLCJrIjpbeyJ0IjowLCJzIjpbLTNdLCJlIjpbM10sImkiOnsi
+eCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjQ1LCJz
+IjpbM10sImUiOlstM10sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNd
+LCJ5IjpbMF19fSx7InQiOjkwLCJzIjpbLTNdLCJlIjpbM10sImkiOnsieCI6WzAuNjY3XSwieSI6
+WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjEzNSwicyI6WzNdLCJlIjpbLTNd
+LCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0
+IjoxNzksInMiOlstM10sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4
+IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlszMDAsMzQy
+LDBdLCJlIjpbMzAwLDMzNiwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlsw
+LjMzM10sInkiOlswXX19LHsidCI6NDUsInMiOlszMDAsMzM2LDBdLCJlIjpbMzAwLDM0MiwwXSwi
+aSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6
+OTAsInMiOlszMDAsMzQyLDBdLCJlIjpbMzAwLDMzNiwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMzAwLDMzNiwwXSwi
+ZSI6WzMwMCwzNDIsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNd
+LCJ5IjpbMF19fSx7InQiOjE3OSwicyI6WzMwMCwzNDIsMF0sImUiOm51bGwsImkiOnsieCI6WzAu
+NjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsi
+OlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjow
+fSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwi
+cyI6eyJhIjowLCJrIjpbMjI0LDMwMF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJCb2R5
+IHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0
+eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC45NCwwLjk2LDAuOTcsMV19LCJvIjp7ImEiOjAsImsi
+OjEwMH0sInIiOjEsImJtIjowLCJubSI6IkJvZHkgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3Jh
+cGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19
+LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEi
+OjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJh
+IjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0i
+OjB9LHsiZGRkIjowLCJpbmQiOjEyLCJ0eSI6NCwibm0iOiJCbHVzaCIsInNyIjoxLCJrcyI6eyJv
+Ijp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzI1OCwz
+NTUsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEw
+MF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVz
+IjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbMzIsMTddfSwicCI6eyJhIjowLCJr
+IjpbMCwwXX0sIm5tIjoiQmx1c2ggcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxp
+cHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjk4LDAuNTUsMC41
+OSwwLjQyXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiQmx1c2ggZmls
+bCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0
+ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjow
+LCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNr
+Ijp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlw
+IjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjEzLCJ0eSI6NCwibm0i
+OiJCbHVzaCIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6
+MH0sInAiOnsiYSI6MCwiayI6WzM0MiwzNTUsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJz
+Ijp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6
+MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJr
+IjpbMzIsMTddfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiQmx1c2ggcGF0aCIsIm1uIjoi
+QURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7
+ImEiOjAsImsiOlswLjk4LDAuNTUsMC41OSwwLjQyXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6
+MSwiYm0iOjAsIm5tIjoiQmx1c2ggZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZp
+bGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEi
+OjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9
+LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjow
+fSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRk
+IjowLCJpbmQiOjE5LCJ0eSI6NCwibm0iOiJCb2R5IHNoZWVuIiwic3IiOjEsImtzIjp7Im8iOnsi
+YSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjo4fSwicCI6eyJhIjowLCJrIjpbMjM1LDMxMCww
+XX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0s
+InNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7
+InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls1MiwxNzBdfSwicCI6eyJhIjowLCJrIjpb
+MCwwXX0sIm5tIjoiU2hlZW4gcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNl
+IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlsxLDEsMSwwLjI1XX0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiU2hlZW4gZmlsbCIsIm1uIjoiQURC
+RSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6
+MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEw
+MF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsi
+OjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgw
+LCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjIwLCJ0eSI6NCwibm0iOiJHcm91bmQgc2hh
+ZG93Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwi
+cCI6eyJhIjowLCJrIjpbMzAwLDUyNiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsi
+YSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJr
+IjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlsx
+OTAsMjRdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiU2hhZG93IHBhdGgiLCJtbiI6IkFE
+QkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJh
+IjowLCJrIjpbMC4wMiwwLjA0LDAuMDUsMC4xOF19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEs
+ImJtIjowLCJubSI6IlNoYWRvdyBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmls
+bCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6
+MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0s
+Im8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9
+LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQi
+OjAsImluZCI6MjEsInR5Ijo0LCJubSI6IkRpenp5IGV5ZSIsInNyIjoxLCJrcyI6eyJvIjp7ImEi
+OjAsImsiOjEwMH0sInIiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzBdLCJlIjpbMzYwXSwiaSI6
+eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTc5
+LCJzIjpbMzYwXX1dfSwicCI6eyJhIjowLCJrIjpbMjc2LDI5MSwwXX0sImEiOnsiYSI6MCwiayI6
+WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX19LCJhbyI6MCwic2hhcGVzIjpb
+eyJ0eSI6InNoIiwia3MiOnsiYSI6MCwiayI6eyJpIjpbWzAsMF0sWzAsMF0sWzAsMF0sWzAsMF0s
+WzAsMF0sWzAsMF1dLCJvIjpbWzAsMF0sWzAsMF0sWzAsMF0sWzAsMF0sWzAsMF0sWzAsMF1dLCJ2
+IjpbWzAsLTEwXSxbMTAsMF0sWzAsMTBdLFstMTAsMF0sWzAsLTVdLFs1LDBdXSwiYyI6ZmFsc2V9
+fSwibm0iOiJTcGlyYWwgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBHcm91cCIsImhk
+IjpmYWxzZX0seyJ0eSI6InN0IiwiYyI6eyJhIjowLCJrIjpbMC4xMiwwLjE1LDAuMTcsMV19LCJv
+Ijp7ImEiOjAsImsiOjEwMH0sInciOnsiYSI6MCwiayI6NX0sImxjIjoyLCJsaiI6MiwibWwiOjQs
+ImJtIjowLCJubSI6IlNwaXJhbCBzdHJva2UiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBT
+dHJva2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7
+ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsi
+OjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJr
+IjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsi
+ZGRkIjowLCJpbmQiOjIyLCJ0eSI6NCwibm0iOiJEaXp6eSBleWUiLCJzciI6MSwia3MiOnsibyI6
+eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlswXSwiZSI6WzM2MF0s
+ImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQi
+OjE3OSwicyI6WzM2MF19XX0sInAiOnsiYSI6MCwiayI6WzMyNCwyOTEsMF19LCJhIjp7ImEiOjAs
+ImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19fSwiYW8iOjAsInNoYXBl
+cyI6W3sidHkiOiJzaCIsImtzIjp7ImEiOjAsImsiOnsiaSI6W1swLDBdLFswLDBdLFswLDBdLFsw
+LDBdLFswLDBdLFswLDBdXSwibyI6W1swLDBdLFswLDBdLFswLDBdLFswLDBdLFswLDBdLFswLDBd
+XSwidiI6W1swLC0xMF0sWzEwLDBdLFswLDEwXSxbLTEwLDBdLFswLC01XSxbNSwwXV0sImMiOmZh
+bHNlfX0sIm5tIjoiU3BpcmFsIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gR3JvdXAi
+LCJoZCI6ZmFsc2V9LHsidHkiOiJzdCIsImMiOnsiYSI6MCwiayI6WzAuMTIsMC4xNSwwLjE3LDFd
+fSwibyI6eyJhIjowLCJrIjoxMDB9LCJ3Ijp7ImEiOjAsImsiOjV9LCJsYyI6MiwibGoiOjIsIm1s
+Ijo0LCJibSI6MCwibm0iOiJTcGlyYWwgc3Ryb2tlIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGlj
+IC0gU3Ryb2tlIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwi
+YSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjow
+LCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6
+MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjow
+fSx7ImRkZCI6MCwiaW5kIjoyMywidHkiOjQsIm5tIjoiRGl6enkgbW91dGgiLCJzciI6MSwia3Mi
+OnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlsz
+MDAsMzMwLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEw
+MCwxMDBdfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsi
+OlsyMCwyMF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJNb3V0aCBwYXRoIiwibW4iOiJB
+REJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsi
+YSI6MCwiayI6WzAuMTUsMC4xNywwLjE5LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJi
+bSI6MCwibm0iOiJNb3V0aCBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIs
+ImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwi
+ayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJu
+bSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH1dLCJtYXJrZXJz
+IjpbXX0=
+EOF_BUDART_9X4
+
+base64 -D > "$ART_DIR/bud_happy.json" << 'EOF_BUDART_9X4'
+eyJ2IjoiNS43LjQiLCJmciI6MzAsImlwIjowLCJvcCI6MTgwLCJ3Ijo2MDAsImgiOjYwMCwibm0i
+OiJCVUQgaGFwcHkiLCJkZGQiOjAsImFzc2V0cyI6W10sImxheWVycyI6W3siZGRkIjowLCJpbmQi
+OjEsInR5Ijo0LCJubSI6IkZvb3QiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJy
+Ijp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlsyNTUsNDkzLDBdLCJl
+IjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19LHsidCI6NDUsInMiOlsyNTUsNDg5LDBdLCJlIjpbMjU1LDQ5MywwXSwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMi
+OlsyNTUsNDkzLDBdLCJlIjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJv
+Ijp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMjU1LDQ4OSwwXSwiZSI6WzI1
+NSw0OTMsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5Ijpb
+MF19fSx7InQiOjE3OSwicyI6WzI1NSw0OTMsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwi
+eSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlswLDAs
+MF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6InJjIiwiZCI6MSwicyI6eyJh
+IjowLCJrIjpbNDYsNDJdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MTl9
+LCJubSI6IkZvb3QgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZh
+bHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjgzLDAuODcsMC44OSwxXX0sIm8iOnsi
+YSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiRm9vdCBmaWxsIiwibW4iOiJBREJFIFZl
+Y3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJr
+IjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0s
+InIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0s
+InNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0
+IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6MiwidHkiOjQsIm5tIjoiRm9vdCIsInNyIjoxLCJr
+cyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6
+W3sidCI6MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBdLCJpIjp7IngiOlswLjY2N10s
+InkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzM0NSw0ODks
+MF0sImUiOlszNDUsNDkzLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAu
+MzMzXSwieSI6WzBdfX0seyJ0Ijo5MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBdLCJp
+Ijp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijox
+MzUsInMiOlszNDUsNDg5LDBdLCJlIjpbMzQ1LDQ5MywwXSwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMzQ1LDQ5MywwXSwi
+ZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlsw
+XX19XX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAw
+XX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMi
+Olt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls0Niw0Ml19LCJwIjp7ImEiOjAsImsi
+OlswLDBdfSwiciI6eyJhIjowLCJrIjoxOX0sIm5tIjoiRm9vdCBwYXRoIiwibW4iOiJBREJFIFZl
+Y3RvciBTaGFwZSAtIFJlY3QiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6
+WzAuODMsMC44NywwLjg5LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0i
+OiJGb290IGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNl
+fSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0s
+InMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNm
+b3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjozLCJ0
+eSI6NCwibm0iOiJMZWZ0IGFybSIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIi
+OnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI4XSwiZSI6WzIyXSwiaSI6eyJ4IjpbMC42NjddLCJ5
+IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6NDUsInMiOlsyMl0sImUiOlsy
+OF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7
+InQiOjkwLCJzIjpbMjhdLCJlIjpbMjJdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyMl0sImUiOlsyOF0sImkiOnsieCI6
+WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6
+WzI4XSwiZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19XX0sInAiOnsiYSI6MCwiayI6WzE4OCwzNTUsMF19LCJhIjp7ImEiOjAsImsiOlsw
+LDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6
+eyJhIjowLCJrIjpbNTIsMTI1XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkxlZnQgYXJt
+IHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0
+eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC44NywwLjkxLDAuOTMsMV19LCJvIjp7ImEiOjAsImsi
+OjEwMH0sInIiOjEsImJtIjowLCJubSI6IkxlZnQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9y
+IEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlsw
+LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6
+eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAs
+ImJtIjowfSx7ImRkZCI6MCwiaW5kIjo0LCJ0eSI6NCwibm0iOiJSaWdodCBhcm0iLCJzciI6MSwi
+a3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlstMjhd
+LCJlIjpbLTIyXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInki
+OlswXX19LHsidCI6NDUsInMiOlstMjJdLCJlIjpbLTI4XSwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlstMjhdLCJlIjpbLTIy
+XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsi
+dCI6MTM1LCJzIjpbLTIyXSwiZSI6Wy0yOF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6
+eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6Wy0yOF0sImUiOm51bGwsImkiOnsi
+eCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJwIjp7ImEi
+OjAsImsiOls0MTIsMzUwLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJr
+IjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwi
+YW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzUyLDEyNV19
+LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJSaWdodCBhcm0gcGF0aCIsIm1uIjoiQURCRSBW
+ZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAs
+ImsiOlswLjg3LDAuOTEsMC45MywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAs
+Im5tIjoiUmlnaHQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwi
+aGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJr
+IjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5t
+IjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwi
+aW5kIjo1LCJ0eSI6NCwibm0iOiJBbnRlbm5hIG9yYiIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAs
+ImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI1
+OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzI1OCwxMDAsMF0sImUiOlsyNTgsMTA0
+LDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0s
+eyJ0Ijo5MCwicyI6WzI1OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2N10s
+InkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyNTgsMTAw
+LDBdLCJlIjpbMjU4LDEwNCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlsw
+LjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMjU4LDEwNCwwXSwiZSI6bnVsbCwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19XX0sImEiOnsiYSI6
+MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAs
+ImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJk
+IjoxLCJzIjp7ImEiOjAsImsiOls3MCw3MF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJP
+cmIgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7
+InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjk0LDAuOTcsMC45OCwxXX0sIm8iOnsiYSI6MCwi
+ayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiT3JiIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdy
+YXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJh
+IjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJt
+IjowfSx7ImRkZCI6MCwiaW5kIjo2LCJ0eSI6NCwibm0iOiJPcmIgaGlnaGxpZ2h0Iiwic3IiOjEs
+ImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJr
+IjpbMjQ2LDg4LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAs
+InNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzE5LDEyXX0sInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJubSI6IkhpZ2hsaWdodCBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBT
+aGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzEs
+MSwxLDAuOV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkhpZ2hsaWdo
+dCBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0
+eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7
+ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAw
+fSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9
+XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6NywidHkiOjQs
+Im5tIjoiQW50ZW5uYSBvcmIiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7
+ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlszNDIsMTA0LDBdLCJlIjpb
+MzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInki
+OlswXX19LHsidCI6NDUsInMiOlszNDIsMTAwLDBdLCJlIjpbMzQyLDEwNCwwXSwiaSI6eyJ4Ijpb
+MC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlsz
+NDIsMTA0LDBdLCJlIjpbMzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7
+IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMzQyLDEwMCwwXSwiZSI6WzM0Miwx
+MDQsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19
+fSx7InQiOjE3OSwicyI6WzM0MiwxMDQsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwieSI6
+WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19
+LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjow
+LCJrIjpbNzAsNzBdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiT3JiIHBhdGgiLCJtbiI6
+IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6
+eyJhIjowLCJrIjpbMC45NCwwLjk3LDAuOTgsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEs
+ImJtIjowLCJubSI6Ik9yYiBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIs
+ImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwi
+ayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJu
+bSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAs
+ImluZCI6OCwidHkiOjQsIm5tIjoiT3JiIGhpZ2hsaWdodCIsInNyIjoxLCJrcyI6eyJvIjp7ImEi
+OjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzMzMCw4OCwwXX0s
+ImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNr
+Ijp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5
+IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlsxOSwxMl19LCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwibm0iOiJIaWdobGlnaHQgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNl
+IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlsxLDEsMSwwLjldfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJIaWdobGlnaHQgZmlsbCIsIm1uIjoi
+QURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAs
+ImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6
+MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjksInR5Ijo0LCJubSI6IkJvZHkgc2lk
+ZSBsZWZ0Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjow
+fSwicCI6eyJhIjowLCJrIjpbMjIyLDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMi
+OnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsi
+Ols3NiwyNDVdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJubSI6
+IlNpZGUgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7
+InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdy
+YXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJh
+IjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJt
+IjowfSx7ImRkZCI6MCwiaW5kIjoxMCwidHkiOjQsIm5tIjoiQm9keSBzaWRlIHJpZ2h0Iiwic3Ii
+OjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjow
+LCJrIjpbMzc4LDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6
+WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFv
+IjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls3NiwyNDVdfSwi
+cCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJubSI6IlNpZGUgcGF0aCIs
+Im1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJj
+Ijp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjox
+LCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxs
+IiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjow
+LCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0s
+Im5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6
+MCwiaW5kIjoxMSwidHkiOjQsIm5tIjoiTWFpbiBib2R5Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6
+MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjoxLCJrIjpbeyJ0IjowLCJzIjpb
+MzAwLDM0MiwwXSwiZSI6WzMwMCwzMjksMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6
+eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjQ1LCJzIjpbMzAwLDMyOSwwXSwiZSI6WzMwMCwz
+NDIsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19
+fSx7InQiOjkwLCJzIjpbMzAwLDM0MiwwXSwiZSI6WzMwMCwzMjksMF0sImkiOnsieCI6WzAuNjY3
+XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjEzNSwicyI6WzMwMCwz
+MjksMF0sImUiOlszMDAsMzQyLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6
+WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxNzksInMiOlszMDAsMzQyLDBdLCJlIjpudWxsLCJpIjp7
+IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX1dfSwiYSI6eyJh
+IjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6
+MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIs
+ImQiOjEsInMiOnsiYSI6MCwiayI6WzIyNCwzMDBdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5t
+IjoiQm9keSBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFs
+c2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuOTQsMC45NiwwLjk3LDFdfSwibyI6eyJh
+IjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJCb2R5IGZpbGwiLCJtbiI6IkFEQkUgVmVj
+dG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsi
+OlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwi
+ciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3Qi
+OjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMiwidHkiOjQsIm5tIjoiQmx1c2giLCJzciI6MSwi
+a3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsi
+OlsyNTgsMzU1LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAs
+InNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzMyLDE3XX0sInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJubSI6IkJsdXNoIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBl
+IC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC45OCww
+LjU1LDAuNTksMC40Ml19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkJs
+dXNoIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7
+InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMi
+OnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjox
+MDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3Jt
+In1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMywidHki
+OjQsIm5tIjoiQmx1c2giLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEi
+OjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlszNDIsMzU1LDBdfSwiYSI6eyJhIjowLCJrIjpbMCww
+LDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNh
+Ijp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsi
+YSI6MCwiayI6WzMyLDE3XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkJsdXNoIHBhdGgi
+LCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZs
+IiwiYyI6eyJhIjowLCJrIjpbMC45OCwwLjU1LDAuNTksMC40Ml19LCJvIjp7ImEiOjAsImsiOjEw
+MH0sInIiOjEsImJtIjowLCJubSI6IkJsdXNoIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBo
+aWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwi
+YSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjow
+LCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6
+MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjow
+fSx7ImRkZCI6MCwiaW5kIjoxOSwidHkiOjQsIm5tIjoiQm9keSBzaGVlbiIsInNyIjoxLCJrcyI6
+eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6OH0sInAiOnsiYSI6MCwiayI6WzIz
+NSwzMTAsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAw
+LDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hh
+cGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbNTIsMTcwXX0sInAiOnsiYSI6
+MCwiayI6WzAsMF19LCJubSI6IlNoZWVuIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0g
+RWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMSwxLDEsMC4y
+NV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IlNoZWVuIGZpbGwiLCJt
+biI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJw
+Ijp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6
+WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJh
+IjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwi
+b3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoyMCwidHkiOjQsIm5tIjoiR3Jv
+dW5kIHNoYWRvdyIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwi
+ayI6MH0sInAiOnsiYSI6MCwiayI6WzMwMCw1MjYsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19
+LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjow
+LCJrIjpbMTkwLDI0XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IlNoYWRvdyBwYXRoIiwi
+bW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIs
+ImMiOnsiYSI6MCwiayI6WzAuMDIsMC4wNCwwLjA1LDAuMThdfSwibyI6eyJhIjowLCJrIjoxMDB9
+LCJyIjoxLCJibSI6MCwibm0iOiJTaGFkb3cgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhp
+YyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJh
+Ijp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAs
+ImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9
+LHsiZGRkIjowLCJpbmQiOjIxLCJ0eSI6NCwibm0iOiJIYXBweSBleWUiLCJzciI6MSwia3MiOnsi
+byI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlsyNzYs
+MjkxLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwx
+MDBdfX0sImFvIjowLCJzaGFwZXMiOlt7InR5Ijoic2giLCJrcyI6eyJhIjowLCJrIjp7ImkiOltb
+MCwwXSxbMCwwXSxbMCwwXV0sIm8iOltbMCwwXSxbMCwwXSxbMCwwXV0sInYiOltbLTEzLDRdLFsw
+LC03XSxbMTMsNF1dLCJjIjpmYWxzZX19LCJubSI6IlNtaWxlIGV5ZSBwYXRoIiwibW4iOiJBREJF
+IFZlY3RvciBTaGFwZSAtIEdyb3VwIiwiaGQiOmZhbHNlfSx7InR5Ijoic3QiLCJjIjp7ImEiOjAs
+ImsiOlswLjEyLDAuMTUsMC4xNywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwidyI6eyJhIjowLCJr
+Ijo3fSwibGMiOjIsImxqIjoyLCJtbCI6NCwiYm0iOjAsIm5tIjoiU21pbGUgZXllIHN0cm9rZSIs
+Im1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIFN0cm9rZSIsImhkIjpmYWxzZX0seyJ0eSI6InRy
+IiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAs
+ImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2si
+OnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAi
+OjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6MjIsInR5Ijo0LCJubSI6
+IkhhcHB5IGV5ZSIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwi
+ayI6MH0sInAiOnsiYSI6MCwiayI6WzMyNCwyOTEsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19
+LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJz
+aCIsImtzIjp7ImEiOjAsImsiOnsiaSI6W1swLDBdLFswLDBdLFswLDBdXSwibyI6W1swLDBdLFsw
+LDBdLFswLDBdXSwidiI6W1stMTMsNF0sWzAsLTddLFsxMyw0XV0sImMiOmZhbHNlfX0sIm5tIjoi
+U21pbGUgZXllIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gR3JvdXAiLCJoZCI6ZmFs
+c2V9LHsidHkiOiJzdCIsImMiOnsiYSI6MCwiayI6WzAuMTIsMC4xNSwwLjE3LDFdfSwibyI6eyJh
+IjowLCJrIjoxMDB9LCJ3Ijp7ImEiOjAsImsiOjd9LCJsYyI6MiwibGoiOjIsIm1sIjo0LCJibSI6
+MCwibm0iOiJTbWlsZSBleWUgc3Ryb2tlIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gU3Ry
+b2tlIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJh
+IjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjow
+fSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6
+MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRk
+ZCI6MCwiaW5kIjoyMywidHkiOjQsIm5tIjoiSGFwcHkgbW91dGgiLCJzciI6MSwia3MiOnsibyI6
+eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlszMDAsMzMx
+LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBd
+fX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls0NCwz
+NF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJNb3V0aCBwYXRoIiwibW4iOiJBREJFIFZl
+Y3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwi
+ayI6WzAuMTIsMC4xNCwwLjE1LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwi
+bm0iOiJNb3V0aCBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpm
+YWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAs
+MF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6
+MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRy
+YW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6
+MjQsInR5Ijo0LCJubSI6IlRvbmd1ZSIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0s
+InIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzMwMCwzNDQsMF19LCJhIjp7ImEiOjAs
+ImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19fSwiYW8iOjAsInNoYXBl
+cyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzIzLDExXX0sInAiOnsiYSI6MCwi
+ayI6WzAsMF19LCJubSI6IlRvbmd1ZSBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVs
+bGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuOTgsMC4zNSww
+LjQsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IlRvbmd1ZSBmaWxs
+IiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRy
+IiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAs
+ImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2si
+OnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAi
+OjAsIm9wIjoxODAsInN0IjowLCJibSI6MH1dLCJtYXJrZXJzIjpbXX0=
+EOF_BUDART_9X4
+
+base64 -D > "$ART_DIR/bud_hello.json" << 'EOF_BUDART_9X4'
+eyJ2IjoiNS43LjQiLCJmciI6MzAsImlwIjowLCJvcCI6MTgwLCJ3Ijo2MDAsImgiOjYwMCwibm0i
+OiJCVUQgaGVsbG8iLCJkZGQiOjAsImFzc2V0cyI6W10sImxheWVycyI6W3siZGRkIjowLCJpbmQi
+OjEsInR5Ijo0LCJubSI6IkZvb3QiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJy
+Ijp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlsyNTUsNDkzLDBdfSwiYSI6eyJhIjowLCJr
+IjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6
+MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJyYyIsImQiOjEs
+InMiOnsiYSI6MCwiayI6WzQ2LDQyXX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJyIjp7ImEiOjAs
+ImsiOjE5fSwibm0iOiJGb290IHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gUmVjdCIs
+ImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC44MywwLjg3LDAuODksMV19
+LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkZvb3QgZmlsbCIsIm1uIjoi
+QURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAs
+ImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6
+MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjIsInR5Ijo0LCJubSI6IkZvb3QiLCJz
+ciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEi
+OjAsImsiOlszNDUsNDkzLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJr
+IjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwi
+YW8iOjAsInNoYXBlcyI6W3sidHkiOiJyYyIsImQiOjEsInMiOnsiYSI6MCwiayI6WzQ2LDQyXX0s
+InAiOnsiYSI6MCwiayI6WzAsMF19LCJyIjp7ImEiOjAsImsiOjE5fSwibm0iOiJGb290IHBhdGgi
+LCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gUmVjdCIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwi
+YyI6eyJhIjowLCJrIjpbMC44MywwLjg3LDAuODksMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIi
+OjEsImJtIjowLCJubSI6IkZvb3QgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZp
+bGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEi
+OjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9
+LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjow
+fSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRk
+IjowLCJpbmQiOjMsInR5Ijo0LCJubSI6IkxlZnQgYXJtIiwic3IiOjEsImtzIjp7Im8iOnsiYSI6
+MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjoyOH0sInAiOnsiYSI6MCwiayI6WzE4OCwzNTUsMF19
+LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJz
+ayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0
+eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbNTIsMTI1XX0sInAiOnsiYSI6MCwiayI6WzAs
+MF19LCJubSI6IkxlZnQgYXJtIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBz
+ZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC44NywwLjkxLDAuOTMs
+MV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkxlZnQgYXJtIGZpbGwi
+LCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIi
+LCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwi
+ayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6
+eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6
+MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjo0LCJ0eSI6NCwibm0iOiJS
+aWdodCBhcm0iLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjEsImsi
+Olt7InQiOjAsInMiOlstMjhdLCJlIjpbLTY1XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJv
+Ijp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MzAsInMiOlstNjVdLCJlIjpbLTE1XSwiaSI6
+eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6NjAs
+InMiOlstMTVdLCJlIjpbLTY1XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlsw
+LjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlstNjVdLCJlIjpbLTE1XSwiaSI6eyJ4IjpbMC42
+NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTIwLCJzIjpbLTE1
+XSwiZSI6Wy02NV0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5
+IjpbMF19fSx7InQiOjE1MCwicyI6Wy02NV0sImUiOlstMjhdLCJpIjp7IngiOlswLjY2N10sInki
+OlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxNzksInMiOlstMjhdLCJlIjpu
+dWxsLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX1d
+fSwicCI6eyJhIjowLCJrIjpbNDEyLDM1MCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMi
+OnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsi
+Ols1MiwxMjVdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiUmlnaHQgYXJtIHBhdGgiLCJt
+biI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwi
+YyI6eyJhIjowLCJrIjpbMC44NywwLjkxLDAuOTMsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIi
+OjEsImJtIjowLCJubSI6IlJpZ2h0IGFybSBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGlj
+IC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEi
+OnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwi
+ayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAs
+ImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0s
+eyJkZGQiOjAsImluZCI6NSwidHkiOjQsIm5tIjoiQW50ZW5uYSBvcmIiLCJzciI6MSwia3MiOnsi
+byI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlsyNTgs
+MTA0LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwx
+MDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBl
+cyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzcwLDcwXX0sInAiOnsiYSI6MCwi
+ayI6WzAsMF19LCJubSI6Ik9yYiBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlw
+c2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuOTQsMC45NywwLjk4
+LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJPcmIgZmlsbCIsIm1u
+IjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAi
+OnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpb
+MTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEi
+OjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJv
+cCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjYsInR5Ijo0LCJubSI6Ik9yYiBo
+aWdobGlnaHQiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsi
+OjB9LCJwIjp7ImEiOjAsImsiOlsyNDYsODgsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJz
+Ijp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6
+MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJr
+IjpbMTksMTJdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiSGlnaGxpZ2h0IHBhdGgiLCJt
+biI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwi
+YyI6eyJhIjowLCJrIjpbMSwxLDEsMC45XX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0i
+OjAsIm5tIjoiSGlnaGxpZ2h0IGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxs
+IiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjow
+LCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0s
+Im5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6
+MCwiaW5kIjo3LCJ0eSI6NCwibm0iOiJBbnRlbm5hIG9yYiIsInNyIjoxLCJrcyI6eyJvIjp7ImEi
+OjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzM0MiwxMDQsMF19
+LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJz
+ayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0
+eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbNzAsNzBdfSwicCI6eyJhIjowLCJrIjpbMCww
+XX0sIm5tIjoiT3JiIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhk
+IjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC45NCwwLjk3LDAuOTgsMV19LCJv
+Ijp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6Ik9yYiBmaWxsIiwibW4iOiJBREJF
+IFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjow
+LCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAw
+XX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6
+MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAs
+InN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6OCwidHkiOjQsIm5tIjoiT3JiIGhpZ2hsaWdo
+dCIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAi
+OnsiYSI6MCwiayI6WzMzMCw4OCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6
+MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjow
+fX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlsxOSwx
+Ml19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJIaWdobGlnaHQgcGF0aCIsIm1uIjoiQURC
+RSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEi
+OjAsImsiOlsxLDEsMSwwLjldfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0i
+OiJIaWdobGlnaHQgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6
+ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlsw
+LDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEi
+OjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJU
+cmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQi
+OjksInR5Ijo0LCJubSI6IkJvZHkgc2lkZSBsZWZ0Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwi
+ayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJrIjpbMjIyLDMwMiwwXX0sImEi
+OnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7
+ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5Ijoi
+cmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls3NiwyNDVdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0s
+InIiOnsiYSI6MCwiayI6MzZ9LCJubSI6IlNpZGUgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hh
+cGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjg2LDAu
+OSwwLjkyLDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJTaWRlIGZp
+bGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5Ijoi
+dHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6
+MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJz
+ayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJp
+cCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMCwidHkiOjQsIm5t
+IjoiQm9keSBzaWRlIHJpZ2h0Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6
+eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJrIjpbMzc4LDMwMiwwXX0sImEiOnsiYSI6MCwiayI6
+WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9
+LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJz
+Ijp7ImEiOjAsImsiOls3NiwyNDVdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwi
+ayI6MzZ9LCJubSI6IlNpZGUgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0Iiwi
+aGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFE
+QkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEi
+OjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwx
+MDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJr
+IjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4
+MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMSwidHkiOjQsIm5tIjoiTWFpbiBib2R5
+Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6
+eyJhIjoxLCJrIjpbeyJ0IjowLCJzIjpbMzAwLDM0MiwwXSwiZSI6WzMwMCwzMzYsMF0sImkiOnsi
+eCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjI1LCJz
+IjpbMzAwLDMzNiwwXSwiZSI6WzMwMCwzNDIsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwi
+byI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjU1LCJzIjpbMzAwLDM0MiwwXSwiZSI6WzMw
+MCwzMzYsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5Ijpb
+MF19fSx7InQiOjg1LCJzIjpbMzAwLDMzNiwwXSwiZSI6WzMwMCwzNDIsMF0sImkiOnsieCI6WzAu
+NjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjExNSwicyI6WzMw
+MCwzNDIsMF0sImUiOlszMDAsMzM2LDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxNDUsInMiOlszMDAsMzM2LDBdLCJlIjpbMzAwLDM0
+MiwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19
+LHsidCI6MTc5LCJzIjpbMzAwLDM0MiwwXSwiZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19XX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0s
+InMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJh
+IjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAs
+ImsiOlsyMjQsMzAwXX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkJvZHkgcGF0aCIsIm1u
+IjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJj
+Ijp7ImEiOjAsImsiOlswLjk0LDAuOTYsMC45NywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6
+MSwiYm0iOjAsIm5tIjoiQm9keSBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmls
+bCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6
+MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0s
+Im8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9
+LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQi
+OjAsImluZCI6MTIsInR5Ijo0LCJubSI6IkJsdXNoIiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwi
+ayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJrIjpbMjU4LDM1NSwwXX0sImEi
+OnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7
+ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5Ijoi
+ZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlszMiwxN119LCJwIjp7ImEiOjAsImsiOlswLDBdfSwi
+bm0iOiJCbHVzaCBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6
+ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuOTgsMC41NSwwLjU5LDAuNDJdfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJCbHVzaCBmaWxsIiwibW4iOiJB
+REJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJh
+IjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAs
+MTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwi
+ayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjox
+ODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6MTMsInR5Ijo0LCJubSI6IkJsdXNoIiwi
+c3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJh
+IjowLCJrIjpbMzQyLDM1NSwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwi
+ayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0s
+ImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlszMiwxN119
+LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJCbHVzaCBwYXRoIiwibW4iOiJBREJFIFZlY3Rv
+ciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6
+WzAuOTgsMC41NSwwLjU5LDAuNDJdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwi
+bm0iOiJCbHVzaCBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpm
+YWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAs
+MF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6
+MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRy
+YW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6
+MTQsInR5Ijo0LCJubSI6IkhhcHB5IGV5ZSIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEw
+MH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzI3NiwyOTEsMF19LCJhIjp7ImEi
+OjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjow
+LCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6InNoIiwi
+a3MiOnsiYSI6MCwiayI6eyJpIjpbWzAsMF0sWzAsMF0sWzAsMF1dLCJvIjpbWzAsMF0sWzAsMF0s
+WzAsMF1dLCJ2IjpbWy0xMyw0XSxbMCwtN10sWzEzLDRdXSwiYyI6ZmFsc2V9fSwibm0iOiJIYXBw
+eSBleWUgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBHcm91cCIsImhkIjpmYWxzZX0s
+eyJ0eSI6InN0IiwiYyI6eyJhIjowLCJrIjpbMC4xMywwLjE2LDAuMTgsMV19LCJvIjp7ImEiOjAs
+ImsiOjEwMH0sInciOnsiYSI6MCwiayI6N30sImxjIjoyLCJsaiI6MiwibWwiOjQsImJtIjowLCJu
+bSI6IkhhcHB5IGV5ZSBzdHJva2UiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBTdHJva2Ui
+LCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAs
+ImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJv
+Ijp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwi
+bm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjow
+LCJpbmQiOjE1LCJ0eSI6NCwibm0iOiJIYXBweSBleWUiLCJzciI6MSwia3MiOnsibyI6eyJhIjow
+LCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlszMjQsMjkxLDBdfSwi
+YSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2si
+OnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHki
+OiJzaCIsImtzIjp7ImEiOjAsImsiOnsiaSI6W1swLDBdLFswLDBdLFswLDBdXSwibyI6W1swLDBd
+LFswLDBdLFswLDBdXSwidiI6W1stMTMsNF0sWzAsLTddLFsxMyw0XV0sImMiOmZhbHNlfX0sIm5t
+IjoiSGFwcHkgZXllIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gR3JvdXAiLCJoZCI6
+ZmFsc2V9LHsidHkiOiJzdCIsImMiOnsiYSI6MCwiayI6WzAuMTMsMC4xNiwwLjE4LDFdfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJ3Ijp7ImEiOjAsImsiOjd9LCJsYyI6MiwibGoiOjIsIm1sIjo0LCJi
+bSI6MCwibm0iOiJIYXBweSBleWUgc3Ryb2tlIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0g
+U3Ryb2tlIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6
+eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJr
+IjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwi
+ayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7
+ImRkZCI6MCwiaW5kIjoxNiwidHkiOjQsIm5tIjoiSGFwcHkgbW91dGgiLCJzciI6MSwia3MiOnsi
+byI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlszMDAs
+MzMwLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwx
+MDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBl
+cyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzQ4LDM3XX0sInAiOnsiYSI6MCwi
+ayI6WzAsMF19LCJubSI6Ik1vdXRoIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxs
+aXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC4xMiwwLjE0LDAu
+MTUsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6Ik1vdXRoIGZpbGwi
+LCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIi
+LCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwi
+ayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6
+eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6
+MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxNywidHkiOjQsIm5tIjoi
+VG9uZ3VlIiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjow
+fSwicCI6eyJhIjowLCJrIjpbMzAwLDM0NCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMi
+OnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsi
+OlsyMywxMV19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJUb25ndWUgcGF0aCIsIm1uIjoi
+QURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7
+ImEiOjAsImsiOlswLjk4LDAuMzUsMC40LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJi
+bSI6MCwibm0iOiJUb25ndWUgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwi
+LCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAs
+ImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJv
+Ijp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwi
+bm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjow
+LCJpbmQiOjE4LCJ0eSI6NCwibm0iOiJCb2R5IHNoZWVuIiwic3IiOjEsImtzIjp7Im8iOnsiYSI6
+MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjo4fSwicCI6eyJhIjowLCJrIjpbMjM1LDMxMCwwXX0s
+ImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNr
+Ijp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5
+IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls1MiwxNzBdfSwicCI6eyJhIjowLCJrIjpbMCww
+XX0sIm5tIjoiU2hlZW4gcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwi
+aGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlsxLDEsMSwwLjI1XX0sIm8iOnsi
+YSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiU2hlZW4gZmlsbCIsIm1uIjoiQURCRSBW
+ZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwi
+ayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19
+LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9
+LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJz
+dCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjE5LCJ0eSI6NCwibm0iOiJHcm91bmQgc2hhZG93
+Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6
+eyJhIjowLCJrIjpbMzAwLDUyNiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6
+MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjow
+fX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlsxOTAs
+MjRdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiU2hhZG93IHBhdGgiLCJtbiI6IkFEQkUg
+VmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjow
+LCJrIjpbMC4wMiwwLjA0LDAuMDUsMC4xOF19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJt
+IjowLCJubSI6IlNoYWRvdyBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIs
+ImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwi
+ayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJu
+bSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH1dLCJtYXJrZXJz
+IjpbXX0=
+EOF_BUDART_9X4
+
+base64 -D > "$ART_DIR/bud_idle.json" << 'EOF_BUDART_9X4'
+eyJ2IjoiNS43LjQiLCJmciI6MzAsImlwIjowLCJvcCI6MTgwLCJ3Ijo2MDAsImgiOjYwMCwibm0i
+OiJCVUQgaWRsZSIsImRkZCI6MCwiYXNzZXRzIjpbXSwibGF5ZXJzIjpbeyJkZGQiOjAsImluZCI6
+MSwidHkiOjQsIm5tIjoiRm9vdCIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIi
+OnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI1NSw0OTMsMF0sImUi
+OlsyNTUsNDg5LDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwi
+eSI6WzBdfX0seyJ0Ijo0NSwicyI6WzI1NSw0ODksMF0sImUiOlsyNTUsNDkzLDBdLCJpIjp7Ingi
+OlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo5MCwicyI6
+WzI1NSw0OTMsMF0sImUiOlsyNTUsNDg5LDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8i
+OnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyNTUsNDg5LDBdLCJlIjpbMjU1
+LDQ5MywwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlsw
+XX19LHsidCI6MTc5LCJzIjpbMjU1LDQ5MywwXSwiZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5
+IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19XX0sImEiOnsiYSI6MCwiayI6WzAsMCww
+XX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6
+eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEi
+OjAsImsiOls0Niw0Ml19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwiciI6eyJhIjowLCJrIjoxOX0s
+Im5tIjoiRm9vdCBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIFJlY3QiLCJoZCI6ZmFs
+c2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuODMsMC44NywwLjg5LDFdfSwibyI6eyJh
+IjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJGb290IGZpbGwiLCJtbiI6IkFEQkUgVmVj
+dG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsi
+OlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwi
+ciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3Qi
+OjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoyLCJ0eSI6NCwibm0iOiJGb290Iiwic3IiOjEsImtz
+Ijp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjoxLCJrIjpb
+eyJ0IjowLCJzIjpbMzQ1LDQ5MywwXSwiZSI6WzM0NSw0ODksMF0sImkiOnsieCI6WzAuNjY3XSwi
+eSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjQ1LCJzIjpbMzQ1LDQ4OSww
+XSwiZSI6WzM0NSw0OTMsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4z
+MzNdLCJ5IjpbMF19fSx7InQiOjkwLCJzIjpbMzQ1LDQ5MywwXSwiZSI6WzM0NSw0ODksMF0sImki
+OnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjEz
+NSwicyI6WzM0NSw0ODksMF0sImUiOlszNDUsNDkzLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsx
+XX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxNzksInMiOlszNDUsNDkzLDBdLCJl
+IjpudWxsLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBd
+fX1dfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBd
+fSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6
+W3sidHkiOiJyYyIsImQiOjEsInMiOnsiYSI6MCwiayI6WzQ2LDQyXX0sInAiOnsiYSI6MCwiayI6
+WzAsMF19LCJyIjp7ImEiOjAsImsiOjE5fSwibm0iOiJGb290IHBhdGgiLCJtbiI6IkFEQkUgVmVj
+dG9yIFNoYXBlIC0gUmVjdCIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpb
+MC44MywwLjg3LDAuODksMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6
+IkZvb3QgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9
+LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwi
+cyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsi
+OjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zv
+cm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjMsInR5
+Ijo0LCJubSI6IkxlZnQgYXJtIiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6
+eyJhIjoxLCJrIjpbeyJ0IjowLCJzIjpbMjhdLCJlIjpbMjJdLCJpIjp7IngiOlswLjY2N10sInki
+OlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzIyXSwiZSI6WzI4
+XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsi
+dCI6OTAsInMiOlsyOF0sImUiOlsyMl0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4
+IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjEzNSwicyI6WzIyXSwiZSI6WzI4XSwiaSI6eyJ4Ijpb
+MC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpb
+MjhdLCJlIjpudWxsLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwi
+eSI6WzBdfX1dfSwicCI6eyJhIjowLCJrIjpbMTg4LDM1NSwwXX0sImEiOnsiYSI6MCwiayI6WzAs
+MCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJz
+YSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7
+ImEiOjAsImsiOls1MiwxMjVdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiTGVmdCBhcm0g
+cGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5
+IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjg3LDAuOTEsMC45MywxXX0sIm8iOnsiYSI6MCwiayI6
+MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiTGVmdCBhcm0gZmlsbCIsIm1uIjoiQURCRSBWZWN0b3Ig
+R3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAs
+MF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7
+ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6
+eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwi
+Ym0iOjB9LHsiZGRkIjowLCJpbmQiOjQsInR5Ijo0LCJubSI6IlJpZ2h0IGFybSIsInNyIjoxLCJr
+cyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6Wy0yOF0s
+ImUiOlstMjJdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6
+WzBdfX0seyJ0Ijo0NSwicyI6Wy0yMl0sImUiOlstMjhdLCJpIjp7IngiOlswLjY2N10sInkiOlsx
+XX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo5MCwicyI6Wy0yOF0sImUiOlstMjJd
+LCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0
+IjoxMzUsInMiOlstMjJdLCJlIjpbLTI4XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7
+IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbLTI4XSwiZSI6bnVsbCwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19XX0sInAiOnsiYSI6
+MCwiayI6WzQxMiwzNTAsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsi
+OlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJh
+byI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbNTIsMTI1XX0s
+InAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IlJpZ2h0IGFybSBwYXRoIiwibW4iOiJBREJFIFZl
+Y3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwi
+ayI6WzAuODcsMC45MSwwLjkzLDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwi
+bm0iOiJSaWdodCBhcm0gZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJo
+ZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsi
+OlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7
+ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0i
+OiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJp
+bmQiOjUsInR5Ijo0LCJubSI6IkFudGVubmEgb3JiIiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwi
+ayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjoxLCJrIjpbeyJ0IjowLCJzIjpbMjU4
+LDEwNCwwXSwiZSI6WzI1OCwxMDAsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4
+IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjQ1LCJzIjpbMjU4LDEwMCwwXSwiZSI6WzI1OCwxMDQs
+MF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7
+InQiOjkwLCJzIjpbMjU4LDEwNCwwXSwiZSI6WzI1OCwxMDAsMF0sImkiOnsieCI6WzAuNjY3XSwi
+eSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjEzNSwicyI6WzI1OCwxMDAs
+MF0sImUiOlsyNTgsMTA0LDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAu
+MzMzXSwieSI6WzBdfX0seyJ0IjoxNzksInMiOlsyNTgsMTA0LDBdLCJlIjpudWxsLCJpIjp7Ingi
+OlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX1dfSwiYSI6eyJhIjow
+LCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwi
+ayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQi
+OjEsInMiOnsiYSI6MCwiayI6WzcwLDcwXX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6Ik9y
+YiBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsi
+dHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuOTQsMC45NywwLjk4LDFdfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJPcmIgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3Jh
+cGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19
+LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEi
+OjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJh
+IjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0i
+OjB9LHsiZGRkIjowLCJpbmQiOjYsInR5Ijo0LCJubSI6Ik9yYiBoaWdobGlnaHQiLCJzciI6MSwi
+a3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsi
+OlsyNDYsODgsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAs
+MTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwi
+c2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbMTksMTJdfSwicCI6eyJh
+IjowLCJrIjpbMCwwXX0sIm5tIjoiSGlnaGxpZ2h0IHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNo
+YXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMSwx
+LDEsMC45XX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiSGlnaGxpZ2h0
+IGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5
+IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsi
+YSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9
+LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1d
+LCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjo3LCJ0eSI6NCwi
+bm0iOiJBbnRlbm5hIG9yYiIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsi
+YSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzM0MiwxMDQsMF0sImUiOlsz
+NDIsMTAwLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6
+WzBdfX0seyJ0Ijo0NSwicyI6WzM0MiwxMDAsMF0sImUiOlszNDIsMTA0LDBdLCJpIjp7IngiOlsw
+LjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo5MCwicyI6WzM0
+MiwxMDQsMF0sImUiOlszNDIsMTAwLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlszNDIsMTAwLDBdLCJlIjpbMzQyLDEw
+NCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19
+LHsidCI6MTc5LCJzIjpbMzQyLDEwNCwwXSwiZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19XX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0s
+InMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJh
+IjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAs
+ImsiOls3MCw3MF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJPcmIgcGF0aCIsIm1uIjoi
+QURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7
+ImEiOjAsImsiOlswLjk0LDAuOTcsMC45OCwxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwi
+Ym0iOjAsIm5tIjoiT3JiIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwi
+aGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJr
+IjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5t
+IjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwi
+aW5kIjo4LCJ0eSI6NCwibm0iOiJPcmIgaGlnaGxpZ2h0Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6
+MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJrIjpbMzMwLDg4LDBdfSwi
+YSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2si
+OnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHki
+OiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzE5LDEyXX0sInAiOnsiYSI6MCwiayI6WzAsMF19
+LCJubSI6IkhpZ2hsaWdodCBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2Ui
+LCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzEsMSwxLDAuOV19LCJvIjp7
+ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkhpZ2hsaWdodCBmaWxsIiwibW4iOiJB
+REJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJh
+IjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAs
+MTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwi
+ayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjox
+ODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6OSwidHkiOjQsIm5tIjoiQm9keSBzaWRl
+IGxlZnQiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9
+LCJwIjp7ImEiOjAsImsiOlsyMjIsMzAyLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6
+eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAs
+ImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJyYyIsImQiOjEsInMiOnsiYSI6MCwiayI6
+Wzc2LDI0NV19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwiciI6eyJhIjowLCJrIjozNn0sIm5tIjoi
+U2lkZSBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIFJlY3QiLCJoZCI6ZmFsc2V9LHsi
+dHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuODYsMC45LDAuOTIsMV19LCJvIjp7ImEiOjAsImsi
+OjEwMH0sInIiOjEsImJtIjowLCJubSI6IlNpZGUgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3Jh
+cGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19
+LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEi
+OjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJh
+IjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0i
+OjB9LHsiZGRkIjowLCJpbmQiOjEwLCJ0eSI6NCwibm0iOiJCb2R5IHNpZGUgcmlnaHQiLCJzciI6
+MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAs
+ImsiOlszNzgsMzAyLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpb
+MTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8i
+OjAsInNoYXBlcyI6W3sidHkiOiJyYyIsImQiOjEsInMiOnsiYSI6MCwiayI6Wzc2LDI0NV19LCJw
+Ijp7ImEiOjAsImsiOlswLDBdfSwiciI6eyJhIjowLCJrIjozNn0sIm5tIjoiU2lkZSBwYXRoIiwi
+bW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIFJlY3QiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMi
+OnsiYSI6MCwiayI6WzAuODYsMC45LDAuOTIsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEs
+ImJtIjowLCJubSI6IlNpZGUgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwi
+LCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAs
+ImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJv
+Ijp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwi
+bm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjow
+LCJpbmQiOjExLCJ0eSI6NCwibm0iOiJNYWluIGJvZHkiLCJzciI6MSwia3MiOnsibyI6eyJhIjow
+LCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlsz
+MDAsMzQyLDBdLCJlIjpbMzAwLDMzNiwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7
+IngiOlswLjMzM10sInkiOlswXX19LHsidCI6NDUsInMiOlszMDAsMzM2LDBdLCJlIjpbMzAwLDM0
+MiwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19
+LHsidCI6OTAsInMiOlszMDAsMzQyLDBdLCJlIjpbMzAwLDMzNiwwXSwiaSI6eyJ4IjpbMC42Njdd
+LCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMzAwLDMz
+NiwwXSwiZSI6WzMwMCwzNDIsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4Ijpb
+MC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6WzMwMCwzNDIsMF0sImUiOm51bGwsImkiOnsi
+eCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEi
+OjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjow
+LCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwi
+ZCI6MSwicyI6eyJhIjowLCJrIjpbMjI0LDMwMF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0i
+OiJCb2R5IHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxz
+ZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC45NCwwLjk2LDAuOTcsMV19LCJvIjp7ImEi
+OjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkJvZHkgZmlsbCIsIm1uIjoiQURCRSBWZWN0
+b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6
+WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJy
+Ijp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJz
+YSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6
+MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjEyLCJ0eSI6NCwibm0iOiJCbHVzaCIsInNyIjoxLCJr
+cyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6
+WzI1OCwzNTUsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAs
+MTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwi
+c2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbMzIsMTddfSwicCI6eyJh
+IjowLCJrIjpbMCwwXX0sIm5tIjoiQmx1c2ggcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUg
+LSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjk4LDAu
+NTUsMC41OSwwLjQyXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiQmx1
+c2ggZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsi
+dHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6
+eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEw
+MH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0i
+fV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjEzLCJ0eSI6
+NCwibm0iOiJCbHVzaCIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6
+MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzM0MiwzNTUsMF19LCJhIjp7ImEiOjAsImsiOlswLDAs
+MF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJh
+IjowLCJrIjpbMzIsMTddfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiQmx1c2ggcGF0aCIs
+Im1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwi
+LCJjIjp7ImEiOjAsImsiOlswLjk4LDAuNTUsMC41OSwwLjQyXX0sIm8iOnsiYSI6MCwiayI6MTAw
+fSwiciI6MSwiYm0iOjAsIm5tIjoiQmx1c2ggZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhp
+YyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJh
+Ijp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAs
+ImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9
+LHsiZGRkIjowLCJpbmQiOjE0LCJ0eSI6NCwibm0iOiJFeWUiLCJzciI6MSwia3MiOnsibyI6eyJh
+IjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlsyNzYsMjkwLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwi
+c2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3si
+dHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzEzLDIzXX0sInAiOnsiYSI6MCwiayI6WzAs
+MF19LCJubSI6IkV5ZSBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJo
+ZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuMTIsMC4xNSwwLjE3LDFdfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJFeWUgZmlsbCIsIm1uIjoiQURC
+RSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6
+MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEw
+MF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsi
+OjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgw
+LCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjE1LCJ0eSI6NCwibm0iOiJFeWUiLCJzciI6
+MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAs
+ImsiOlszMjQsMjkwLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpb
+MTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8i
+OjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzEzLDIzXX0sInAi
+OnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkV5ZSBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFw
+ZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuMTIs
+MC4xNSwwLjE3LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJFeWUg
+ZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHki
+OiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJh
+IjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0s
+InNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0s
+ImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjE2LCJ0eSI6NCwi
+bm0iOiJCcm93Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJr
+IjotOH0sInAiOnsiYSI6MCwiayI6WzI3NiwyNjMsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19
+LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjow
+LCJrIjpbMjMsN119LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJCcm93IHBhdGgiLCJtbiI6
+IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6
+eyJhIjowLCJrIjpbMC4yLDAuMjIsMC4yMywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwi
+Ym0iOjAsIm5tIjoiQnJvdyBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIs
+ImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwi
+ayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJu
+bSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAs
+ImluZCI6MTcsInR5Ijo0LCJubSI6IkJyb3ciLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjox
+MDB9LCJyIjp7ImEiOjAsImsiOjh9LCJwIjp7ImEiOjAsImsiOlszMjQsMjYzLDBdfSwiYSI6eyJh
+IjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6
+MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIs
+ImQiOjEsInMiOnsiYSI6MCwiayI6WzIzLDddfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoi
+QnJvdyBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9
+LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuMiwwLjIyLDAuMjMsMV19LCJvIjp7ImEiOjAs
+ImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkJyb3cgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3Ig
+R3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAs
+MF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7
+ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6
+eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwi
+Ym0iOjB9LHsiZGRkIjowLCJpbmQiOjE4LCJ0eSI6NCwibm0iOiJTbWlsZSIsInNyIjoxLCJrcyI6
+eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzMw
+MCwzMjgsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAw
+LDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hh
+cGVzIjpbeyJ0eSI6InNoIiwia3MiOnsiYSI6MCwiayI6eyJpIjpbWzAsMF0sWzAsMF0sWzAsMF1d
+LCJvIjpbWzAsMF0sWzAsMF0sWzAsMF1dLCJ2IjpbWzI4MiwwXSxbMzAwLDhdLFszMTgsMF1dLCJj
+IjpmYWxzZX19LCJubSI6IlNtaWxlIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gR3Jv
+dXAiLCJoZCI6ZmFsc2V9LHsidHkiOiJzdCIsImMiOnsiYSI6MCwiayI6WzAuMiwwLjIyLDAuMjMs
+MV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInciOnsiYSI6MCwiayI6Nn0sImxjIjoyLCJsaiI6Miwi
+bWwiOjQsImJtIjowLCJubSI6IlNtaWxlIHN0cm9rZSIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhp
+YyAtIFN0cm9rZSIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0s
+ImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6
+MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEi
+OjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6
+MH0seyJkZGQiOjAsImluZCI6MTksInR5Ijo0LCJubSI6IkJvZHkgc2hlZW4iLCJzciI6MSwia3Mi
+OnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjh9LCJwIjp7ImEiOjAsImsiOlsy
+MzUsMzEwLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEw
+MCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNo
+YXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzUyLDE3MF19LCJwIjp7ImEi
+OjAsImsiOlswLDBdfSwibm0iOiJTaGVlbiBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAt
+IEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzEsMSwxLDAu
+MjVdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJTaGVlbiBmaWxsIiwi
+bW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwi
+cCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsi
+OlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsi
+YSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAs
+Im9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6MjAsInR5Ijo0LCJubSI6Ikdy
+b3VuZCBzaGFkb3ciLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAs
+ImsiOjB9LCJwIjp7ImEiOjAsImsiOlszMDAsNTI2LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBd
+fSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7
+ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6
+MCwiayI6WzE5MCwyNF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJTaGFkb3cgcGF0aCIs
+Im1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwi
+LCJjIjp7ImEiOjAsImsiOlswLjAyLDAuMDQsMC4wNSwwLjE4XX0sIm8iOnsiYSI6MCwiayI6MTAw
+fSwiciI6MSwiYm0iOjAsIm5tIjoiU2hhZG93IGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBo
+aWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwi
+YSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjow
+LCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6
+MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjow
+fV0sIm1hcmtlcnMiOltdfQ==
+EOF_BUDART_9X4
+
+base64 -D > "$ART_DIR/bud_sleep.json" << 'EOF_BUDART_9X4'
+eyJ2IjoiNS43LjQiLCJmciI6MzAsImlwIjowLCJvcCI6MTgwLCJ3Ijo2MDAsImgiOjYwMCwibm0i
+OiJCVUQgc2xlZXAiLCJkZGQiOjAsImFzc2V0cyI6W10sImxheWVycyI6W3siZGRkIjowLCJpbmQi
+OjEsInR5Ijo0LCJubSI6IkZvb3QiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJy
+Ijp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlsyNTUsNDkzLDBdLCJl
+IjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19LHsidCI6NDUsInMiOlsyNTUsNDg5LDBdLCJlIjpbMjU1LDQ5MywwXSwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMi
+OlsyNTUsNDkzLDBdLCJlIjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJv
+Ijp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMjU1LDQ4OSwwXSwiZSI6WzI1
+NSw0OTMsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5Ijpb
+MF19fSx7InQiOjE3OSwicyI6WzI1NSw0OTMsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwi
+eSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlswLDAs
+MF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6InJjIiwiZCI6MSwicyI6eyJh
+IjowLCJrIjpbNDYsNDJdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MTl9
+LCJubSI6IkZvb3QgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZh
+bHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjgzLDAuODcsMC44OSwxXX0sIm8iOnsi
+YSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiRm9vdCBmaWxsIiwibW4iOiJBREJFIFZl
+Y3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJr
+IjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0s
+InIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0s
+InNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0
+IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6MiwidHkiOjQsIm5tIjoiRm9vdCIsInNyIjoxLCJr
+cyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6
+W3sidCI6MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBdLCJpIjp7IngiOlswLjY2N10s
+InkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzM0NSw0ODks
+MF0sImUiOlszNDUsNDkzLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAu
+MzMzXSwieSI6WzBdfX0seyJ0Ijo5MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBdLCJp
+Ijp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijox
+MzUsInMiOlszNDUsNDg5LDBdLCJlIjpbMzQ1LDQ5MywwXSwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMzQ1LDQ5MywwXSwi
+ZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlsw
+XX19XX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAw
+XX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMi
+Olt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls0Niw0Ml19LCJwIjp7ImEiOjAsImsi
+OlswLDBdfSwiciI6eyJhIjowLCJrIjoxOX0sIm5tIjoiRm9vdCBwYXRoIiwibW4iOiJBREJFIFZl
+Y3RvciBTaGFwZSAtIFJlY3QiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6
+WzAuODMsMC44NywwLjg5LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0i
+OiJGb290IGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNl
+fSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0s
+InMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNm
+b3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjozLCJ0
+eSI6NCwibm0iOiJMZWZ0IGFybSIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIi
+OnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI4XSwiZSI6WzIyXSwiaSI6eyJ4IjpbMC42NjddLCJ5
+IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6NDUsInMiOlsyMl0sImUiOlsy
+OF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7
+InQiOjkwLCJzIjpbMjhdLCJlIjpbMjJdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyMl0sImUiOlsyOF0sImkiOnsieCI6
+WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6
+WzI4XSwiZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19XX0sInAiOnsiYSI6MCwiayI6WzE4OCwzNTUsMF19LCJhIjp7ImEiOjAsImsiOlsw
+LDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6
+eyJhIjowLCJrIjpbNTIsMTI1XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkxlZnQgYXJt
+IHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0
+eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC44NywwLjkxLDAuOTMsMV19LCJvIjp7ImEiOjAsImsi
+OjEwMH0sInIiOjEsImJtIjowLCJubSI6IkxlZnQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9y
+IEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlsw
+LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6
+eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAs
+ImJtIjowfSx7ImRkZCI6MCwiaW5kIjo0LCJ0eSI6NCwibm0iOiJSaWdodCBhcm0iLCJzciI6MSwi
+a3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlstMjhd
+LCJlIjpbLTIyXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInki
+OlswXX19LHsidCI6NDUsInMiOlstMjJdLCJlIjpbLTI4XSwiaSI6eyJ4IjpbMC42NjddLCJ5Ijpb
+MV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlstMjhdLCJlIjpbLTIy
+XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsi
+dCI6MTM1LCJzIjpbLTIyXSwiZSI6Wy0yOF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6
+eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6Wy0yOF0sImUiOm51bGwsImkiOnsi
+eCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJwIjp7ImEi
+OjAsImsiOls0MTIsMzUwLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJr
+IjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwi
+YW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzUyLDEyNV19
+LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJSaWdodCBhcm0gcGF0aCIsIm1uIjoiQURCRSBW
+ZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAs
+ImsiOlswLjg3LDAuOTEsMC45MywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAs
+Im5tIjoiUmlnaHQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwi
+aGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJr
+IjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5t
+IjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwi
+aW5kIjo1LCJ0eSI6NCwibm0iOiJBbnRlbm5hIG9yYiIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAs
+ImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI1
+OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzI1OCwxMDAsMF0sImUiOlsyNTgsMTA0
+LDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0s
+eyJ0Ijo5MCwicyI6WzI1OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2N10s
+InkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyNTgsMTAw
+LDBdLCJlIjpbMjU4LDEwNCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlsw
+LjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMjU4LDEwNCwwXSwiZSI6bnVsbCwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19XX0sImEiOnsiYSI6
+MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAs
+ImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJk
+IjoxLCJzIjp7ImEiOjAsImsiOls3MCw3MF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJP
+cmIgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7
+InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjk0LDAuOTcsMC45OCwxXX0sIm8iOnsiYSI6MCwi
+ayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiT3JiIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdy
+YXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJh
+IjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJt
+IjowfSx7ImRkZCI6MCwiaW5kIjo2LCJ0eSI6NCwibm0iOiJPcmIgaGlnaGxpZ2h0Iiwic3IiOjEs
+ImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJr
+IjpbMjQ2LDg4LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAs
+InNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzE5LDEyXX0sInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJubSI6IkhpZ2hsaWdodCBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBT
+aGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzEs
+MSwxLDAuOV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkhpZ2hsaWdo
+dCBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0
+eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7
+ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAw
+fSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9
+XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6NywidHkiOjQs
+Im5tIjoiQW50ZW5uYSBvcmIiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7
+ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlszNDIsMTA0LDBdLCJlIjpb
+MzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInki
+OlswXX19LHsidCI6NDUsInMiOlszNDIsMTAwLDBdLCJlIjpbMzQyLDEwNCwwXSwiaSI6eyJ4Ijpb
+MC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlsz
+NDIsMTA0LDBdLCJlIjpbMzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7
+IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMzQyLDEwMCwwXSwiZSI6WzM0Miwx
+MDQsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19
+fSx7InQiOjE3OSwicyI6WzM0MiwxMDQsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwieSI6
+WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19
+LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjow
+LCJrIjpbNzAsNzBdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiT3JiIHBhdGgiLCJtbiI6
+IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6
+eyJhIjowLCJrIjpbMC45NCwwLjk3LDAuOTgsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEs
+ImJtIjowLCJubSI6Ik9yYiBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIs
+ImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwi
+ayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJu
+bSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAs
+ImluZCI6OCwidHkiOjQsIm5tIjoiT3JiIGhpZ2hsaWdodCIsInNyIjoxLCJrcyI6eyJvIjp7ImEi
+OjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzMzMCw4OCwwXX0s
+ImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNr
+Ijp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5
+IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlsxOSwxMl19LCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwibm0iOiJIaWdobGlnaHQgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNl
+IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlsxLDEsMSwwLjldfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJIaWdobGlnaHQgZmlsbCIsIm1uIjoi
+QURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAs
+ImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6
+MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjksInR5Ijo0LCJubSI6IkJvZHkgc2lk
+ZSBsZWZ0Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjow
+fSwicCI6eyJhIjowLCJrIjpbMjIyLDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMi
+OnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsi
+Ols3NiwyNDVdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJubSI6
+IlNpZGUgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7
+InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdy
+YXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJh
+IjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJt
+IjowfSx7ImRkZCI6MCwiaW5kIjoxMCwidHkiOjQsIm5tIjoiQm9keSBzaWRlIHJpZ2h0Iiwic3Ii
+OjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjow
+LCJrIjpbMzc4LDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6
+WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFv
+IjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls3NiwyNDVdfSwi
+cCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJubSI6IlNpZGUgcGF0aCIs
+Im1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJj
+Ijp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjox
+LCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxs
+IiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjow
+LCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0s
+Im5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6
+MCwiaW5kIjoxMSwidHkiOjQsIm5tIjoiTWFpbiBib2R5Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6
+MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjoxLCJrIjpbeyJ0IjowLCJzIjpb
+MzAwLDM0MiwwXSwiZSI6WzMwMCwzNDksMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6
+eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjQ1LCJzIjpbMzAwLDM0OSwwXSwiZSI6WzMwMCwz
+NDIsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19
+fSx7InQiOjkwLCJzIjpbMzAwLDM0MiwwXSwiZSI6WzMwMCwzNDksMF0sImkiOnsieCI6WzAuNjY3
+XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjEzNSwicyI6WzMwMCwz
+NDksMF0sImUiOlszMDAsMzQyLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6
+WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxNzksInMiOlszMDAsMzQyLDBdLCJlIjpudWxsLCJpIjp7
+IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX1dfSwiYSI6eyJh
+IjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6
+MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIs
+ImQiOjEsInMiOnsiYSI6MCwiayI6WzIyNCwzMDBdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5t
+IjoiQm9keSBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFs
+c2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuOTQsMC45NiwwLjk3LDFdfSwibyI6eyJh
+IjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJCb2R5IGZpbGwiLCJtbiI6IkFEQkUgVmVj
+dG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsi
+OlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwi
+ciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3Qi
+OjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMiwidHkiOjQsIm5tIjoiQmx1c2giLCJzciI6MSwi
+a3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsi
+OlsyNTgsMzU1LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAs
+InNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzMyLDE3XX0sInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJubSI6IkJsdXNoIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBl
+IC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC45OCww
+LjU1LDAuNTksMC40Ml19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkJs
+dXNoIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7
+InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMi
+OnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjox
+MDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3Jt
+In1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMywidHki
+OjQsIm5tIjoiQmx1c2giLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEi
+OjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlszNDIsMzU1LDBdfSwiYSI6eyJhIjowLCJrIjpbMCww
+LDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNh
+Ijp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsi
+YSI6MCwiayI6WzMyLDE3XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkJsdXNoIHBhdGgi
+LCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZs
+IiwiYyI6eyJhIjowLCJrIjpbMC45OCwwLjU1LDAuNTksMC40Ml19LCJvIjp7ImEiOjAsImsiOjEw
+MH0sInIiOjEsImJtIjowLCJubSI6IkJsdXNoIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBo
+aWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwi
+YSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjow
+LCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6
+MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjow
+fSx7ImRkZCI6MCwiaW5kIjoxOSwidHkiOjQsIm5tIjoiQm9keSBzaGVlbiIsInNyIjoxLCJrcyI6
+eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6OH0sInAiOnsiYSI6MCwiayI6WzIz
+NSwzMTAsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAw
+LDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hh
+cGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbNTIsMTcwXX0sInAiOnsiYSI6
+MCwiayI6WzAsMF19LCJubSI6IlNoZWVuIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0g
+RWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMSwxLDEsMC4y
+NV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IlNoZWVuIGZpbGwiLCJt
+biI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJw
+Ijp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6
+WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJh
+IjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwi
+b3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoyMCwidHkiOjQsIm5tIjoiR3Jv
+dW5kIHNoYWRvdyIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwi
+ayI6MH0sInAiOnsiYSI6MCwiayI6WzMwMCw1MjYsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19
+LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjow
+LCJrIjpbMTkwLDI0XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IlNoYWRvdyBwYXRoIiwi
+bW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIs
+ImMiOnsiYSI6MCwiayI6WzAuMDIsMC4wNCwwLjA1LDAuMThdfSwibyI6eyJhIjowLCJrIjoxMDB9
+LCJyIjoxLCJibSI6MCwibm0iOiJTaGFkb3cgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3JhcGhp
+YyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJh
+Ijp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAs
+ImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjow
+LCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9
+LHsiZGRkIjowLCJpbmQiOjIxLCJ0eSI6NCwibm0iOiJTbGVlcCBleWUiLCJzciI6MSwia3MiOnsi
+byI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlsyNzYs
+MjkyLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwx
+MDBdfX0sImFvIjowLCJzaGFwZXMiOlt7InR5Ijoic2giLCJrcyI6eyJhIjowLCJrIjp7ImkiOltb
+MCwwXSxbMCwwXSxbMCwwXV0sIm8iOltbMCwwXSxbMCwwXSxbMCwwXV0sInYiOltbLTEyLDBdLFsw
+LDZdLFsxMiwwXV0sImMiOmZhbHNlfX0sIm5tIjoiQ2xvc2VkIGV5ZSBwYXRoIiwibW4iOiJBREJF
+IFZlY3RvciBTaGFwZSAtIEdyb3VwIiwiaGQiOmZhbHNlfSx7InR5Ijoic3QiLCJjIjp7ImEiOjAs
+ImsiOlswLjEyLDAuMTUsMC4xNywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwidyI6eyJhIjowLCJr
+Ijo2fSwibGMiOjIsImxqIjoyLCJtbCI6NCwiYm0iOjAsIm5tIjoiQ2xvc2VkIGV5ZSBzdHJva2Ui
+LCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBTdHJva2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0
+ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjow
+LCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNr
+Ijp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlw
+IjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjIyLCJ0eSI6NCwibm0i
+OiJTbGVlcCBleWUiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAs
+ImsiOjB9LCJwIjp7ImEiOjAsImsiOlszMjQsMjkyLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBd
+fSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfX0sImFvIjowLCJzaGFwZXMiOlt7InR5Ijoi
+c2giLCJrcyI6eyJhIjowLCJrIjp7ImkiOltbMCwwXSxbMCwwXSxbMCwwXV0sIm8iOltbMCwwXSxb
+MCwwXSxbMCwwXV0sInYiOltbLTEyLDBdLFswLDZdLFsxMiwwXV0sImMiOmZhbHNlfX0sIm5tIjoi
+Q2xvc2VkIGV5ZSBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEdyb3VwIiwiaGQiOmZh
+bHNlfSx7InR5Ijoic3QiLCJjIjp7ImEiOjAsImsiOlswLjEyLDAuMTUsMC4xNywxXX0sIm8iOnsi
+YSI6MCwiayI6MTAwfSwidyI6eyJhIjowLCJrIjo2fSwibGMiOjIsImxqIjoyLCJtbCI6NCwiYm0i
+OjAsIm5tIjoiQ2xvc2VkIGV5ZSBzdHJva2UiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBT
+dHJva2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7
+ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsi
+OjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJr
+IjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsi
+ZGRkIjowLCJpbmQiOjIzLCJ0eSI6NCwibm0iOiJTbGVlcCBtb3V0aCIsInNyIjoxLCJrcyI6eyJv
+Ijp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzMwMCwz
+MzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEw
+MF19fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzE2
+LDEzXX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6Ik1vdXRoIHBhdGgiLCJtbiI6IkFEQkUg
+VmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjow
+LCJrIjpbMC4xNSwwLjE3LDAuMTksMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjow
+LCJubSI6Ik1vdXRoIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQi
+OmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpb
+MCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJh
+IjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoi
+VHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfV0sIm1hcmtlcnMiOltd
+fQ==
+EOF_BUDART_9X4
+
+base64 -D > "$ART_DIR/bud_thinking.json" << 'EOF_BUDART_9X4'
+eyJ2IjoiNS43LjQiLCJmciI6MzAsImlwIjowLCJvcCI6MTgwLCJ3Ijo2MDAsImgiOjYwMCwibm0i
+OiJCVUQgdGhpbmtpbmciLCJkZGQiOjAsImFzc2V0cyI6W10sImxheWVycyI6W3siZGRkIjowLCJp
+bmQiOjEsInR5Ijo0LCJubSI6IkZvb3QiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9
+LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlsyNTUsNDkzLDBd
+LCJlIjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMz
+M10sInkiOlswXX19LHsidCI6NDUsInMiOlsyNTUsNDg5LDBdLCJlIjpbMjU1LDQ5MywwXSwiaSI6
+eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAs
+InMiOlsyNTUsNDkzLDBdLCJlIjpbMjU1LDQ4OSwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19
+LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMjU1LDQ4OSwwXSwiZSI6
+WzI1NSw0OTMsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5
+IjpbMF19fSx7InQiOjE3OSwicyI6WzI1NSw0OTMsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3
+XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlsw
+LDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6InJjIiwiZCI6MSwicyI6
+eyJhIjowLCJrIjpbNDYsNDJdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6
+MTl9LCJubSI6IkZvb3QgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQi
+OmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjgzLDAuODcsMC44OSwxXX0sIm8i
+OnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiRm9vdCBmaWxsIiwibW4iOiJBREJF
+IFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjow
+LCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAw
+XX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6
+MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAs
+InN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6MiwidHkiOjQsIm5tIjoiRm9vdCIsInNyIjox
+LCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwi
+ayI6W3sidCI6MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBdLCJpIjp7IngiOlswLjY2
+N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzM0NSw0
+ODksMF0sImUiOlszNDUsNDkzLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6
+WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo5MCwicyI6WzM0NSw0OTMsMF0sImUiOlszNDUsNDg5LDBd
+LCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0
+IjoxMzUsInMiOlszNDUsNDg5LDBdLCJlIjpbMzQ1LDQ5MywwXSwiaSI6eyJ4IjpbMC42NjddLCJ5
+IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMzQ1LDQ5Myww
+XSwiZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInki
+OlswXX19XX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAs
+MTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFw
+ZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls0Niw0Ml19LCJwIjp7ImEiOjAs
+ImsiOlswLDBdfSwiciI6eyJhIjowLCJrIjoxOX0sIm5tIjoiRm9vdCBwYXRoIiwibW4iOiJBREJF
+IFZlY3RvciBTaGFwZSAtIFJlY3QiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwi
+ayI6WzAuODMsMC44NywwLjg5LDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwi
+bm0iOiJGb290IGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZh
+bHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCww
+XX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjow
+LCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJh
+bnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoz
+LCJ0eSI6NCwibm0iOiJMZWZ0IGFybSIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0s
+InIiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6WzI4XSwiZSI6WzIyXSwiaSI6eyJ4IjpbMC42Njdd
+LCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6NDUsInMiOlsyMl0sImUi
+OlsyOF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19
+fSx7InQiOjkwLCJzIjpbMjhdLCJlIjpbMjJdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8i
+OnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyMl0sImUiOlsyOF0sImkiOnsi
+eCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwi
+cyI6WzI4XSwiZSI6bnVsbCwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMz
+M10sInkiOlswXX19XX0sInAiOnsiYSI6MCwiayI6WzE4OCwzNTUsMF19LCJhIjp7ImEiOjAsImsi
+OlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjow
+fSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwi
+cyI6eyJhIjowLCJrIjpbNTIsMTI1XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkxlZnQg
+YXJtIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0s
+eyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC44NywwLjkxLDAuOTMsMV19LCJvIjp7ImEiOjAs
+ImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkxlZnQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVj
+dG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsi
+OlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwi
+ciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwi
+c2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3Qi
+OjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjo0LCJ0eSI6NCwibm0iOiJSaWdodCBhcm0iLCJzciI6
+MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlst
+MjhdLCJlIjpbLTQ4XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19LHsidCI6NDUsInMiOlstNDhdLCJlIjpbLTI4XSwiaSI6eyJ4IjpbMC42NjddLCJ5
+IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMiOlstMjhdLCJlIjpb
+LTQ4XSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19
+LHsidCI6MTM1LCJzIjpbLTQ4XSwiZSI6Wy0yOF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwi
+byI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjE3OSwicyI6Wy0yOF0sImUiOm51bGwsImki
+OnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJwIjp7
+ImEiOjAsImsiOls0MTIsMzUwLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjow
+LCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9
+fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzUyLDEy
+NV19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJSaWdodCBhcm0gcGF0aCIsIm1uIjoiQURC
+RSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEi
+OjAsImsiOlswLjg3LDAuOTEsMC45MywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0i
+OjAsIm5tIjoiUmlnaHQgYXJtIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxs
+IiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjow
+LCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0s
+Im5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6
+MCwiaW5kIjo1LCJ0eSI6NCwibm0iOiJBbnRlbm5hIG9yYiIsInNyIjoxLCJrcyI6eyJvIjp7ImEi
+OjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MSwiayI6W3sidCI6MCwicyI6
+WzI1OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8i
+OnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0Ijo0NSwicyI6WzI1OCwxMDAsMF0sImUiOlsyNTgs
+MTA0LDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBd
+fX0seyJ0Ijo5MCwicyI6WzI1OCwxMDQsMF0sImUiOlsyNTgsMTAwLDBdLCJpIjp7IngiOlswLjY2
+N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxMzUsInMiOlsyNTgs
+MTAwLDBdLCJlIjpbMjU4LDEwNCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7Ingi
+OlswLjMzM10sInkiOlswXX19LHsidCI6MTc5LCJzIjpbMjU4LDEwNCwwXSwiZSI6bnVsbCwiaSI6
+eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19XX0sImEiOnsi
+YSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEi
+OjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwi
+LCJkIjoxLCJzIjp7ImEiOjAsImsiOls3MCw3MF19LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0i
+OiJPcmIgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNl
+fSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjk0LDAuOTcsMC45OCwxXX0sIm8iOnsiYSI6
+MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiT3JiIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9y
+IEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlsw
+LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6
+eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAs
+ImJtIjowfSx7ImRkZCI6MCwiaW5kIjo2LCJ0eSI6NCwibm0iOiJPcmIgaGlnaGxpZ2h0Iiwic3Ii
+OjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjow
+LCJrIjpbMjQ2LDg4LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpb
+MTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8i
+OjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzE5LDEyXX0sInAi
+OnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkhpZ2hsaWdodCBwYXRoIiwibW4iOiJBREJFIFZlY3Rv
+ciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6
+WzEsMSwxLDAuOV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkhpZ2hs
+aWdodCBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0s
+eyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJz
+Ijp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6
+MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9y
+bSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6NywidHki
+OjQsIm5tIjoiQW50ZW5uYSBvcmIiLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJy
+Ijp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjEsImsiOlt7InQiOjAsInMiOlszNDIsMTA0LDBdLCJl
+IjpbMzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10s
+InkiOlswXX19LHsidCI6NDUsInMiOlszNDIsMTAwLDBdLCJlIjpbMzQyLDEwNCwwXSwiaSI6eyJ4
+IjpbMC42NjddLCJ5IjpbMV19LCJvIjp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6OTAsInMi
+OlszNDIsMTA0LDBdLCJlIjpbMzQyLDEwMCwwXSwiaSI6eyJ4IjpbMC42NjddLCJ5IjpbMV19LCJv
+Ijp7IngiOlswLjMzM10sInkiOlswXX19LHsidCI6MTM1LCJzIjpbMzQyLDEwMCwwXSwiZSI6WzM0
+MiwxMDQsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5Ijpb
+MF19fSx7InQiOjE3OSwicyI6WzM0MiwxMDQsMF0sImUiOm51bGwsImkiOnsieCI6WzAuNjY3XSwi
+eSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fV19LCJhIjp7ImEiOjAsImsiOlswLDAs
+MF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJh
+IjowLCJrIjpbNzAsNzBdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiT3JiIHBhdGgiLCJt
+biI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwi
+YyI6eyJhIjowLCJrIjpbMC45NCwwLjk3LDAuOTgsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIi
+OjEsImJtIjowLCJubSI6Ik9yYiBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmls
+bCIsImhkIjpmYWxzZX0seyJ0eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6
+MCwiayI6WzAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0s
+Im8iOnsiYSI6MCwiayI6MTAwfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9
+LCJubSI6IlRyYW5zZm9ybSJ9XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQi
+OjAsImluZCI6OCwidHkiOjQsIm5tIjoiT3JiIGhpZ2hsaWdodCIsInNyIjoxLCJrcyI6eyJvIjp7
+ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzMzMCw4OCww
+XX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0s
+InNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7
+InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAsImsiOlsxOSwxMl19LCJwIjp7ImEiOjAsImsiOlsw
+LDBdfSwibm0iOiJIaWdobGlnaHQgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxp
+cHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlsxLDEsMSwwLjldfSwi
+byI6eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJIaWdobGlnaHQgZmlsbCIsIm1u
+IjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAi
+OnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpb
+MTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEi
+OjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJv
+cCI6MTgwLCJzdCI6MCwiYm0iOjB9LHsiZGRkIjowLCJpbmQiOjksInR5Ijo0LCJubSI6IkJvZHkg
+c2lkZSBsZWZ0Iiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJr
+IjowfSwicCI6eyJhIjowLCJrIjpbMjIyLDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0s
+InMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJh
+IjowLCJrIjowfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAs
+ImsiOls3NiwyNDVdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJu
+bSI6IlNpZGUgcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNl
+fSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjow
+LCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9y
+IEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlsw
+LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6
+eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAs
+ImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMCwidHkiOjQsIm5tIjoiQm9keSBzaWRlIHJpZ2h0Iiwi
+c3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJh
+IjowLCJrIjpbMzc4LDMwMiwwXX0sImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwi
+ayI6WzEwMCwxMDAsMTAwXX0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfX0s
+ImFvIjowLCJzaGFwZXMiOlt7InR5IjoicmMiLCJkIjoxLCJzIjp7ImEiOjAsImsiOls3NiwyNDVd
+fSwicCI6eyJhIjowLCJrIjpbMCwwXX0sInIiOnsiYSI6MCwiayI6MzZ9LCJubSI6IlNpZGUgcGF0
+aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBSZWN0IiwiaGQiOmZhbHNlfSx7InR5IjoiZmwi
+LCJjIjp7ImEiOjAsImsiOlswLjg2LDAuOSwwLjkyLDFdfSwibyI6eyJhIjowLCJrIjoxMDB9LCJy
+IjoxLCJibSI6MCwibm0iOiJTaWRlIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBG
+aWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJh
+IjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjow
+fSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6
+MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRk
+ZCI6MCwiaW5kIjoxMSwidHkiOjQsIm5tIjoiTWFpbiBib2R5Iiwic3IiOjEsImtzIjp7Im8iOnsi
+YSI6MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjoxLCJrIjpbeyJ0IjowLCJz
+IjpbMzAwLDM0MiwwXSwiZSI6WzMwMCwzMzYsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwi
+byI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjQ1LCJzIjpbMzAwLDMzNiwwXSwiZSI6WzMw
+MCwzNDIsMF0sImkiOnsieCI6WzAuNjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5Ijpb
+MF19fSx7InQiOjkwLCJzIjpbMzAwLDM0MiwwXSwiZSI6WzMwMCwzMzYsMF0sImkiOnsieCI6WzAu
+NjY3XSwieSI6WzFdfSwibyI6eyJ4IjpbMC4zMzNdLCJ5IjpbMF19fSx7InQiOjEzNSwicyI6WzMw
+MCwzMzYsMF0sImUiOlszMDAsMzQyLDBdLCJpIjp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsi
+eCI6WzAuMzMzXSwieSI6WzBdfX0seyJ0IjoxNzksInMiOlszMDAsMzQyLDBdLCJlIjpudWxsLCJp
+Ijp7IngiOlswLjY2N10sInkiOlsxXX0sIm8iOnsieCI6WzAuMzMzXSwieSI6WzBdfX1dfSwiYSI6
+eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsi
+YSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJl
+bCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzIyNCwzMDBdfSwicCI6eyJhIjowLCJrIjpbMCwwXX0s
+Im5tIjoiQm9keSBwYXRoIiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6
+ZmFsc2V9LHsidHkiOiJmbCIsImMiOnsiYSI6MCwiayI6WzAuOTQsMC45NiwwLjk3LDFdfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJyIjoxLCJibSI6MCwibm0iOiJCb2R5IGZpbGwiLCJtbiI6IkFEQkUg
+VmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAs
+ImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBd
+fSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjow
+fSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwi
+c3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMiwidHkiOjQsIm5tIjoiQmx1c2giLCJzciI6
+MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAs
+ImsiOlsyNTgsMzU1LDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpb
+MTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9fSwiYW8i
+OjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMiOnsiYSI6MCwiayI6WzMyLDE3XX0sInAi
+OnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkJsdXNoIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNo
+YXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC45
+OCwwLjU1LDAuNTksMC40Ml19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6
+IkJsdXNoIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNl
+fSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0s
+InMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJr
+IjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNm
+b3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoxMywi
+dHkiOjQsIm5tIjoiQmx1c2giLCJzciI6MSwia3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7
+ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsiOlszNDIsMzU1LDBdfSwiYSI6eyJhIjowLCJrIjpb
+MCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMCwxMDBdfSwic2siOnsiYSI6MCwiayI6MH0s
+InNhIjp7ImEiOjAsImsiOjB9fSwiYW8iOjAsInNoYXBlcyI6W3sidHkiOiJlbCIsImQiOjEsInMi
+OnsiYSI6MCwiayI6WzMyLDE3XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IkJsdXNoIHBh
+dGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6
+ImZsIiwiYyI6eyJhIjowLCJrIjpbMC45OCwwLjU1LDAuNTksMC40Ml19LCJvIjp7ImEiOjAsImsi
+OjEwMH0sInIiOjEsImJtIjowLCJubSI6IkJsdXNoIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdy
+YXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBd
+fSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJh
+IjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsi
+YSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJt
+IjowfSx7ImRkZCI6MCwiaW5kIjoxOSwidHkiOjQsIm5tIjoiQm9keSBzaGVlbiIsInNyIjoxLCJr
+cyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6MCwiayI6OH0sInAiOnsiYSI6MCwiayI6
+WzIzNSwzMTAsMF19LCJhIjp7ImEiOjAsImsiOlswLDAsMF19LCJzIjp7ImEiOjAsImsiOlsxMDAs
+MTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH19LCJhbyI6MCwi
+c2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbNTIsMTcwXX0sInAiOnsi
+YSI6MCwiayI6WzAsMF19LCJubSI6IlNoZWVuIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNoYXBl
+IC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMSwxLDEs
+MC4yNV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IlNoZWVuIGZpbGwi
+LCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwiaGQiOmZhbHNlfSx7InR5IjoidHIi
+LCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwXX0sInMiOnsiYSI6MCwi
+ayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6eyJhIjowLCJrIjoxMDB9LCJzayI6
+eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5tIjoiVHJhbnNmb3JtIn1dLCJpcCI6
+MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwiaW5kIjoyMCwidHkiOjQsIm5tIjoi
+R3JvdW5kIHNoYWRvdyIsInNyIjoxLCJrcyI6eyJvIjp7ImEiOjAsImsiOjEwMH0sInIiOnsiYSI6
+MCwiayI6MH0sInAiOnsiYSI6MCwiayI6WzMwMCw1MjYsMF19LCJhIjp7ImEiOjAsImsiOlswLDAs
+MF19LCJzIjp7ImEiOjAsImsiOlsxMDAsMTAwLDEwMF19LCJzayI6eyJhIjowLCJrIjowfSwic2Ei
+OnsiYSI6MCwiayI6MH19LCJhbyI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJh
+IjowLCJrIjpbMTkwLDI0XX0sInAiOnsiYSI6MCwiayI6WzAsMF19LCJubSI6IlNoYWRvdyBwYXRo
+IiwibW4iOiJBREJFIFZlY3RvciBTaGFwZSAtIEVsbGlwc2UiLCJoZCI6ZmFsc2V9LHsidHkiOiJm
+bCIsImMiOnsiYSI6MCwiayI6WzAuMDIsMC4wNCwwLjA1LDAuMThdfSwibyI6eyJhIjowLCJrIjox
+MDB9LCJyIjoxLCJibSI6MCwibm0iOiJTaGFkb3cgZmlsbCIsIm1uIjoiQURCRSBWZWN0b3IgR3Jh
+cGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIsInAiOnsiYSI6MCwiayI6WzAsMF19
+LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJrIjpbMTAwLDEwMF19LCJyIjp7ImEi
+OjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7ImEiOjAsImsiOjB9LCJzYSI6eyJh
+IjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjowLCJvcCI6MTgwLCJzdCI6MCwiYm0i
+OjB9LHsiZGRkIjowLCJpbmQiOjIxLCJ0eSI6NCwibm0iOiJUaGlua2luZyBleWUiLCJzciI6MSwi
+a3MiOnsibyI6eyJhIjowLCJrIjoxMDB9LCJyIjp7ImEiOjAsImsiOjB9LCJwIjp7ImEiOjAsImsi
+OlsyNzYsMjkxLDBdfSwiYSI6eyJhIjowLCJrIjpbMCwwLDBdfSwicyI6eyJhIjowLCJrIjpbMTAw
+LDEwMCwxMDBdfX0sImFvIjowLCJzaGFwZXMiOlt7InR5IjoiZWwiLCJkIjoxLCJzIjp7ImEiOjAs
+ImsiOlsxMywyM119LCJwIjp7ImEiOjAsImsiOlswLDBdfSwibm0iOiJFeWUgcGF0aCIsIm1uIjoi
+QURCRSBWZWN0b3IgU2hhcGUgLSBFbGxpcHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7
+ImEiOjAsImsiOlswLjEyLDAuMTUsMC4xNywxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwi
+Ym0iOjAsIm5tIjoiRXllIGZpbGwiLCJtbiI6IkFEQkUgVmVjdG9yIEdyYXBoaWMgLSBGaWxsIiwi
+aGQiOmZhbHNlfSx7InR5IjoidHIiLCJwIjp7ImEiOjAsImsiOlswLDBdfSwiYSI6eyJhIjowLCJr
+IjpbMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDBdfSwiciI6eyJhIjowLCJrIjowfSwibyI6
+eyJhIjowLCJrIjoxMDB9LCJzayI6eyJhIjowLCJrIjowfSwic2EiOnsiYSI6MCwiayI6MH0sIm5t
+IjoiVHJhbnNmb3JtIn1dLCJpcCI6MCwib3AiOjE4MCwic3QiOjAsImJtIjowfSx7ImRkZCI6MCwi
+aW5kIjoyMiwidHkiOjQsIm5tIjoiVGhpbmtpbmcgZXllIiwic3IiOjEsImtzIjp7Im8iOnsiYSI6
+MCwiayI6MTAwfSwiciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJrIjpbMzI0LDI5MSwwXX0s
+ImEiOnsiYSI6MCwiayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX19LCJh
+byI6MCwic2hhcGVzIjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbMTMsMjNdfSwi
+cCI6eyJhIjowLCJrIjpbMCwwXX0sIm5tIjoiRXllIHBhdGgiLCJtbiI6IkFEQkUgVmVjdG9yIFNo
+YXBlIC0gRWxsaXBzZSIsImhkIjpmYWxzZX0seyJ0eSI6ImZsIiwiYyI6eyJhIjowLCJrIjpbMC4x
+MiwwLjE1LDAuMTcsMV19LCJvIjp7ImEiOjAsImsiOjEwMH0sInIiOjEsImJtIjowLCJubSI6IkV5
+ZSBmaWxsIiwibW4iOiJBREJFIFZlY3RvciBHcmFwaGljIC0gRmlsbCIsImhkIjpmYWxzZX0seyJ0
+eSI6InRyIiwicCI6eyJhIjowLCJrIjpbMCwwXX0sImEiOnsiYSI6MCwiayI6WzAsMF19LCJzIjp7
+ImEiOjAsImsiOlsxMDAsMTAwXX0sInIiOnsiYSI6MCwiayI6MH0sIm8iOnsiYSI6MCwiayI6MTAw
+fSwic2siOnsiYSI6MCwiayI6MH0sInNhIjp7ImEiOjAsImsiOjB9LCJubSI6IlRyYW5zZm9ybSJ9
+XSwiaXAiOjAsIm9wIjoxODAsInN0IjowLCJibSI6MH0seyJkZGQiOjAsImluZCI6MjMsInR5Ijo0
+LCJubSI6IlRoaW5raW5nIG1vdXRoIiwic3IiOjEsImtzIjp7Im8iOnsiYSI6MCwiayI6MTAwfSwi
+ciI6eyJhIjowLCJrIjowfSwicCI6eyJhIjowLCJrIjpbMzAzLDMzMSwwXX0sImEiOnsiYSI6MCwi
+ayI6WzAsMCwwXX0sInMiOnsiYSI6MCwiayI6WzEwMCwxMDAsMTAwXX19LCJhbyI6MCwic2hhcGVz
+IjpbeyJ0eSI6ImVsIiwiZCI6MSwicyI6eyJhIjowLCJrIjpbMTcsMTddfSwicCI6eyJhIjowLCJr
+IjpbMCwwXX0sIm5tIjoiTW91dGggcGF0aCIsIm1uIjoiQURCRSBWZWN0b3IgU2hhcGUgLSBFbGxp
+cHNlIiwiaGQiOmZhbHNlfSx7InR5IjoiZmwiLCJjIjp7ImEiOjAsImsiOlswLjE1LDAuMTcsMC4x
+OSwxXX0sIm8iOnsiYSI6MCwiayI6MTAwfSwiciI6MSwiYm0iOjAsIm5tIjoiTW91dGggZmlsbCIs
+Im1uIjoiQURCRSBWZWN0b3IgR3JhcGhpYyAtIEZpbGwiLCJoZCI6ZmFsc2V9LHsidHkiOiJ0ciIs
+InAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJr
+IjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7
+ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjow
+LCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9XSwibWFya2VycyI6W119
 EOF_BUDART_9X4
 
 chmod +x "$SUPPORT_DIR/build.sh"
