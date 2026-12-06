@@ -621,18 +621,45 @@ func drawString(_ s: String, in r: NSRect, size: CGFloat, weight: NSFont.Weight,
     (s as NSString).draw(in: r, withAttributes: [.font: font, .foregroundColor: color, .paragraphStyle: p])
 }
 
-func notchShape(_ r: NSRect, radius: CGFloat) -> NSBezierPath {
+func notchShape(_ r: NSRect, radius: CGFloat, ear: CGFloat = 0) -> NSBezierPath {
+    // Avec `ear` > 0, la forme de Coucou : le bord haut occupe toute la
+    // largeur, et deux « oreilles » concaves raccordent le corps (inséré
+    // de `ear` de chaque côté) au bord de l'écran, comme le vrai notch.
+    let body = ear > 0 ? r.insetBy(dx: ear, dy: 0) : r
+    let rad = max(0, min(radius, body.width / 2, body.height - ear))
     let p = NSBezierPath()
     p.move(to: NSPoint(x: r.minX, y: r.maxY))
     p.line(to: NSPoint(x: r.maxX, y: r.maxY))
-    p.line(to: NSPoint(x: r.maxX, y: r.minY + radius))
-    p.appendArc(withCenter: NSPoint(x: r.maxX - radius, y: r.minY + radius),
-                radius: radius, startAngle: 0, endAngle: 270, clockwise: true)
-    p.line(to: NSPoint(x: r.minX + radius, y: r.minY))
-    p.appendArc(withCenter: NSPoint(x: r.minX + radius, y: r.minY + radius),
-                radius: radius, startAngle: 270, endAngle: 180, clockwise: true)
+    if ear > 0 {
+        let k: CGFloat = 0.5523
+        p.curve(to: NSPoint(x: body.maxX, y: r.maxY - ear),
+                controlPoint1: NSPoint(x: r.maxX - ear * k, y: r.maxY),
+                controlPoint2: NSPoint(x: body.maxX, y: r.maxY - ear * (1 - k)))
+    }
+    p.line(to: NSPoint(x: body.maxX, y: body.minY + rad))
+    p.appendArc(withCenter: NSPoint(x: body.maxX - rad, y: body.minY + rad),
+                radius: rad, startAngle: 0, endAngle: 270, clockwise: true)
+    p.line(to: NSPoint(x: body.minX + rad, y: body.minY))
+    p.appendArc(withCenter: NSPoint(x: body.minX + rad, y: body.minY + rad),
+                radius: rad, startAngle: 270, endAngle: 180, clockwise: true)
+    if ear > 0 {
+        let k: CGFloat = 0.5523
+        p.line(to: NSPoint(x: body.minX, y: r.maxY - ear))
+        p.curve(to: NSPoint(x: r.minX, y: r.maxY),
+                controlPoint1: NSPoint(x: body.minX, y: r.maxY - ear * (1 - k)),
+                controlPoint2: NSPoint(x: r.minX + ear * k, y: r.maxY))
+    }
     p.close()
     return p
+}
+
+/// Dessine avec le thème sombre, quel que soit le réglage : l'île du
+/// notch est toujours noire, comme la caméra qu'elle prolonge.
+func withDarkTheme(_ body: () -> Void) {
+    let saved = TH
+    TH.dark = true
+    body()
+    TH = saved
 }
 
 func capsule(_ r: NSRect) -> NSBezierPath {
@@ -692,7 +719,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.39"
+let budVersion = "26.40"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult

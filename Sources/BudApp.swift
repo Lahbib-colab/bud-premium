@@ -9,6 +9,12 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var host: DropHost!
     private var backdrop: Backdrop!
     private var chrome: NotchChrome!
+    /// Les onglets de l'aperçu : Aperçu, Agents, Chat.
+    private var notchHub: NotchHub!
+    private var hubPage: NotchHub.Page = .overview
+    /// Les oreilles concaves de l'île, de chaque côté.
+    private let ear: CGFloat = 10
+    private var runningIDs: [String] = []
     private var content: NSView!
     private var approvalBar: NSView!
     private var approveBtn: GlassButton!
@@ -17,7 +23,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var notchState: NotchState = .collapsed
 
     private let sizeCollapsed = NSSize(width: 214, height: 36)
-    private let sizeGlance    = NSSize(width: 470, height: 160)
+    /// L'aperçu a trois pages, chacune à sa taille (comme les vues de Coucou).
+    private var sizeGlance: NSSize {
+        switch hubPage {
+        case .overview: return NSSize(width: 600, height: 160 + NotchHub.headerH)
+        case .agents:   return NSSize(width: 600, height: 236)
+        case .chat:     return NSSize(width: 600, height: 330)
+        }
+    }
     private let sizeApproval  = NSSize(width: 600, height: 210)
     private let sizeOpen      = NSSize(width: 880, height: 610)
     private let sidebarW: CGFloat = 196
@@ -336,6 +349,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             notchH = 0
         }
         chrome?.notchGap = notchGap
+        notchHub?.notchGap = notchGap
     }
 
     private var collapsedSize: NSSize {
@@ -358,8 +372,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private func frameFor(_ s: NotchState) -> NSRect {
         let sf = islandScreen().frame
         let size = sizeFor(s)
-        return NSRect(x: (sf.midX - size.width / 2).rounded(),
-                      y: sf.maxY - size.height, width: size.width, height: size.height)
+        let w = size.width + 2 * ear
+        return NSRect(x: (sf.midX - w / 2).rounded(),
+                      y: sf.maxY - size.height, width: w, height: size.height)
     }
 
     private func buildWindow() {
@@ -403,6 +418,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         backdrop.blendingMode = .behindWindow
         backdrop.material = .hudWindow
         backdrop.state = .active
+        backdrop.ear = ear
         host.addSubview(backdrop)
 
         chrome = NotchChrome(frame: NSRect(origin: .zero, size: sizeCollapsed))
@@ -412,12 +428,45 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         chrome.onChipClick = { [weak self] i in self?.openChip(i) }
         chrome.onPlayer = { [weak self] a in self?.playerAction(a) }
         chrome.notchGap = notchGap
+        chrome.ear = ear
         host.addSubview(chrome)
+
+        notchHub = NotchHub(frame: NSRect(x: ear, y: 0, width: sizeGlance.width, height: sizeGlance.height))
+        notchHub.autoresizingMask = [.width, .height]
+        notchHub.isHidden = true
+        notchHub.notchGap = notchGap
+        notchHub.onPage = { [weak self] p in self?.setHubPage(p) }
+        notchHub.onActivity = { [weak self] in self?.hubActivity() }
+        notchHub.onExpand = { [weak self] p in
+            guard let s = self else { return }
+            s.openPanel()
+            switch p {
+            case .overview: break
+            case .agents: s.selectTab(s.tabFlow)
+            case .chat: s.selectTab(s.tabChat)
+            }
+        }
+        notchHub.onSend = { [weak self] t in
+            self?.hubActivity()
+            self?.chatPanel.send(t)
+        }
+        notchHub.onEscape = { [weak self] in self?.setState(.collapsed) }
+        notchHub.onRequest = { [weak self] r in
+            guard let s = self else { return }
+            s.setState(.collapsed, animated: false)
+            s.showApproval(r)
+        }
+        notchHub.onReview = { [weak self] _ in
+            guard let s = self else { return }
+            s.openPanel()
+            s.selectTab(s.tabAgents)
+        }
+        host.addSubview(notchHub)
 
         buildApprovalBar()
         host.addSubview(approvalBar)
 
-        content = NSView(frame: NSRect(origin: .zero, size: sizeOpen))
+        content = NSView(frame: NSRect(x: ear, y: 0, width: sizeOpen.width, height: sizeOpen.height))
         content.isHidden = true
         host.addSubview(content)
         buildContent()
@@ -426,7 +475,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// Boutons réels de la carte d'approbation affichée dans le notch.
     private func buildApprovalBar() {
         let W = sizeApproval.width, H = sizeApproval.height
-        approvalBar = NSView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        approvalBar = NSView(frame: NSRect(x: ear, y: 0, width: W, height: H))
         approvalBar.isHidden = true
 
         let left: CGFloat = 98
@@ -448,7 +497,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             s.openPanel()
             s.selectTab(s.firingReminder != nil ? s.tabReminders : s.tabAgents)
         }
-        [approveBtn, rejectBtn, detailBtn].forEach { approvalBar.addSubview($0) }
+        [approveBtn, rejectBtn, detailBtn].forEach { $0.forceDark = true; approvalBar.addSubview($0) }
     }
 
     private func answerFront(_ reply: String) {
@@ -2246,7 +2295,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
         switch c.target {
         case "storage":   openPanel(); selectTab(tabStorage)
-        case "agents":    openPanel(); selectTab(tabAgents)
+        case "agents":    setHubPage(.agents)
         case "mail":      openPanel(); selectTab(tabMail)
         case "reminders": openPanel(); selectTab(tabReminders)
         case "music":
@@ -2412,14 +2461,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             return [u]
         }
         dropTargets.defaultAction = DropAction(rawValue: state.dropAction) ?? .sort
-        dropTargets.frame = host.bounds
+        dropTargets.frame = host.bounds.insetBy(dx: ear, dy: 0)
         dropTargets.isHidden = false
         host.addSubview(dropTargets, positioned: .above, relativeTo: nil)
     }
 
     private func dragMove(_ p: NSPoint) {
         guard !dropTargets.isHidden else { return }
-        dropTargets.frame = host.bounds
+        dropTargets.frame = host.bounds.insetBy(dx: ear, dy: 0)
         dropTargets.track(host.convert(p, to: dropTargets))
     }
 
@@ -2638,6 +2687,90 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         refreshSortUI()
     }
 
+    // ═══════════ Le hub du notch : Aperçu · Agents · Chat ═══════════
+
+    /// Ouvre l'aperçu directement sur une page (raccourci, pastille).
+    private func openHub(_ p: NotchHub.Page) {
+        guard state.notchEnabled, notchState != .open else { return }
+        if notchState == .glance { setHubPage(p); return }
+        do {
+            let g = timeGreeting()
+            chrome.greeting = g.0
+            chrome.subtitle = longDateString() + " · " + clockString()
+            refreshChips()
+            hubPage = p
+            chrome.hubPage = p.rawValue
+            notchHub.setPage(p)
+            setState(.glance)
+            hubActivity()
+            if p == .chat { focusHubChat() }
+        }
+    }
+
+    /// Change de page : l'île prend la taille de la nouvelle page sur un
+    /// ressort, puis la page arrive en fondu.
+    private func setHubPage(_ p: NotchHub.Page) {
+        guard notchState == .glance else {
+            if notchState != .open { openHub(p) }
+            return
+        }
+        guard p != hubPage else { return }
+        let before = sizeGlance
+        hubPage = p
+        chrome.hubPage = p.rawValue
+        chrome.hidePlayer(instant: true)
+        notchHub.setPage(p)
+        hubActivity()
+        let after = sizeGlance
+        let growing = after.height > before.height
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = growing ? 0.42 : 0.30
+            ctx.timingFunction = growing ? CAMediaTimingFunction(controlPoints: 0.32, 1.18, 0.42, 1.0)
+                                         : CAMediaTimingFunction(controlPoints: 0.45, 0.0, 0.2, 1.0)
+            self.panel.animator().setFrame(self.frameFor(.glance), display: true)
+        }, completionHandler: { [weak self] in
+            self?.backdrop.needsLayout = true
+            self?.chrome.needsDisplay = true
+        })
+        if p == .chat { focusHubChat() }
+    }
+
+    /// Le champ du chat prend le clavier : le panneau devient la fenêtre
+    /// clé (sans activer BUD, il reste « non activant »).
+    private func focusHubChat() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let s = self, s.notchState == .glance, s.hubPage == .chat else { return }
+            s.panel.makeKeyAndOrderFront(nil)
+            s.notchHub.chatView.focus()
+        }
+    }
+
+    /// Comme Coucou : ouvert sur Agents ou Chat, l'aperçu ne se replie
+    /// qu'après 60 s sans rien faire, même si la souris s'en va.
+    private func hubActivity() {
+        guard hubPage != .overview else { return }
+        holdUntil = max(holdUntil, Date().addingTimeInterval(60))
+    }
+
+    private func refreshHubCounts() {
+        let m = BudAgentManager.shared
+        let running = m.agents.filter { m.state($0.id).status == .running }.count
+        let waiting = pendingAgents + m.agents.filter { m.state($0.id).status == .needsApproval }.count
+        notchHub?.setCounts(running: running, waiting: waiting)
+    }
+
+    /// Les agents qui travaillent s'allument dans l'aile droite du notch.
+    private func refreshRunningAgents() {
+        let m = BudAgentManager.shared
+        let running = m.agents.filter { m.state($0.id).status == .running }
+        let ids = running.map { $0.id }
+        if ids != runningIDs {
+            runningIDs = ids
+            chrome?.runningTints = running.map { $0.tint }
+        }
+        if notchState == .glance { refreshHubCounts() }
+    }
+
     // ═══════════ États du notch ═══════════
 
     private func setState(_ s: NotchState, animated: Bool = true) {
@@ -2661,6 +2794,22 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             if opening { chatPanel.claimVoice() }
         }
         chrome.state = s
+        // L'aperçu porte l'en-tête à onglets ; replié, il revient à l'Aperçu.
+        if s != .glance && hubPage != .overview {
+            hubPage = .overview
+            notchHub.setPage(.overview)
+            chrome.hubPage = 0
+        }
+        chrome.hubHeader = s == .glance ? NotchHub.headerH : 0
+        // Replié : le champ du chat rend le clavier à l'application d'avant.
+        if s == .collapsed, panel.firstResponder is NSTextView { panel.makeFirstResponder(nil) }
+        notchHub.isHidden = (s != .glance)
+        if s == .glance {
+            refreshHubCounts()
+            notchHub.startAnimating()
+        } else {
+            notchHub.stopAnimating()
+        }
         // Le lecteur réduit n'existe que dans l'aperçu. Rouvert plus tard,
         // l'aperçu retrouve ses pastilles, pas un lecteur à demi replié.
         if s != .glance { chrome.hidePlayer(instant: true) }
@@ -2683,7 +2832,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             }, completionHandler: { [weak self] in
                 guard let self = self else { return }
                 if self.notchState == .open {
-                    self.content.frame = NSRect(origin: .zero, size: self.sizeOpen)
+                    self.content.frame = NSRect(x: self.ear, y: 0, width: self.sizeOpen.width, height: self.sizeOpen.height)
                     // Le contenu arrive une fois l'île ouverte, en fondu.
                     self.content.alphaValue = 0
                     self.content.isHidden = false
@@ -2701,7 +2850,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             })
         } else {
             panel.setFrame(target, display: true)
-            content.frame = NSRect(origin: .zero, size: sizeOpen)
+            content.frame = NSRect(x: ear, y: 0, width: sizeOpen.width, height: sizeOpen.height)
             content.isHidden = !opening
             backdrop.needsLayout = true
         }
@@ -2930,9 +3079,13 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         case "chat" where state.pillMode:
             ensurePill().focusField()
         case "voice":     openPanel(); selectTab(tabChat); chatPanel.startDictation()
+        case "chat" where state.notchEnabled && notchState != .open:
+            openHub(.chat)
         case "chat":      openPanel(); selectTab(tabChat)
         case "mail":      openPanel(); selectTab(tabMail)
         case "reminders": openPanel(); selectTab(tabReminders)
+        case "agents" where state.notchEnabled && notchState != .open && pendingAgents == 0:
+            openHub(.agents)
         case "agents":    openPanel(); selectTab(tabAgents)
         case "phone":     openPanel(); selectTab(tabPhone)
         default: break
@@ -3162,6 +3315,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private func tick() {
         ticks += 1
         let now = Date()
+        refreshRunningAgents()
 
         if phase != .idle, let end = phaseEnd {
             if now >= end { phaseFinished() }

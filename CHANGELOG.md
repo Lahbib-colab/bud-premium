@@ -2,6 +2,22 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.40 — Agents et chat dans le notch · île haute qualité
+
+**L'aperçu du notch a des onglets, comme Coucou : Aperçu · Agents · Chat** (`BudNotchHub.swift`).
+- L'**en-tête** se place de part et d'autre de la caméra : les onglets à gauche (icône seule, le nom pour celui qui est choisi, sur un fond qui glisse de l'un à l'autre), à droite « N en cours », l'heure et un bouton **Agrandir** qui ouvre la même page dans le grand panneau.
+- Chaque page a sa taille ; l'île **grandit sur un ressort** ou rétrécit sans rebond, puis la page arrive en fondu. BUD garde sa colonne à gauche d'une page à l'autre.
+- **Agents** : la carte de l'agent en focus (icône teintée, état, dernier passage, ligne de travail qui **scintille** pendant qu'il tourne, arc qui tourne autour de l'icône), avec **Lancer / Relancer**, **Arrêter** ou **Valider…** selon son état. À droite, tous les agents et les **demandes en attente** (un clic ouvre la carte d'approbation). Ce sont les vrais agents : rien de simulé, et ce qui supprime ou modifie passe toujours par la fiche d'approbation.
+- **Chat** : la même conversation que l'onglet Discussion, en bulles (les vôtres à droite, à l'accent), bulles d'outil avec leur pastille qui tourne, boutons d'action cliquables. Le champ envoie au même cerveau (outils, confirmations, IA en renfort) ; une puce dit qui répond — **Claude**, **IA locale** ou **BUD** seul. Entrée envoie, Échap replie.
+- Ouvert sur Agents ou Chat, l'aperçu ne se replie qu'**après 60 s sans activité**, même si la souris s'en va (comme Coucou). Replié, il revient à l'Aperçu et rend le clavier.
+- La pastille **Agents** de l'Aperçu ouvre la page Agents ; les raccourcis **Chat** et **Agents** ouvrent directement la page dans le notch.
+
+**Rendu de l'île.**
+- **Noir franc** dans tous les états hors grand panneau, avec les **oreilles concaves** de Coucou aux coins hauts : l'île coule dans le bord de l'écran comme le vrai notch.
+- Un **voile de couleur** monte du bas selon ce qui se passe : accent au repos, bleu quand un agent travaille, ambre en alerte ; cartes `#141518` à bord fin.
+- Toujours lisible : l'île est dessinée en thème sombre même quand BUD est en thème clair (boutons de la carte d'approbation compris).
+- **Replié, les agents au travail s'allument dans l'aile droite** : une à quatre pastilles à leurs couleurs, qui respirent (la grille de Coucou).
+
 ## 26.39 — Barre latérale rangée · notch façon Coucou
 
 **Les onglets sont rangés par sections**, à la manière de Coucou : petits titres en capitales espacées, lignes compactes.

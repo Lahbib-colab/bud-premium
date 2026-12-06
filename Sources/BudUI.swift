@@ -383,6 +383,8 @@ final class GlassButton: NSView {
     /// Teinte propre au bouton, pour colorer un groupe d'outils. `nil`
     /// laisse l'accent général choisi par l'utilisateur.
     var accentTint: NSColor? { didSet { needsDisplay = true } }
+    /// Posé sur l'île noire du notch : dessiné en sombre même en thème clair.
+    var forceDark = false { didSet { needsDisplay = true } }
     var onClick: ((GlassButton) -> Void)?
 
     private var hoverT: CGFloat = 0
@@ -451,6 +453,10 @@ final class GlassButton: NSView {
     }
 
     override func draw(_ dirty: NSRect) {
+        if forceDark && !TH.dark { withDarkTheme { paint() } } else { paint() }
+    }
+
+    private func paint() {
         let lift = pressT
         let r = bounds.insetBy(dx: 0.5 + lift, dy: 0.5 + lift)
         let path = capsule(r)
@@ -770,13 +776,14 @@ enum NotchState { case collapsed, glance, approval, open }
 
 final class Backdrop: NSVisualEffectView {
     var radius: CGFloat = 15 { didSet { if radius != oldValue { needsLayout = true } } }
+    var ear: CGFloat = 0 { didSet { if ear != oldValue { needsLayout = true } } }
     override func layout() {
         super.layout()
         guard bounds.width > 1, bounds.height > 1 else { return }
-        let rad = radius
+        let rad = radius, e = ear
         maskImage = NSImage(size: bounds.size, flipped: false) { r in
             NSColor.black.setFill()
-            notchShape(r, radius: rad).fill()
+            notchShape(r, radius: rad, ear: e).fill()
             return true
         }
     }
@@ -806,6 +813,21 @@ final class NotchChrome: NSView {
     var notchGap: CGFloat = 0 { didSet { needsDisplay = true } }
     /// La souris arrive : l'île s'écarte et BUD sort la tête.
     var peeking = false { didSet { needsDisplay = true } }
+    /// Largeur des oreilles concaves de chaque côté : l'île proprement dite
+    /// commence à `ear`, tout le contenu est dessiné dans `box`.
+    var ear: CGFloat = 0 { didSet { needsDisplay = true } }
+    /// Hauteur de l'en-tête à onglets de l'aperçu (0 : pas d'en-tête), et
+    /// la page affichée : 0 Aperçu (dessiné ici), sinon une vue du hub.
+    var hubHeader: CGFloat = 0 { didSet { needsDisplay = true } }
+    var hubPage = 0 { didSet { needsDisplay = true } }
+    /// Les teintes des agents qui travaillent : replié, elles s'allument
+    /// dans l'aile droite, comme les mini-bonhommes de Coucou.
+    var runningTints: [NSColor] = [] { didSet { needsDisplay = true } }
+
+    /// L'île sans ses oreilles, en coordonnées de dessin.
+    private var box: NSRect {
+        NSRect(x: 0, y: 0, width: max(0, bounds.width - 2 * ear), height: bounds.height)
+    }
     var onHover: ((Bool) -> Void)?
     var onClick: (() -> Void)?
 
@@ -888,7 +910,7 @@ final class NotchChrome: NSView {
     /// La place du lecteur déplié : la bande des pastilles et de la ligne
     /// d'aide, qu'il remplace le temps qu'il est ouvert.
     private func playerFrame() -> NSRect {
-        NSRect(x: 22, y: 10, width: bounds.width - 44, height: 52)
+        NSRect(x: 22, y: 10, width: box.width - 44, height: 52)
     }
 
     let sprite = BudSprite()
@@ -913,7 +935,8 @@ final class NotchChrome: NSView {
     }
 
     override func mouseMoved(with e: NSEvent) {
-        let p = convert(e.locationInWindow, from: nil)
+        var p = convert(e.locationInWindow, from: nil)
+        p.x -= ear
         let a = playerAction(at: p)
         if a != playerHover { playerHover = a; needsDisplay = true }
         let i = chipIndex(at: p)
@@ -922,7 +945,14 @@ final class NotchChrome: NSView {
 
     override func mouseUp(with e: NSEvent) {
         guard state != .open else { return }
-        let p = convert(e.locationInWindow, from: nil)
+        var p = convert(e.locationInWindow, from: nil)
+        p.x -= ear
+        // Pages Agents et Chat : le clic sur BUD le fait réagir, sans
+        // quitter ce qu'on faisait pour le grand panneau.
+        if state == .glance && hubPage != 0 {
+            if budRect().contains(p) { sprite.poke() }
+            return
+        }
         // Le lecteur d'abord : ses boutons sont posés là où étaient les
         // pastilles. Un clic dans le lecteur mais hors d'un bouton ne fait
         // rien — ouvrir le grand panneau parce qu'on a visé à côté de
@@ -946,7 +976,7 @@ final class NotchChrome: NSView {
 
     /// L'indice de la pastille sous le point, ou -1.
     private func chipIndex(at p: NSPoint) -> Int {
-        guard state == .glance, !playerShown, playerMorph < 0.05 else { return -1 }
+        guard state == .glance, hubPage == 0, !playerShown, playerMorph < 0.05 else { return -1 }
         for (i, r) in chipRects.enumerated() where r.contains(p) { return i }
         return -1
     }
@@ -966,6 +996,29 @@ final class NotchChrome: NSView {
             capsule(br).fill()
             drawString(txt, in: NSRect(x: br.minX, y: br.minY + 2.5, width: br.width, height: 13),
                        size: 10.5, weight: .bold, color: .white, align: .center, mono: true)
+            return
+        }
+        if !runningTints.isEmpty {
+            // La grille de Coucou : pastilles de Ø 9,5, écart ±6 — une
+            // centrée, deux côte à côte, trois en triangle, quatre en carré.
+            let c = NSPoint(x: right.midX - 2, y: b.midY)
+            let t = Array(runningTints.prefix(4))
+            let pts: [NSPoint]
+            switch t.count {
+            case 1: pts = [c]
+            case 2: pts = [NSPoint(x: c.x - 6, y: c.y), NSPoint(x: c.x + 6, y: c.y)]
+            case 3: pts = [NSPoint(x: c.x - 6, y: c.y + 5), NSPoint(x: c.x + 6, y: c.y + 5), NSPoint(x: c.x, y: c.y - 6)]
+            default: pts = [NSPoint(x: c.x - 6, y: c.y + 6), NSPoint(x: c.x + 6, y: c.y + 6),
+                            NSPoint(x: c.x - 6, y: c.y - 6), NSPoint(x: c.x + 6, y: c.y - 6)]
+            }
+            let d: CGFloat = t.count <= 2 ? 9.5 : 8.5
+            for (i, p) in pts.enumerated() {
+                let pulse = 0.5 + 0.5 * sin(phase * 1.4 + CGFloat(i) * 0.9)
+                t[i].withAlphaComponent(0.18 + 0.20 * pulse).setFill()
+                NSBezierPath(ovalIn: NSRect(x: p.x - d / 2 - 2.5, y: p.y - d / 2 - 2.5, width: d + 5, height: d + 5)).fill()
+                t[i].withAlphaComponent(0.85 + 0.15 * pulse).setFill()
+                NSBezierPath(ovalIn: NSRect(x: p.x - d / 2, y: p.y - d / 2, width: d, height: d)).fill()
+            }
             return
         }
         if musicPlaying {
@@ -1003,12 +1056,18 @@ final class NotchChrome: NSView {
         case .collapsed:
             if notchGap > 0 {
                 // Dans l'aile gauche, centré.
-                let wing = (bounds.width - notchGap) / 2
-                let s = min(bounds.height - 2, wing - 10)
-                return NSRect(x: wing / 2 - s / 2 + 2, y: bounds.midY - s / 2, width: s, height: s)
+                let wing = (box.width - notchGap) / 2
+                let s = min(box.height - 2, wing - 10)
+                return NSRect(x: wing / 2 - s / 2 + 2, y: box.midY - s / 2, width: s, height: s)
             }
-            return NSRect(x: 9, y: bounds.midY - 16, width: 34, height: 32)
-        default:         return NSRect(x: 14, y: bounds.maxY - 94, width: 74, height: 74)
+            return NSRect(x: 9, y: box.midY - 16, width: 34, height: 32)
+        case .glance where hubPage != 0:
+            // Agents et Chat : BUD garde la colonne de gauche, centré.
+            let body = box.height - hubHeader
+            return NSRect(x: 16, y: body / 2 - 32, width: 64, height: 64)
+        case .glance:
+            return NSRect(x: 14, y: box.maxY - hubHeader - 90, width: 72, height: 72)
+        default:         return NSRect(x: 14, y: box.maxY - 94, width: 74, height: 74)
         }
     }
 
@@ -1042,7 +1101,8 @@ final class NotchChrome: NSView {
         if playerShown && musicPlaying && state == .glance { needsDisplay = true }
 
         let r = budRect()
-        var dirty = sprite.step(follow: follow, in: self, anchor: NSPoint(x: r.midX, y: r.midY))
+        var dirty = sprite.step(follow: follow, in: self, anchor: NSPoint(x: r.midX + ear, y: r.midY))
+        if !runningTints.isEmpty && state == .collapsed { dirty = true }
         if dropActive || state != .collapsed { dirty = true }
         if state == .collapsed && frames % 2 == 0 { dirty = true }
         if musicPlaying { dirty = true }
@@ -1088,8 +1148,7 @@ final class NotchChrome: NSView {
                        size: size, weight: .semibold, color: color)
         }
         // Dégradés aux deux bords : le texte s'efface au lieu d'être coupé.
-        if let g = NSGradient(colors: [TH.base.withAlphaComponent(TH.baseAlpha),
-                                       TH.base.withAlphaComponent(0)],
+        if let g = NSGradient(colors: [NSColor.black, NSColor.black.withAlphaComponent(0)],
                               atLocations: [0, 1], colorSpace: .deviceRGB) {
             g.draw(in: NSRect(x: r.minX, y: r.minY, width: 10, height: r.height), angle: 0)
             g.draw(in: NSRect(x: r.maxX - 10, y: r.minY, width: 10, height: r.height), angle: 180)
@@ -1098,32 +1157,55 @@ final class NotchChrome: NSView {
     }
 
     override func draw(_ dirty: NSRect) {
-        let b = bounds
-        let radius: CGFloat = state == .collapsed ? (notchGap > 0 ? min(14, b.height / 2) : 15) : (state == .open ? 30 : 26)
-        let shape = notchShape(b, radius: radius)
-        // Replié autour d'un vrai notch : noir franc, comme la caméra, pour
-        // que l'île la prolonge au lieu de s'en distinguer.
-        if state == .collapsed && notchGap > 0 && !dropActive {
+        // Tout sauf le grand panneau : l'île est noire, donc dessinée avec
+        // le thème sombre, même en thème clair.
+        if state == .open { drawIsland() } else { withDarkTheme { drawIsland() } }
+    }
+
+    private func drawIsland() {
+        let full = bounds
+        let radius: CGFloat = state == .collapsed ? (notchGap > 0 ? min(14, full.height / 2) : 15) : (state == .open ? 30 : 26)
+        let shape = notchShape(full, radius: radius, ear: ear)
+        if state == .open || dropActive {
+            TH.base.withAlphaComponent(TH.baseAlpha).setFill()
+            shape.fill()
+            TH.fill(0.07).setStroke()
+            shape.lineWidth = 1
+            shape.stroke()
+        } else {
+            // Noir franc, comme la caméra : l'île la prolonge.
             NSColor.black.setFill()
             shape.fill()
+            // Le voile de Coucou : une lueur qui monte du bas, de la couleur
+            // de ce qui se passe — alerte, agent au travail, ou l'accent.
+            if state != .collapsed {
+                let veil: NSColor = alertCount > 0 ? warnColor.withAlphaComponent(0.22)
+                    : (!runningTints.isEmpty ? NodeStatus.running.color.withAlphaComponent(0.20)
+                                             : TH.accent.withAlphaComponent(0.11))
+                NSGradient(starting: veil, ending: veil.withAlphaComponent(0))?
+                    .draw(in: shape, relativeCenterPosition: NSPoint(x: 0, y: -1.0))
+                NSColor(white: 1, alpha: 0.06).setStroke()
+                shape.lineWidth = 1
+                shape.stroke()
+            }
             if alertCount > 0 {
                 warnColor.withAlphaComponent(0.22 + 0.18 * CGFloat(abs(sin(phase)))).setStroke()
                 shape.lineWidth = 2
                 shape.stroke()
             }
+        }
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        ctx.translateBy(x: ear, y: 0)
+        drawContent(box)
+        ctx.restoreGState()
+    }
+
+    private func drawContent(_ b: NSRect) {
+        if state == .collapsed && notchGap > 0 && !dropActive {
             drawWings(b)
             return
         }
-        TH.base.withAlphaComponent(TH.baseAlpha).setFill()
-        shape.fill()
-        if alertCount > 0 && state != .open {
-            warnColor.withAlphaComponent(0.22 + 0.18 * CGFloat(abs(sin(phase)))).setStroke()
-            shape.lineWidth = 2
-        } else {
-            TH.fill(0.07).setStroke()
-            shape.lineWidth = 1
-        }
-        shape.stroke()
 
         if dropActive {
             let zone = b.insetBy(dx: 16, dy: 16)
@@ -1213,8 +1295,10 @@ final class NotchChrome: NSView {
         // ── Aperçu et carte d'approbation ──
         sprite.render(in: budRect(), detail: true,
                     glowColor: alertCount > 0 ? warnColor : TH.accent)
+        // Pages Agents et Chat : ce sont les vues du hub qui dessinent.
+        if state == .glance && hubPage != 0 { return }
 
-        let top = b.maxY
+        let top = b.maxY - (state == .glance ? hubHeader : 0)
         let left: CGFloat = 98
         let right = b.width - 22
 
