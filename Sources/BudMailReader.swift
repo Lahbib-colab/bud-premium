@@ -98,7 +98,7 @@ final class MailReaderWindow: NSWindowController {
         w.becomesKeyOnlyIfNeeded = false
         // Au-dessus du panneau de BUD, qui vit au niveau `.statusBar` :
         // sans cela le lecteur passerait dessous dès qu'on rouvre BUD.
-        w.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 4)  // au-dessus du notch
         w.minSize = NSSize(width: 460, height: MailReaderWindow.retractedHeight)
         w.titlebarAppearsTransparent = true
         super.init(window: w)

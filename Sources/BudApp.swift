@@ -402,13 +402,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = .statusBar
+        // Au-dessus de la barre des menus, comme Coucou : au niveau « barre
+        // d'état », macOS dessine la barre des menus par-dessus l'île et
+        // n'en laisse voir que le bas.
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         // Sans .fullScreenAuxiliary, le notch ne s'invite pas dans l'espace
         // plein écran d'une autre application.
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
 
         host = DropHost(frame: NSRect(origin: .zero, size: sizeCollapsed))
         host.autoresizingMask = [.width, .height]

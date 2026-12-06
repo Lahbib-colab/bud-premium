@@ -2,6 +2,12 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.42 — Le notch passe au-dessus de la barre des menus
+
+- La fenêtre du notch était au niveau « barre d'état » : sur les macOS récents, la barre des menus se dessinait par-dessus et ne laissait voir que le bas de l'île (les pieds de BUD). Elle est maintenant au niveau de Coucou, **barre des menus + 3** : l'île entière passe devant la barre, collée au bord haut de l'écran.
+- Les fenêtres qui doivent rester devant le notch (lecteur de courrier, Raccourcis et aperçu) montent d'un cran, à barre des menus + 4.
+- L'île n'entre plus dans le cycle des fenêtres (⌘`).
+
 ## 26.41 — Coins de l'île · thème foncé · menu rangé · agents dans le chat du notch
 
 **Les coins de l'île.** macOS repoussait la fenêtre du notch sous la barre des menus : sur un écran sans encoche, les oreilles concaves pendaient dans le vide. L'île touche maintenant le bord haut de l'écran (par-dessus la barre des menus, comme Coucou), dans tous ses états : les oreilles s'y raccordent.

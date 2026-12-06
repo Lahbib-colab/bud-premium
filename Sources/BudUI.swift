@@ -1819,7 +1819,7 @@ final class ShortcutsWindow: NSWindowController {
         w.isFloatingPanel = true
         w.hidesOnDeactivate = false
         w.becomesKeyOnlyIfNeeded = false
-        w.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 4)  // au-dessus du notch
         w.center()
         super.init(window: w)
         build(H)

@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.41 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.42 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -1060,13 +1060,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = .statusBar
+        // Au-dessus de la barre des menus, comme Coucou : au niveau « barre
+        // d'état », macOS dessine la barre des menus par-dessus l'île et
+        // n'en laisse voir que le bas.
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         // Sans .fullScreenAuxiliary, le notch ne s'invite pas dans l'espace
         // plein écran d'une autre application.
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
 
         host = DropHost(frame: NSRect(origin: .zero, size: sizeCollapsed))
         host.autoresizingMask = [.width, .height]
@@ -11604,7 +11607,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.41"
+let budVersion = "26.42"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -29095,7 +29098,7 @@ final class MailReaderWindow: NSWindowController {
         w.becomesKeyOnlyIfNeeded = false
         // Au-dessus du panneau de BUD, qui vit au niveau `.statusBar` :
         // sans cela le lecteur passerait dessous dès qu'on rouvre BUD.
-        w.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 4)  // au-dessus du notch
         w.minSize = NSSize(width: 460, height: MailReaderWindow.retractedHeight)
         w.titlebarAppearsTransparent = true
         super.init(window: w)
@@ -45475,7 +45478,7 @@ final class ShortcutsWindow: NSWindowController {
         w.isFloatingPanel = true
         w.hidesOnDeactivate = false
         w.becomesKeyOnlyIfNeeded = false
-        w.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 4)  // au-dessus du notch
         w.center()
         super.init(window: w)
         build(H)
