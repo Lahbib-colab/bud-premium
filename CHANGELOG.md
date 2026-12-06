@@ -2,6 +2,12 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.44 — Le hub du notch s'affiche enfin en entier
+
+- **La cause** : le fond, le dessin de l'île et le hub (onglets, Agents, Chat) étaient créés à la taille de l'île repliée, alors que la fenêtre fait 20 points de plus avec les oreilles. Le redimensionnement automatique gardait ensuite ces marges fausses : le hub débordait largement hors de l'île, en largeur comme en hauteur. On ne voyait que les boutons Relancer / Ouvrir : ni l'en-tête à onglets, ni le nom et l'état de l'agent, ni la liste des agents à leurs couleurs à droite ; dans le Chat, le fil et le champ étaient décalés. Tout est maintenant créé à la taille réelle de la fenêtre.
+- Même cause, effet plus discret : l'île était décalée de 10 points vers la gauche et son oreille droite rognée. Corrigé.
+- **Rendu** : cartes plus sombres et plus nettes (bord sur le demi-point, rayon 18, léger reflet en haut), voile de couleur de l'état plus discret pour garder le texte lisible.
+
 ## 26.43 — Le notch passe vraiment devant la barre des menus
 
 - **La vraie cause** : juste après avoir réglé son niveau, BUD déclarait la fenêtre du notch « panneau flottant » (`isFloatingPanel = true`) — et AppKit ramène alors d'office le niveau à « flottant », sous la barre des menus. Le réglage de la 26.42 était donc écrasé une ligne plus loin. Visible surtout sur les écrans sans encoche (Mac mini, écran externe, Monterey compris), où la barre des menus recouvre le haut de l'île.

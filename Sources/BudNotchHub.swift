@@ -37,14 +37,16 @@ enum Island {
 
     /// Une carte : fond, voile de couleur montant du bas, bord fin.
     static func drawCard(_ r: NSRect, radius: CGFloat = 16, veil: NSColor? = nil) {
-        let p = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
+        let p = NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         card.setFill()
         p.fill()
         if let v = veil {
             NSGradient(starting: v, ending: v.withAlphaComponent(0))?
                 .draw(in: p, relativeCenterPosition: NSPoint(x: 0, y: -1.1))
         }
-        white(0.045).setStroke()
+        // Un reflet à peine visible en haut : la carte prend du relief.
+        NSGradient(starting: white(0.045), ending: white(0))?.draw(in: p, angle: -90)
+        white(0.06).setStroke()
         p.lineWidth = 1
         p.stroke()
     }
@@ -548,7 +550,8 @@ final class HubAgentsView: NSView {
         }
         let st = BudAgentManager.shared.state(a.id)
         let sc = st.status.color
-        Island.drawCard(c, veil: sc.withAlphaComponent(st.status == .idle ? 0.10 : 0.30))
+        // Le voile reste discret : la carte doit rester sombre et lisible.
+        Island.drawCard(c, radius: 18, veil: sc.withAlphaComponent(st.status == .idle ? 0.06 : 0.16))
 
         // Icône dans un rond teinté, nom, état.
         let top = c.maxY - 14

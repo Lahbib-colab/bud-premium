@@ -426,7 +426,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         dropTargets.autoresizingMask = [.width, .height]
         panel.contentView = host
 
-        backdrop = Backdrop(frame: NSRect(origin: .zero, size: sizeCollapsed))
+        // À la taille réelle de la fenêtre (oreilles comprises) : créées plus
+        // petites, les vues gardaient des marges fausses à chaque
+        // redimensionnement — l'île décalée, le hub débordant hors du cadre.
+        backdrop = Backdrop(frame: host.bounds)
         backdrop.autoresizingMask = [.width, .height]
         backdrop.blendingMode = .behindWindow
         backdrop.material = .hudWindow
@@ -434,7 +437,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         backdrop.ear = ear
         host.addSubview(backdrop)
 
-        chrome = NotchChrome(frame: NSRect(origin: .zero, size: sizeCollapsed))
+        chrome = NotchChrome(frame: host.bounds)
         chrome.autoresizingMask = [.width, .height]
         chrome.onHover = { [weak self] inside in self?.hover(inside) }
         chrome.onClick = { [weak self] in self?.notchClicked() }
@@ -444,7 +447,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         chrome.ear = ear
         host.addSubview(chrome)
 
-        notchHub = NotchHub(frame: NSRect(x: ear, y: 0, width: sizeGlance.width, height: sizeGlance.height))
+        notchHub = NotchHub(frame: host.bounds.insetBy(dx: ear, dy: 0))
         notchHub.autoresizingMask = [.width, .height]
         notchHub.isHidden = true
         notchHub.notchGap = notchGap

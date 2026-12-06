@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.43 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.44 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -1084,7 +1084,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         dropTargets.autoresizingMask = [.width, .height]
         panel.contentView = host
 
-        backdrop = Backdrop(frame: NSRect(origin: .zero, size: sizeCollapsed))
+        // À la taille réelle de la fenêtre (oreilles comprises) : créées plus
+        // petites, les vues gardaient des marges fausses à chaque
+        // redimensionnement — l'île décalée, le hub débordant hors du cadre.
+        backdrop = Backdrop(frame: host.bounds)
         backdrop.autoresizingMask = [.width, .height]
         backdrop.blendingMode = .behindWindow
         backdrop.material = .hudWindow
@@ -1092,7 +1095,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         backdrop.ear = ear
         host.addSubview(backdrop)
 
-        chrome = NotchChrome(frame: NSRect(origin: .zero, size: sizeCollapsed))
+        chrome = NotchChrome(frame: host.bounds)
         chrome.autoresizingMask = [.width, .height]
         chrome.onHover = { [weak self] inside in self?.hover(inside) }
         chrome.onClick = { [weak self] in self?.notchClicked() }
@@ -1102,7 +1105,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         chrome.ear = ear
         host.addSubview(chrome)
 
-        notchHub = NotchHub(frame: NSRect(x: ear, y: 0, width: sizeGlance.width, height: sizeGlance.height))
+        notchHub = NotchHub(frame: host.bounds.insetBy(dx: ear, dy: 0))
         notchHub.autoresizingMask = [.width, .height]
         notchHub.isHidden = true
         notchHub.notchGap = notchGap
@@ -11610,7 +11613,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.43"
+let budVersion = "26.44"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -33842,14 +33845,16 @@ enum Island {
 
     /// Une carte : fond, voile de couleur montant du bas, bord fin.
     static func drawCard(_ r: NSRect, radius: CGFloat = 16, veil: NSColor? = nil) {
-        let p = NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
+        let p = NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         card.setFill()
         p.fill()
         if let v = veil {
             NSGradient(starting: v, ending: v.withAlphaComponent(0))?
                 .draw(in: p, relativeCenterPosition: NSPoint(x: 0, y: -1.1))
         }
-        white(0.045).setStroke()
+        // Un reflet à peine visible en haut : la carte prend du relief.
+        NSGradient(starting: white(0.045), ending: white(0))?.draw(in: p, angle: -90)
+        white(0.06).setStroke()
         p.lineWidth = 1
         p.stroke()
     }
@@ -34353,7 +34358,8 @@ final class HubAgentsView: NSView {
         }
         let st = BudAgentManager.shared.state(a.id)
         let sc = st.status.color
-        Island.drawCard(c, veil: sc.withAlphaComponent(st.status == .idle ? 0.10 : 0.30))
+        // Le voile reste discret : la carte doit rester sombre et lisible.
+        Island.drawCard(c, radius: 18, veil: sc.withAlphaComponent(st.status == .idle ? 0.06 : 0.16))
 
         // Icône dans un rond teinté, nom, état.
         let top = c.maxY - 14
