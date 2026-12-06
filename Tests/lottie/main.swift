@@ -36,6 +36,19 @@ func place(_ ctx: CGContext, _ a: LottieAnimation, x: CGFloat, y: CGFloat, side:
     ctx.scaleBy(x: k, y: -k)
     ctx.translateBy(x: -src.minX, y: -src.minY)
 }
+/// Les pixels sombres et opaques d'une zone (en pixels, ligne 0 en haut) :
+/// les yeux et la bouche, s'ils sont bien dessinés au-dessus du corps.
+func darkPixels(_ ctx: CGContext, x: Range<Int>, y: Range<Int>) -> Int {
+    let bpr = ctx.bytesPerRow
+    let p = ctx.data!.assumingMemoryBound(to: UInt8.self)
+    var n = 0
+    for yy in y { for xx in x {
+        let o = yy * bpr + xx * 4
+        let a = Int(p[o + 3]), lum = (Int(p[o]) * 3 + Int(p[o + 1]) * 6 + Int(p[o + 2])) / 10
+        if a > 200 && lum < 90 { n += 1 }
+    } }
+    return n
+}
 func pixels(_ ctx: CGContext) -> (opaque: Int, sum: Int) {
     let w = ctx.width, h = ctx.height, bpr = ctx.bytesPerRow
     let p = ctx.data!.assumingMemoryBound(to: UInt8.self)
@@ -62,7 +75,12 @@ for (row, st) in states.enumerated() {
         c.saveGState(); place(c, anim, x: 0, y: 0, side: 160); anim.draw(in: c, frame: f); c.restoreGState()
         let px = pixels(c)
         sums.append(px.sum)
-        if col == 0 { check(px.opaque > 160 * 160 / 8, "\(st) : image 0 dessinée (\(px.opaque) pixels)") }
+        if col == 0 {
+            check(px.opaque > 160 * 160 / 8, "\(st) : image 0 dessinée (\(px.opaque) pixels)")
+            // Le visage (x 250…350, y 265…350 sur 600) doit être visible.
+            let face = darkPixels(c, x: 66..<94, y: 70..<94)
+            check(face > 8, "\(st) : visage visible au-dessus du corps (\(face) pixels sombres)")
+        }
         sheet.saveGState()
         // La planche est en Y montant : la rangée 0 en haut.
         place(sheet, anim, x: CGFloat(col * cell) + 5, y: CGFloat((states.count - 1 - row) * cell) + 5, side: CGFloat(cell - 10), crop: appCrop)
