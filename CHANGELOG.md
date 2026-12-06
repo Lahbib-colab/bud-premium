@@ -2,6 +2,17 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.38 — Nouvel écran de lancement
+
+**Le splash est maintenant la vidéo de BUD** (8 s, le mot BUD qui s'anime, le Ü qui salue, rubans, bulles et confettis), dans une carte aux coins arrondis au centre de l'écran.
+- Intégré au splash existant (`SplashWindow`) plutôt qu'ajouté à côté : il apparaît au lancement, avant la construction de l'interface, qu'il couvre sans la retarder.
+- **Un clic le passe** ; « Cliquer pour passer » s'affiche discrètement après 1,5 s.
+- L'**affiche** masque le délai de décodage de la première image ; fondu d'entrée 0,25 s, de sortie 0,6 s.
+- Le **son** de la vidéo suit le réglage « Sons » de BUD (coupé s'il l'est).
+- **Réduire les animations** (Réglages Système → Accessibilité) : l'affiche seule, un instant, sans vidéo.
+- **Sans risque** : une vidéo illisible ferme le splash aussitôt, et un filet de sécurité le ferme au bout de 12 s quoi qu'il arrive. Si la vidéo manquait au paquet, l'ancien splash animé prend le relais.
+- La vidéo fournie (1920 × 1080, 4,9 Mo) est réencodée en 1280 × 720 (1,2 Mo), largement assez pour une carte de 720 points sur écran Retina, pour ne pas alourdir l'installeur.
+
 ## 26.37 — BUD plus vivant · boutons Pilule et Réduire
 
 **Des animations plus réalistes.** Les 30 expressions ne bougent plus par des sinusoïdes, mais par un petit corps physique (`BudBodyMotion.swift`) :

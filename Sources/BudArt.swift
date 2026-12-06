@@ -1,4 +1,5 @@
 import Cocoa
+import AVFoundation
 
 // ═══════════════════════════════════════════════════════════
 //  BUDs — le compagnon rendu
@@ -226,14 +227,36 @@ extension BudArt {
     }
 }
 
+/// L'écran de lancement : la vidéo de BUD (Art/bud-splash.mp4, 8 s), dans
+/// une carte aux coins arrondis, au centre de l'écran, au-dessus de tout.
+///
+/// Il couvre la construction de l'interface sans la retarder : il est
+/// présenté avant elle, et elle se construit derrière. Un clic le passe.
+/// L'image d'affiche (bud-splash-poster.jpg) masque le délai de décodage
+/// de la première image ; le son de la vidéo suit le réglage « Sons » ;
+/// avec « Réduire les animations » (Accessibilité), l'affiche seule est
+/// montrée un instant. Si la vidéo manquait, l'ancien splash animé du mot
+/// BUD prend le relais.
 final class SplashWindow: NSWindowController {
 
-    private var art: SplashView!
+    // ── La vidéo ──
+    private var player: AVPlayer?
+    private let playerLayer = AVPlayerLayer()
+    private var poster: NSImageView?
+    private var hint: NSTextField?
+    private var endObserver: NSObjectProtocol?
+    private var readyObservation: NSKeyValueObservation?
+    private var statusObservation: NSKeyValueObservation?
+    private var safety: DispatchWorkItem?
+    private var finished = false
+
+    // ── Le secours : l'animation du mot ──
+    private var art: SplashView?
     private var timer: Timer?
     private var chime: NSSound?
     private var t: CGFloat = 0
 
-    /// Durées, en un seul endroit : la musique a été taillée pour elles.
+    /// Durées du secours, en un seul endroit : la musique a été taillée pour elles.
     private static let fadeIn: CGFloat = 0.26
     private static let hold: CGFloat = 1.74
     private static let fadeOut: CGFloat = 0.46
@@ -241,35 +264,169 @@ final class SplashWindow: NSWindowController {
 
     private static var keep: SplashWindow?
 
-    /// `sound` suit votre réglage : le carillon se tait quand les sons de
+    static var videoURL: URL? { Bundle.main.url(forResource: "bud-splash", withExtension: "mp4") }
+
+    /// `sound` suit votre réglage : le splash se tait quand les sons de
     /// BUD sont coupés. Un son de démarrage qu'un réglage « sons » ne
     /// coupe pas est un son qu'on cherche à faire taire dans le noir.
     static func present(sound: Bool) {
+        if let url = videoURL {
+            let s = SplashWindow(video: url, sound: sound)
+            keep = s
+            s.playVideo()
+            return
+        }
         guard BudArt.hasWordmark else { return }
         let s = SplashWindow(sound: sound)
         keep = s
         s.run()
     }
 
-    init(sound: Bool) {
-        let size = NSSize(width: 460, height: 300)
+    private static func makeWindow(_ size: NSSize) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                          styleMask: [.borderless], backing: .buffered, defer: false)
         w.isOpaque = false
         w.backgroundColor = .clear
-        w.hasShadow = false
         w.level = .floating
-        w.ignoresMouseEvents = true
         w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
-        super.init(window: w)
-
-        art = SplashView(frame: NSRect(origin: .zero, size: size))
-        w.contentView = art
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
-            w.setFrameOrigin(NSPoint(x: f.midX - size.width / 2,
-                                     y: f.midY - size.height / 2 + 40))
+            w.setFrameOrigin(NSPoint(x: f.midX - size.width / 2, y: f.midY - size.height / 2 + 40))
         }
+        return w
+    }
+
+    // ═══════════ La vidéo ═══════════
+
+    init(video: URL, sound: Bool) {
+        // 16:9, la moitié de la largeur de l'écran au plus.
+        let screenW = NSScreen.main?.visibleFrame.width ?? 1440
+        let width = min(720, max(420, screenW * 0.5))
+        let size = NSSize(width: width, height: (width * 9 / 16).rounded())
+        let w = SplashWindow.makeWindow(size)
+        w.hasShadow = true
+        w.ignoresMouseEvents = false
+        super.init(window: w)
+
+        let host = SplashVideoView(frame: NSRect(origin: .zero, size: size))
+        host.wantsLayer = true
+        host.layer?.cornerRadius = 22
+        host.layer?.masksToBounds = true
+        // Le fond de la vidéo est clair : la carte l'est aussi, pour que
+        // l'arrivée et le départ ne fassent pas de bord noir.
+        host.layer?.backgroundColor = NSColor(calibratedWhite: 0.95, alpha: 1).cgColor
+        host.toolTip = "Cliquer pour passer"
+        host.onClick = { [weak self] in self?.finishVideo(fade: 0.3) }
+        w.contentView = host
+
+        if let u = Bundle.main.url(forResource: "bud-splash-poster", withExtension: "jpg"), let img = NSImage(contentsOf: u) {
+            let pv = NSImageView(frame: host.bounds)
+            pv.image = img
+            pv.imageScaling = .scaleProportionallyUpOrDown
+            pv.autoresizingMask = [.width, .height]
+            host.addSubview(pv)
+            poster = pv
+        }
+        playerLayer.videoGravity = .resizeAspectFill
+        playerLayer.frame = host.bounds
+        host.videoLayer = playerLayer
+        host.layer?.addSublayer(playerLayer)
+
+        let item = AVPlayerItem(url: video)
+        let p = AVPlayer(playerItem: item)
+        p.isMuted = !sound
+        p.actionAtItemEnd = .pause
+        player = p
+        playerLayer.player = p
+
+        // L'affiche reste tant que la première image n'est pas prête.
+        readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+            guard layer.isReadyForDisplay else { return }
+            DispatchQueue.main.async { self?.poster?.isHidden = true }
+        }
+        // Une vidéo illisible ne doit pas laisser une carte vide à l'écran.
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] it, _ in
+            if it.status == .failed {
+                DispatchQueue.main.async { self?.finishVideo(fade: 0.25) }
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item,
+                                                             queue: .main) { [weak self] _ in
+            self?.finishVideo(fade: 0.6)
+        }
+
+        // « Cliquer pour passer », discret, après un instant.
+        let h = NSTextField(labelWithString: "Cliquer pour passer")
+        h.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        h.textColor = NSColor(calibratedWhite: 0.25, alpha: 0.55)
+        h.sizeToFit()
+        h.frame.origin = NSPoint(x: size.width - h.frame.width - 16, y: 10)
+        h.alphaValue = 0
+        host.addSubview(h)
+        hint = h
+    }
+
+    private func playVideo() {
+        guard let w = window else { return }
+        w.alphaValue = 0
+        w.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0.25
+            w.animator().alphaValue = 1
+        }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            // Réduire les animations : l'affiche seule, brièvement.
+            playerLayer.isHidden = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in self?.finishVideo(fade: 0.4) }
+            return
+        }
+        player?.play()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.4
+                self?.hint?.animator().alphaValue = 1
+            }
+        }
+        // Filet de sécurité : la fin de la vidéo n'arrive jamais si elle cale.
+        let s = DispatchWorkItem { [weak self] in self?.finishVideo(fade: 0.4) }
+        safety = s
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: s)
+    }
+
+    private func finishVideo(fade: TimeInterval) {
+        guard !finished, let w = window else { return }
+        finished = true
+        safety?.cancel()
+        NSAnimationContext.runAnimationGroup({ c in
+            c.duration = fade
+            c.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            w.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let s = self else { return }
+            s.player?.pause()
+            s.playerLayer.player = nil
+            if let o = s.endObserver { NotificationCenter.default.removeObserver(o) }
+            s.endObserver = nil
+            s.readyObservation = nil
+            s.statusObservation = nil
+            s.player = nil
+            w.orderOut(nil)
+            SplashWindow.keep = nil
+        })
+    }
+
+    // ═══════════ Le secours : le mot animé ═══════════
+
+    init(sound: Bool) {
+        let size = NSSize(width: 460, height: 300)
+        let w = SplashWindow.makeWindow(size)
+        w.hasShadow = false
+        w.ignoresMouseEvents = true
+        super.init(window: w)
+
+        let a = SplashView(frame: NSRect(origin: .zero, size: size))
+        art = a
+        w.contentView = a
 
         if sound, let u = Bundle.main.url(forResource: "bud-chime", withExtension: "wav") {
             chime = NSSound(contentsOf: u, byReference: false)
@@ -292,8 +449,8 @@ final class SplashWindow: NSWindowController {
     /// en est, au lieu de prendre du retard.
     private func step() {
         t += 1.0 / 60.0
-        art.phase = t
-        art.needsDisplay = true
+        art?.phase = t
+        art?.needsDisplay = true
 
         let fi = SplashWindow.fadeIn, hd = SplashWindow.hold, fo = SplashWindow.fadeOut
         if t < fi {
@@ -304,9 +461,6 @@ final class SplashWindow: NSWindowController {
             window?.alphaValue = Double(1 - ease((t - fi - hd) / fo))
         } else {
             timer?.invalidate(); timer = nil
-            // Le carillon dure moins que l'animation : il est fini. On
-            // l'arrête quand même, au cas où le réglage audio du système
-            // l'aurait ralenti.
             chime?.stop()
             window?.orderOut(nil)
             SplashWindow.keep = nil
@@ -317,6 +471,18 @@ final class SplashWindow: NSWindowController {
         let c = max(0, min(1, x))
         return c * c * (3 - 2 * c)
     }
+}
+
+/// L'hôte de la vidéo : le calque suit la taille, un clic passe le splash.
+private final class SplashVideoView: NSView {
+    var videoLayer: AVPlayerLayer?
+    var onClick: (() -> Void)?
+    override func layout() {
+        super.layout()
+        videoLayer?.frame = bounds
+    }
+    override func mouseDown(with event: NSEvent) { onClick?() }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// Le dessin du splash.

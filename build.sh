@@ -310,7 +310,7 @@ if [ -d "$ART_DIR" ]; then
     && echo "Illustrations et son copiés." || echo "Rien à copier depuis Art." 
   # Les animations Lottie du compagnon (habillage « Animé »).
   N_ANIM=0
-  for J in "$ART_DIR"/bud_*.json "$ART_DIR"/budx-*.json; do
+  for J in "$ART_DIR"/bud_*.json "$ART_DIR"/budx-*.json "$ART_DIR"/bud-splash.mp4 "$ART_DIR"/bud-splash-poster.jpg; do
     [ -f "$J" ] || continue
     cp -f "$J" "$APP_DIR/Contents/Resources/"
     N_ANIM=$((N_ANIM + 1))
