@@ -2,6 +2,11 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.43 — Le notch passe vraiment devant la barre des menus
+
+- **La vraie cause** : juste après avoir réglé son niveau, BUD déclarait la fenêtre du notch « panneau flottant » (`isFloatingPanel = true`) — et AppKit ramène alors d'office le niveau à « flottant », sous la barre des menus. Le réglage de la 26.42 était donc écrasé une ligne plus loin. Visible surtout sur les écrans sans encoche (Mac mini, écran externe, Monterey compris), où la barre des menus recouvre le haut de l'île.
+- L'ordre est corrigé, et la fenêtre du notch **verrouille son niveau** : aucun réglage ultérieur ne peut plus la faire passer sous la barre des menus (barre des menus + 3, comme Coucou).
+
 ## 26.42 — Le notch passe au-dessus de la barre des menus
 
 - La fenêtre du notch était au niveau « barre d'état » : sur les macOS récents, la barre des menus se dessinait par-dessus et ne laissait voir que le bas de l'île (les pieds de BUD). Elle est maintenant au niveau de Coucou, **barre des menus + 3** : l'île entière passe devant la barre, collée au bord haut de l'écran.

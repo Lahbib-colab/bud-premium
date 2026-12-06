@@ -1563,6 +1563,17 @@ final class NotchPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    /// Au-dessus de la barre des menus, comme Coucou.
+    static let islandLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+
+    /// L'île ne descend jamais sous la barre des menus : un réglage
+    /// d'AppKit qui voudrait la rabaisser (comme `isFloatingPanel`, qui
+    /// impose le niveau « flottant ») est ramené à son niveau.
+    override var level: NSWindow.Level {
+        get { super.level }
+        set { super.level = NSWindow.Level(rawValue: max(newValue.rawValue, NotchPanel.islandLevel.rawValue)) }
+    }
+
     /// macOS repousse toute fenêtre sous la barre des menus. L'île, elle,
     /// doit toucher le bord haut de l'écran : sinon ses oreilles pendent
     /// dans le vide sous la barre, au lieu de s'y raccorder.

@@ -405,8 +405,11 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // Au-dessus de la barre des menus, comme Coucou : au niveau « barre
         // d'état », macOS dessine la barre des menus par-dessus l'île et
         // n'en laisse voir que le bas.
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+        // L'ordre compte : `isFloatingPanel = true` ramène le niveau à
+        // « flottant », sous la barre des menus. Il vient donc d'abord, et
+        // NotchPanel verrouille ensuite son niveau.
         panel.isFloatingPanel = true
+        panel.level = NotchPanel.islandLevel
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         // Sans .fullScreenAuxiliary, le notch ne s'invite pas dans l'espace

@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.42 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.43 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -1063,8 +1063,11 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // Au-dessus de la barre des menus, comme Coucou : au niveau « barre
         // d'état », macOS dessine la barre des menus par-dessus l'île et
         // n'en laisse voir que le bas.
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+        // L'ordre compte : `isFloatingPanel = true` ramène le niveau à
+        // « flottant », sous la barre des menus. Il vient donc d'abord, et
+        // NotchPanel verrouille ensuite son niveau.
         panel.isFloatingPanel = true
+        panel.level = NotchPanel.islandLevel
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         // Sans .fullScreenAuxiliary, le notch ne s'invite pas dans l'espace
@@ -11607,7 +11610,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.42"
+let budVersion = "26.43"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -45221,6 +45224,17 @@ final class DropHost: NSView {
 final class NotchPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// Au-dessus de la barre des menus, comme Coucou.
+    static let islandLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+
+    /// L'île ne descend jamais sous la barre des menus : un réglage
+    /// d'AppKit qui voudrait la rabaisser (comme `isFloatingPanel`, qui
+    /// impose le niveau « flottant ») est ramené à son niveau.
+    override var level: NSWindow.Level {
+        get { super.level }
+        set { super.level = NSWindow.Level(rawValue: max(newValue.rawValue, NotchPanel.islandLevel.rawValue)) }
+    }
 
     /// macOS repousse toute fenêtre sous la barre des menus. L'île, elle,
     /// doit toucher le bord haut de l'écran : sinon ses oreilles pendent
