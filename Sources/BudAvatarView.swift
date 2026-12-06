@@ -355,7 +355,7 @@ final class BudAvatarView: NSView {
 
     private let root = CALayer()
     private let halo = CAGradientLayer()
-    private let shadow = CAShapeLayer()
+    private let footShadow = CAShapeLayer()
     private let jump = CALayer()
     private let tilt = CALayer()
     private let squash = CALayer()
@@ -389,7 +389,7 @@ final class BudAvatarView: NSView {
         layer = root
         wantsLayer = true
         root.addSublayer(halo)
-        root.addSublayer(shadow)
+        root.addSublayer(footShadow)
         root.addSublayer(jump)
         jump.addSublayer(tilt)
         tilt.addSublayer(squash)
@@ -404,7 +404,7 @@ final class BudAvatarView: NSView {
         halo.startPoint = CGPoint(x: 0.5, y: 0.5)
         halo.endPoint = CGPoint(x: 1, y: 1)
         halo.opacity = 0
-        shadow.fillColor = NSColor(white: 0, alpha: 0.22).cgColor
+        footShadow.fillColor = NSColor(white: 0, alpha: 0.22).cgColor
         body.contentsGravity = .resizeAspect
         body.minificationFilter = .trilinear
         canvas.isGeometryFlipped = true
@@ -523,9 +523,9 @@ final class BudAvatarView: NSView {
         halo.frame = CGRect(x: b.midX - hs / 2, y: bottom + side * 0.5 - hs / 2, width: hs, height: hs)
         halo.isHidden = compact || !showsHalo
         let sw = side * 0.46, sh = max(2, side * 0.07)
-        shadow.path = CGPath(ellipseIn: CGRect(x: b.midX - sw / 2, y: bottom + side * 0.035 - sh / 2, width: sw, height: sh),
+        footShadow.path = CGPath(ellipseIn: CGRect(x: b.midX - sw / 2, y: bottom + side * 0.035 - sh / 2, width: sw, height: sh),
                              transform: nil)
-        shadow.isHidden = compact
+        footShadow.isHidden = compact
         CATransaction.commit()
 
         // Assez de pixels pour la taille réelle : la pose est réduite
@@ -825,7 +825,7 @@ final class BudAvatarView: NSView {
         sh.values = [1, 1, 0.35, 1, 0.75, 1]
         sh.keyTimes = y.keyTimes
         sh.duration = 1.0
-        shadow.add(sh, forKey: "jump")
+        footShadow.add(sh, forKey: "jump")
     }
 
     // ═════════ Clignements ═════════
