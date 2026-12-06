@@ -7452,7 +7452,7 @@ enum BudAvatarState: String, CaseIterable {
     /// Les pupilles : 1 normal, plus grand = dilaté.
     var pupil: CGFloat {
         switch self {
-        case .dragTarget: return 1.38
+        case .dragTarget: return 1.30
         case .curious, .hover: return 1.12
         case .alert: return 0.82
         default: return 1
@@ -7531,7 +7531,8 @@ struct BudAvatarMachine {
 
     /// L'état et la pose à montrer maintenant.
     func current(now: Date = Date()) -> (state: BudAvatarState, pose: String) {
-        var best: BudAvatarState = sleep ? .sleep : (music ? .music : .idle)
+        // La musique réveille BUD : elle passe devant la veille.
+        var best: BudAvatarState = music ? .music : (sleep ? .sleep : .idle)
         var pose: String?
         for s in holds.values where s.priority > best.priority { best = s }
         if let p = active, p.until > now, p.state.priority >= best.priority {
@@ -7601,7 +7602,11 @@ enum BudAvatarEyes {
     /// Décalage de la pupille pour un regard (gx, gy) ∈ [-1, 1]
     /// (gy vers le haut), et celui des reflets (parallaxe).
     static func gazeOffset(_ e: BudEye, gx: CGFloat, gy: CGFloat) -> (pupil: CGPoint, glint: CGPoint) {
-        let x = max(-1, min(1, gx)), y = max(-1, min(1, gy))
+        // Le regard est borné au disque unité : en diagonale, la pupille
+        // ne va pas plus loin que de face, et ne sort jamais du globe.
+        var x = gx, y = gy
+        let n = (x * x + y * y).squareRoot()
+        if n > 1 { x /= n; y /= n }
         return (CGPoint(x: x * e.rx * 0.30, y: -y * e.ry * 0.26),
                 CGPoint(x: x * e.rx * 0.12, y: -y * e.ry * 0.10))
     }

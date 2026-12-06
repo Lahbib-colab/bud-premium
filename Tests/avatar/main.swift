@@ -72,7 +72,7 @@ for (pose, eyes) in table.merging(["joyeux": BudAvatarEyes.joyeux], uniquingKeys
         for gx in [-1.0, 0, 1.0] as [CGFloat] {
             for gy in [-1.0, 0, 1.0] as [CGFloat] {
                 let o = BudAvatarEyes.gazeOffset(e, gx: gx, gy: gy).pupil
-                let k: CGFloat = 1.38
+                let k: CGFloat = BudAvatarState.dragTarget.pupil
                 // Bord de la pupille, dans l'ellipse du globe ?
                 for a in stride(from: 0.0, to: 2 * Double.pi, by: 0.2) {
                     let px = o.x + e.rx * 0.5 * k * CGFloat(cos(a)), py = o.y + e.ry * 0.5 * k * CGFloat(sin(a))
