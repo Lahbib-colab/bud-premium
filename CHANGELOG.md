@@ -2,6 +2,31 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.45 — Un avatar vivant : BUD en Core Animation
+
+BUD garde son corps 3D (les 30 expressions), mais tout ce qui le fait vivre est refait en **Core Animation** (`BudAvatarModel.swift`, `BudAvatarView.swift`) : un arbre de calques où chaque mouvement a le sien — saut, inclinaison, ressort, respiration — pour que les animations se composent au lieu de s'écraser. Ce qui boucle est joué par le serveur de rendu : le processus de BUD ne redessine rien à chaque image.
+
+**Des yeux vectoriels sur le corps 3D.** Globe dégradé, pupille, deux reflets en parallaxe, paupière et trait de l'œil clos, sourcils d'alerte — posés exactement sur les yeux peints des poses. Au repos, les yeux fermés « ^ ^ » de `joyeux` sont recouverts d'un fondu de peau et remplacés par des yeux ouverts : BUD peut enfin suivre le curseur et cligner au repos. La CI le vérifie pixel par pixel.
+
+**Une machine à états unique (`BudAvatarState`)**, partagée par tous les avatars (notch, panneau, popover, pilule) et l'icône de la barre des menus :
+- **Repos** : respiration douce (0,98–1,02, volume conservé), clignements toutes les 3 à 6 s, parfois doubles.
+- **Survol / curiosité** : regard plus ouvert, pupilles un peu dilatées, tête penchée, corps qui se penche vers le curseur.
+- **Fichier glissé** : pupilles dilatées, halo qui bat, le regard suit le fichier.
+- **Au travail** (agent du Flux, chat, Courrier, OCR) : balancement rythmé, regard pensif qui va et vient, halo bleu.
+- **Alerte** (Cybersécurité, message dangereux) : sourcils marqués, micro-secousse amortie toutes les 3 s, halo ambre et rouge — jusqu'à ce que l'alerte soit vue (clic sur BUD, popover ouvert) ou traitée.
+- **Réussite** : saut joyeux avec anticipation, écrasement à l'impact et petit rebond, yeux « ^ ^ ».
+- **Musique** : pas à deux temps (~120 bpm), petit hochement, halo violet.
+- **Veille** : la nuit, respiration ralentie.
+- Chaque changement d'état : fondu de pose et ressort d'entrée (`CASpringAnimation`) avec écrasement.
+
+**Interactif.** Le regard suit le curseur (zone de suivi, écoute locale des mouvements dans les fenêtres de BUD et le popover, échantillonnage borné à 20 Hz et seulement quand l'avatar est visible). Un clic : BUD se tasse sous le doigt, rebondit et fait un clin d'œil, puis l'action rapide — la discussion dans le notch (ou bascule Aperçu ↔ Chat), la discussion depuis le popover.
+
+**Barre des menus synchronisée.** L'icône prend la pose de l'état ; une pastille bat doucement pendant un travail ou une alerte (avec un anneau pour l'alerte), passe au vert à la réussite, puis le calme revient.
+
+**Branchements.** Les humeurs déjà envoyées par le chat, le Courrier, le Flux et le dépôt deviennent des états ; les agents qui tournent tiennent « au travail » ; la Cybersécurité tient l'alerte ; la lecture Apple Music tient la musique ; la nuit tient la veille.
+
+**Accessibilité.** « Réduire les animations » est respecté : ni respiration, ni balancement, ni secousse, ni saut ; fondus seulement, regard sans inertie. Les anciens habillages (plat, premium, métal, logo) gardent leur dessin.
+
 ## 26.44 — Le hub du notch s'affiche enfin en entier
 
 - **La cause** : le fond, le dessin de l'île et le hub (onglets, Agents, Chat) étaient créés à la taille de l'île repliée, alors que la fenêtre fait 20 points de plus avec les oreilles. Le redimensionnement automatique gardait ensuite ces marges fausses : le hub débordait largement hors de l'île, en largeur comme en hauteur. On ne voyait que les boutons Relancer / Ouvrir : ni l'en-tête à onglets, ni le nom et l'état de l'agent, ni la liste des agents à leurs couleurs à droite ; dans le Chat, le fil et le champ étaient décalés. Tout est maintenant créé à la taille réelle de la fenêtre.

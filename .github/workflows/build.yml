@@ -150,6 +150,12 @@ jobs:
           xcrun swiftc -O Sources/BudBodyMotion.swift Tests/motion/main.swift -o "$RUNNER_TEMP/motiontest"
           "$RUNNER_TEMP/motiontest" Art "$RUNNER_TEMP/motion.png"
 
+      - name: Test de l'avatar (états, yeux vectoriels, fondu de peau)
+        if: matrix.os == 'macos-latest'
+        run: |
+          xcrun swiftc -O Sources/BudBodyMotion.swift Sources/BudAvatarModel.swift Tests/avatar/main.swift -o "$RUNNER_TEMP/avatartest"
+          "$RUNNER_TEMP/avatartest" Art "$RUNNER_TEMP/avatar.png"
+
       - name: Planche des animations
         if: matrix.os == 'macos-latest' && always()
         uses: actions/upload-artifact@v4

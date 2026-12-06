@@ -724,25 +724,56 @@ final class GaugeRing: NSView {
 
 final class CompanionView: NSView {
     let sprite = BudSprite()
+    /// L'avatar Core Animation, quand l'habillage « BUDs » est actif ;
+    /// sinon l'ancien dessin (`sprite`).
+    private(set) var avatarView: BudAvatarView?
+
     var sleepy = false {
         didSet { if alertCount == 0 { sprite.mood = sleepy ? .sleepy : .calm } }
     }
     var alertCount = 0 {
         didSet {
             sprite.mood = alertCount > 0 ? .alert : (sleepy ? .sleepy : .calm)
+            avatarView?.badge = alertCount
             needsDisplay = true
         }
     }
     var onTap: (() -> Void)?
 
-    func react() { sprite.poke() }
-    func wave() { sprite.wave() }
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        syncAvatar()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Bascule entre l'avatar et l'ancien dessin selon l'habillage choisi.
+    func syncAvatar() {
+        if BudAvatarView.usable {
+            guard avatarView == nil else { return }
+            let v = BudAvatarView(frame: bounds)
+            v.autoresizingMask = [.width, .height]
+            v.badge = alertCount
+            v.onClick = { [weak self] in self?.onTap?() }
+            addSubview(v)
+            avatarView = v
+            needsDisplay = true
+        } else if let v = avatarView {
+            v.removeFromSuperview()
+            avatarView = nil
+            needsDisplay = true
+        }
+    }
+
+    func react() { sprite.poke(); avatarView?.react() }
+    func wave() { sprite.wave(); avatarView?.wave() }
     var musicPlaying: Bool {
         get { sprite.equalizer }
         set { sprite.equalizer = newValue }
     }
 
     func step(follow: Bool) {
+        syncAvatar()
+        guard avatarView == nil else { return }
         if sprite.step(follow: follow, in: self, anchor: NSPoint(x: bounds.midX, y: bounds.midY)) {
             needsDisplay = true
         }
@@ -754,6 +785,8 @@ final class CompanionView: NSView {
     }
 
     override func draw(_ dirty: NSRect) {
+        // L'avatar dessine tout, pastille comprise.
+        guard avatarView == nil else { return }
         sprite.render(in: bounds.insetBy(dx: 1, dy: 1), detail: bounds.width >= 40,
                       glowColor: alertCount > 0 ? warnColor : TH.accent)
         if alertCount > 0 {
@@ -790,7 +823,11 @@ final class Backdrop: NSVisualEffectView {
 }
 
 final class NotchChrome: NSView {
-    var state: NotchState = .collapsed
+    var state: NotchState = .collapsed { didSet { if state != oldValue { layoutAvatar() } } }
+    /// L'avatar Core Animation (habillage « BUDs ») ; nil : l'ancien dessin.
+    private(set) var avatarView: BudAvatarView?
+    /// Un clic sur BUD lui-même (sinon `onClick`, comme le reste de l'île).
+    var onAvatarClick: (() -> Void)?
     var greeting = "Coucou"
     var subtitle = ""
     var mono = ""                      // ligne de commande d'une demande d'agent
@@ -985,7 +1022,9 @@ final class NotchChrome: NSView {
     /// l'ordre, les alertes, la musique en cours, ou l'heure.
     private func drawWings(_ b: NSRect) {
         let wing = (b.width - notchGap) / 2
-        sprite.render(in: budRect(), detail: false, glowColor: alertCount > 0 ? warnColor : TH.accent)
+        if avatarView == nil {
+            sprite.render(in: budRect(), detail: false, glowColor: alertCount > 0 ? warnColor : TH.accent)
+        }
         let right = NSRect(x: b.maxX - wing, y: 0, width: wing, height: b.height)
         let white = NSColor.white
         if alertCount > 0 {
@@ -1071,7 +1110,42 @@ final class NotchChrome: NSView {
         }
     }
 
+    /// Place l'avatar là où BUD se dessinait (`budRect`), oreilles
+    /// comprises ; le crée ou le retire selon l'habillage.
+    func layoutAvatar() {
+        if BudAvatarView.usable {
+            if avatarView == nil {
+                let v = BudAvatarView(frame: .zero)
+                v.onClick = { [weak self] in
+                    guard let s = self else { return }
+                    if let f = s.onAvatarClick { f() } else { s.onClick?() }
+                }
+                addSubview(v)
+                avatarView = v
+                needsDisplay = true
+            }
+        } else if let v = avatarView {
+            v.removeFromSuperview()
+            avatarView = nil
+            needsDisplay = true
+            return
+        }
+        guard let v = avatarView else { return }
+        let hide = state == .open || dropActive
+        if v.isHidden != hide { v.isHidden = hide }
+        guard !hide else { return }
+        let r = BudAvatarView.frame(forBody: budRect().offsetBy(dx: ear, dy: 0)).integral
+        if v.frame != r { v.frame = r }
+        v.showsHalo = state != .collapsed
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        layoutAvatar()
+    }
+
     func step(follow: Bool) {
+        layoutAvatar()
         frames += 1
         phase += alertCount > 0 ? 0.20 : 0.12
         dash += 0.6
@@ -1224,8 +1298,10 @@ final class NotchChrome: NSView {
         if state == .open { return }
 
         if state == .collapsed {
-            sprite.render(in: budRect(), detail: false,
-                          glowColor: alertCount > 0 ? warnColor : TH.accent)
+            if avatarView == nil {
+                sprite.render(in: budRect(), detail: false,
+                              glowColor: alertCount > 0 ? warnColor : TH.accent)
+            }
             // Pendant la lecture, le titre prend la place de l'heure :
             // 214 pt ne suffisent pas pour les deux, et savoir ce qui joue
             // vaut mieux qu'une horloge présente partout ailleurs.
@@ -1293,8 +1369,10 @@ final class NotchChrome: NSView {
         }
 
         // ── Aperçu et carte d'approbation ──
-        sprite.render(in: budRect(), detail: true,
-                    glowColor: alertCount > 0 ? warnColor : TH.accent)
+        if avatarView == nil {
+            sprite.render(in: budRect(), detail: true,
+                          glowColor: alertCount > 0 ? warnColor : TH.accent)
+        }
         // Pages Agents et Chat : ce sont les vues du hub qui dessinent.
         if state == .glance && hubPage != 0 { return }
 

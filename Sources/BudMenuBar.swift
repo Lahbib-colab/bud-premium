@@ -45,6 +45,12 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private var animTimer: Timer?
     private var dot: NSColor?
     private var badge = 0
+    /// L'état partagé de l'avatar, reflété dans l'icône.
+    private var avatarState: BudAvatarState = .idle
+    private var avatarPose = BudAvatarState.idle.pose
+    private var avatarToken: UUID?
+    private var pulseTimer: Timer?
+    private var pulsePhase: CGFloat = 0
     var context = MenuBarContext()
 
     init(item: NSStatusItem, menu: NSMenu) {
@@ -63,7 +69,45 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         }
         // Pas de menu attaché en permanence : le clic gauche ouvre le popover.
         item.menu = nil
+        avatarToken = BudAvatarController.shared.observe { [weak self] c in self?.avatarChanged(c) }
         redraw()
+    }
+
+    deinit { if let t = avatarToken { BudAvatarController.shared.remove(t) } }
+
+    /// L'icône suit l'avatar : sa pose, et une pastille qui bat
+    /// doucement pendant un travail ou une alerte, puis le calme revient.
+    private func avatarChanged(_ c: BudAvatarController) {
+        let (st, pose) = c.current
+        guard st != avatarState || pose != avatarPose else { return }
+        avatarState = st
+        avatarPose = pose
+        let beats = [.thinking, .alert, .dragTarget].contains(st) && !c.reduceMotion
+        if beats && pulseTimer == nil {
+            let t = Timer(timeInterval: 1.0 / 10, repeats: true) { [weak self] _ in
+                guard let s = self else { return }
+                s.pulsePhase += 0.35
+                s.redraw()
+            }
+            t.tolerance = 0.03
+            RunLoop.main.add(t, forMode: .common)
+            pulseTimer = t
+        } else if !beats {
+            pulseTimer?.invalidate()
+            pulseTimer = nil
+        }
+        redraw()
+    }
+
+    /// La couleur de la pastille d'état, ou nil (au calme).
+    private var stateDot: NSColor? {
+        switch avatarState {
+        case .thinking: return NodeStatus.running.color
+        case .alert: return warnColor
+        case .success: return NodeStatus.success.color
+        case .dragTarget: return TH.accent
+        default: return nil
+        }
     }
 
     // ═════════════ L'icône ═════════════
@@ -106,8 +150,31 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         let size = NSSize(width: badge > 0 ? 30 : 22, height: 18)
         let img = NSImage(size: size)
         img.lockFocus()
-        sprite.render(in: NSRect(x: 1, y: 0, width: 18, height: 18), detail: false,
-                      glowColor: badge > 0 ? warnColor : TH.accent)
+        let iconRect = NSRect(x: 1, y: 0, width: 18, height: 18)
+        if BudAvatarView.usable, let pose = BudPose(rawValue: avatarPose) {
+            // La pose de l'état, réduite proprement à la taille de l'icône.
+            let k = NSScreen.main?.backingScaleFactor ?? 2
+            pose.image(forPixels: 18 * k)?.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1,
+                                                 respectFlipped: true,
+                                                 hints: [.interpolation: NSImageInterpolation.high.rawValue])
+        } else {
+            sprite.render(in: iconRect, detail: false, glowColor: badge > 0 ? warnColor : TH.accent)
+        }
+        // L'état : alerte, travail, fichier au-dessus, réussite.
+        if dot == nil, let c = stateDot {
+            let beat = pulseTimer != nil ? 0.55 + 0.45 * abs(sin(pulsePhase)) : 1
+            let r = NSRect(x: 13, y: 0.5, width: 7, height: 7)
+            if avatarState == .alert {
+                c.withAlphaComponent(0.35 * beat).setStroke()
+                let ring = NSBezierPath(ovalIn: r.insetBy(dx: -2, dy: -2))
+                ring.lineWidth = 1.5
+                ring.stroke()
+            }
+            NSColor.black.withAlphaComponent(0.55).setFill()
+            NSBezierPath(ovalIn: r.insetBy(dx: -1, dy: -1)).fill()
+            c.withAlphaComponent(beat).setFill()
+            NSBezierPath(ovalIn: r).fill()
+        }
         if let c = dot {
             let r = NSRect(x: 13, y: 0.5, width: 7, height: 7)
             NSColor.black.withAlphaComponent(0.55).setFill()
@@ -129,7 +196,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         img.unlockFocus()
         img.isTemplate = false
         item.button?.image = img
-        item.button?.setAccessibilityLabel(badge > 0 ? "BUD, \(badge) demande(s) à valider" : "BUD")
+        item.button?.setAccessibilityLabel(badge > 0 ? "BUD, \(badge) demande(s) à valider" : "BUD, \(avatarState.label)")
     }
 
     // ═════════════ Le clic ═════════════
@@ -159,6 +226,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         popover.appearance = NSAppearance(named: TH.dark ? .darkAqua : .aqua)
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        // Ouvrir BUD, c'est avoir vu l'alerte : il se calme.
+        BudAvatarController.shared.acknowledgeAlert()
         sprite.poke()
         redraw()
     }
@@ -264,6 +333,12 @@ final class ProfilePanelController: NSViewController {
         let p = BudPersona.shared.profile
         let face = CompanionView(frame: NSRect(x: pad - 4, y: y - 2, width: 52, height: 52))
         face.alertCount = ctx.pending()
+        // Un clic sur BUD : il réagit, puis ouvre la discussion — l'action
+        // rapide principale.
+        face.onTap = { [weak self] in
+            guard let s = self else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { s.go { s.ctx.openChat(nil) } }
+        }
         v.addSubview(face)
         let x = pad + 56, w = W - x - pad
         let name = p.name.isEmpty ? "Bonjour !" : p.name

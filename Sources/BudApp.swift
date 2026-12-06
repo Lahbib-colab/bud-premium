@@ -441,6 +441,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         chrome.autoresizingMask = [.width, .height]
         chrome.onHover = { [weak self] inside in self?.hover(inside) }
         chrome.onClick = { [weak self] in self?.notchClicked() }
+        // Un clic sur BUD lui-même : l'action rapide principale, la
+        // discussion dans le notch ; dans l'aperçu, bascule Aperçu ↔ Chat.
+        chrome.onAvatarClick = { [weak self] in
+            guard let s = self else { return }
+            switch s.notchState {
+            case .collapsed: s.openHub(.chat)
+            case .glance: s.setHubPage(s.hubPage == .chat ? .overview : .chat)
+            default: break
+            }
+        }
         chrome.onChipClick = { [weak self] i in self?.openChip(i) }
         chrome.onPlayer = { [weak self] a in self?.playerAction(a) }
         chrome.notchGap = notchGap
@@ -644,6 +654,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     // ═══════════════════════════════════════════════════════════
 
     func mood(_ m: BudMood, _ seconds: TimeInterval = 3) {
+        // Chat, Courrier, Flux, OCR, dépôt : leurs humeurs deviennent l'état
+        // de tous les avatars et de l'icône de la barre des menus.
+        BudAvatarController.shared.express(m, for: seconds)
         pill?.mood(m, seconds)
         menuBar?.mood(m, seconds)
         avatar?.sprite.flash(m, for: seconds)
@@ -659,6 +672,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private func demoAnimations() {
         avatar?.sprite.wave()
         chrome.sprite.wave()
+        chrome.avatarView?.wave()
         setStatus(BudPose.available ? "Animation : Salut (\(BudPose.loadedCount)/\(BudPose.allCases.count) expressions)"
                                     : "Animation : Salut (\(BudLottieLibrary.loadedCount)/7 animations vectorielles)")
         let show: [(BudMood, String)] = [
@@ -1000,6 +1014,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         if chrome.musicPlaying != n.playing {
             chrome.musicPlaying = n.playing
             avatar?.musicPlaying = n.playing
+            BudAvatarController.shared.setMusic(n.playing)
             chrome.needsDisplay = true
         }
 
@@ -1906,7 +1921,35 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             s.flowPanel.show(e, hold: hold)
         }
         m.onStatus = { [weak self] line in self?.setStatus(line) }
+        watchAgentsForAvatar()
         flowPanel.refresh()
+    }
+
+    /// Le Flux, vu par l'avatar : un agent qui travaille → « au travail »
+    /// tant qu'il tourne ; un agent qui réussit → un saut joyeux ; la
+    /// Cybersécurité qui trouve quelque chose → l'alerte, tenue jusqu'à ce
+    /// qu'elle soit vue (clic sur BUD, popover) ou que la menace soit
+    /// traitée (nouvelle analyse propre, demande validée).
+    private func watchAgentsForAvatar() {
+        let m = BudAgentManager.shared
+        let avatar = BudAvatarController.shared
+        var last: [String: NodeStatus] = [:]
+        m.observe { id in
+            let now = m.state(id).status
+            let before = last[id] ?? .idle
+            last[id] = now
+            let running = m.agents.contains { m.state($0.id).status == .running }
+            avatar.hold(running ? .thinking : nil, source: "agents")
+            if before == .running && now == .success { avatar.pulse(.success, for: 2.2) }
+            if id == "security" && now != before {
+                switch now {
+                // Une analyse qui échoue (réseau…) n'est pas une menace.
+                case .warning, .needsApproval: avatar.hold(.alert, source: "security")
+                case .success, .idle: avatar.hold(nil, source: "security")
+                case .running, .failure: break
+                }
+            }
+        }
     }
 
     private func wireChat() {
@@ -2519,6 +2562,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private func dragEnter(_ urls: [URL]) {
         if !dragging {
             dragging = true
+            // Un fichier au-dessus de BUD : pupilles dilatées, halo qui bat.
+            BudAvatarController.shared.hold(.dragTarget, source: "drop")
             chrome.dropActive = true
             approvalBar.isHidden = true
             holdUntil = Date().addingTimeInterval(60)
@@ -2538,6 +2583,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     private func dragMove(_ p: NSPoint) {
+        // BUD suit le fichier des yeux.
+        BudAvatarController.shared.setDragPoint(panel.convertPoint(toScreen: host.convert(p, to: nil)))
         guard !dropTargets.isHidden else { return }
         dropTargets.frame = host.bounds.insetBy(dx: ear, dy: 0)
         dropTargets.track(host.convert(p, to: dropTargets))
@@ -2545,6 +2592,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func dragExit() {
         dragging = false
+        BudAvatarController.shared.hold(nil, source: "drop")
+        BudAvatarController.shared.setDragPoint(nil)
         chrome.dropActive = false
         dropTargets.isHidden = true
         holdUntil = Date().addingTimeInterval(0.4)
@@ -2939,6 +2988,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                     // notch pour aller au menu n'ouvre plus rien.
                     setPeek(true)
                     chrome.sprite.wave()
+                    chrome.avatarView?.wave()
+        chrome.avatarView?.wave()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                         guard let s = self, s.peeking, s.notchState == .collapsed, s.mouseInside() else { return }
                         let g = timeGreeting()
@@ -3365,6 +3416,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     // ═══════════ Boucles ═══════════
 
     @objc private func animate() {
+        BudAvatarView.followsGlobalCursor = state.followMouse
         chrome.step(follow: state.followMouse)
         if notchState == .open {
             avatar.step(follow: state.followMouse)
@@ -3419,6 +3471,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         updateFullscreenVisibility()
         let hr = Calendar.current.component(.hour, from: now)
         avatar?.sleepy = (hr >= 23 || hr < 5) && pendingAgents == 0
+        BudAvatarController.shared.setSleep((hr >= 23 || hr < 5) && pendingAgents == 0)
 
         if notchState != .collapsed || ticks % 5 == 0 { refreshChips() }
         if ticks % 60 == 0 { checkLowDisk(); normalizeSessions() }
