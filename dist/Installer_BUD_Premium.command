@@ -1634,13 +1634,18 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         content.addSubview(updateBanner)
         wireUpdates()
 
-        let closeBtn = GlassButton(frame: NSRect(x: W - 46, y: H - 44, width: 32, height: 28),
-                                   title: "", icon: "chevron.up")
+        // Pilule et Réduire vivent dans la marge du haut, au-dessus des
+        // panneaux : posés à cheval sur leur bord, ils recouvraient la
+        // pastille du bandeau (« Vert menthe ») et les boutons de droite
+        // de plusieurs onglets (Maison, Flux, tuiles de Courrier…).
+        let closeBtn = GlassButton(frame: NSRect(x: W - 58, y: H - 20, width: 34, height: 18),
+                                   title: "", icon: "chevron.up", compact: true)
+        closeBtn.toolTip = "Réduire BUD dans le notch"
         closeBtn.onClick = { [weak self] _ in self?.collapse() }
         content.addSubview(closeBtn)
         // Détacher BUD en pilule flottante (ou le rattacher au notch).
-        let pillBtn = GlassButton(frame: NSRect(x: W - 84, y: H - 44, width: 32, height: 28),
-                                  title: "", icon: "capsule")
+        let pillBtn = GlassButton(frame: NSRect(x: W - 98, y: H - 20, width: 34, height: 18),
+                                  title: "", icon: "capsule", compact: true)
         pillBtn.toolTip = "Pilule flottante libre : détacher BUD du notch"
         pillBtn.onClick = { [weak self] _ in self?.togglePillMode() }
         content.addSubview(pillBtn)
@@ -6780,6 +6785,276 @@ final class AutomationEditor: NSViewController, NSTextFieldDelegate {
     private func close() { Self.popover?.close() }
 }
 EOF_BUDAUTOMATIONSVIEW_SWIFT
+
+cat << 'EOF_BUDBODYMOTION_SWIFT' > "$SRC_DIR/BudBodyMotion.swift"
+import Foundation
+import CoreGraphics
+
+// ═══════════════════════════════════════════════════════════
+//  Le corps de BUD : un mouvement physique, pas une sinusoïde
+//
+//  Les 30 expressions sont des images fixes. Ce qui les rend vivantes
+//  tient ici, en quelques ressorts et un peu de gravité :
+//    • la respiration est asymétrique (on inspire plus vite qu'on
+//      n'expire) et jamais tout à fait régulière ;
+//    • le volume se conserve : s'étirer amincit, s'écraser élargit ;
+//    • un saut part d'un accroupissement (anticipation), décolle étiré,
+//      retombe par gravité et s'écrase à l'impact, d'autant plus fort
+//      que la chute était rapide ;
+//    • le poids passe d'un pied à l'autre, le corps penche vers le
+//      curseur et suit avec un temps de retard (inertie) ;
+//    • chaque changement d'expression commence par un petit tassement,
+//      qui masque le passage d'une image à l'autre ;
+//    • les yeux ouverts clignent, à intervalles irréguliers, parfois
+//      deux fois de suite — fermeture rapide, réouverture plus lente.
+//
+//  CoreGraphics et Foundation seulement : la CI simule ce mouvement
+//  et rend des images réelles des expressions qui bougent et clignent.
+// ═══════════════════════════════════════════════════════════
+
+/// Un œil ouvert d'une expression, et la peau qui l'entoure (toile 240 × 240, Y vers le bas).
+struct BudEye: Codable {
+    let x: CGFloat, y: CGFloat, rx: CGFloat, ry: CGFloat
+    let skin: [CGFloat]
+}
+
+enum BudEyes {
+    /// Les yeux de chaque expression, lus dans `budx-eyes.json`.
+    static func load(_ data: Data) -> [String: [BudEye]] {
+        (try? JSONDecoder().decode([String: [BudEye]].self, from: data)) ?? [:]
+    }
+
+    /// Dessine les paupières dans le repère de la toile (240 × 240, Y vers
+    /// le bas) : elles descendent de `closed` (0 ouvert, 1 fermé) ; fermées,
+    /// un trait courbe dit l'œil clos.
+    static func drawLids(_ eyes: [BudEye], closed: CGFloat, in ctx: CGContext) {
+        guard closed > 0.02 else { return }
+        for e in eyes {
+            let s = e.skin
+            let skin = CGColor(srgbRed: s.first ?? 0.93, green: s.count > 1 ? s[1] : 0.93, blue: s.count > 2 ? s[2] : 0.95, alpha: 1)
+            let light = CGColor(srgbRed: min(1, (s.first ?? 0.93) + 0.04), green: min(1, (s.count > 1 ? s[1] : 0.93) + 0.04),
+                                blue: min(1, (s.count > 2 ? s[2] : 0.95) + 0.04), alpha: 1)
+            let eye = CGRect(x: e.x - e.rx, y: e.y - e.ry, width: e.rx * 2, height: e.ry * 2)
+            ctx.saveGState()
+            ctx.addEllipse(in: eye)
+            ctx.clip()
+            // La paupière descend du haut de l'œil, bord légèrement arrondi.
+            let bottom = eye.minY + eye.height * min(1, closed * 1.08)
+            let lid = CGMutablePath()
+            lid.move(to: CGPoint(x: eye.minX - 2, y: eye.minY - 2))
+            lid.addLine(to: CGPoint(x: eye.maxX + 2, y: eye.minY - 2))
+            lid.addLine(to: CGPoint(x: eye.maxX + 2, y: bottom - e.ry * 0.18))
+            lid.addQuadCurve(to: CGPoint(x: eye.minX - 2, y: bottom - e.ry * 0.18),
+                             control: CGPoint(x: e.x, y: bottom + e.ry * 0.22))
+            lid.closeSubpath()
+            ctx.addPath(lid)
+            ctx.clip()
+            if let g = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: [light, skin] as CFArray,
+                                  locations: [0, 1]) {
+                ctx.drawLinearGradient(g, start: CGPoint(x: e.x, y: eye.minY), end: CGPoint(x: e.x, y: eye.maxY), options: [])
+            }
+            ctx.restoreGState()
+            // Le bord de la paupière : une ombre fine, puis le trait de l'œil clos.
+            let edge = min(1, max(0, (closed - 0.55) / 0.45))
+            if edge > 0 {
+                ctx.saveGState()
+                ctx.setStrokeColor(CGColor(srgbRed: 0.16, green: 0.16, blue: 0.20, alpha: 0.85 * edge))
+                ctx.setLineWidth(max(1.4, e.rx * 0.22))
+                ctx.setLineCap(.round)
+                let y = e.y + e.ry * 0.25
+                ctx.move(to: CGPoint(x: e.x - e.rx * 0.85, y: y - e.ry * 0.08))
+                ctx.addQuadCurve(to: CGPoint(x: e.x + e.rx * 0.85, y: y - e.ry * 0.08),
+                                 control: CGPoint(x: e.x, y: y + e.ry * 0.38))
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+        }
+    }
+}
+
+struct BudBodyMotion {
+    /// La façon de bouger d'une expression.
+    enum Style { case breathe, bounce, wave, shake, pop, sob, sway, wobble }
+
+    /// La transformation à appliquer, autour des pieds : décalages en
+    /// centièmes de la taille (y vers le haut), rotation en radians,
+    /// étirements (1 = repos).
+    struct Pose { var dx: CGFloat; var dy: CGFloat; var rot: CGFloat; var sx: CGFloat; var sy: CGFloat }
+
+    private(set) var style: Style = .breathe
+    private(set) var t: CGFloat = 0
+    private var since: CGFloat = 0
+    // Ressorts : hauteur et vitesse de saut, écrasement, inclinaison, décalage.
+    private var y: CGFloat = 0, vy: CGFloat = 0
+    private var sq: CGFloat = 0, vsq: CGFloat = 0
+    private var lean: CGFloat = 0, vlean: CGFloat = 0
+    private var dx: CGFloat = 0, vdx: CGFloat = 0
+    private var tremor: CGFloat = 0
+    // Les événements à venir.
+    private var nextHop: CGFloat = 0.4
+    private var crouchUntil: CGFloat = -1
+    private var nextHiccup: CGFloat = 0.3
+    private var burstUntil: CGFloat = 0, nextBurst: CGFloat = 0
+    private var nextBlink: CGFloat = 1.6
+    private var blinkStart: CGFloat = -10
+    private var secondBlink = false
+    private var breathPeriod: CGFloat = 3.4
+    private var breathPhase: CGFloat = 0
+    private var rng: UInt64
+
+    /// Les yeux se ferment (0 ouvert, 1 fermé).
+    private(set) var blink: CGFloat = 0
+
+    init(seed: UInt64 = UInt64.random(in: 1...UInt64.max)) { rng = seed | 1 }
+
+    /// Un nombre pseudo-aléatoire dans [a, b] (graine fixe en test).
+    private mutating func rand(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17
+        return a + (b - a) * CGFloat(rng % 1_000_000) / 1_000_000
+    }
+
+    /// Une nouvelle expression : un petit tassement (qui masque le passage
+    /// d'une image à l'autre), puis l'élan propre à la pose.
+    mutating func enter(_ s: Style) {
+        style = s
+        since = t
+        vsq -= 1.4
+        switch s {
+        case .pop:
+            vy = max(vy, 72)            // sursaut
+            vsq += 2.6
+            tremor = 1
+        case .bounce:
+            nextHop = t + 0.12
+        case .sob:
+            nextHiccup = t + 0.25
+        case .shake:
+            burstUntil = t + 0.55
+            nextBurst = t + rand(1.3, 2.0)
+        default:
+            break
+        }
+        breathPeriod = s == .sway ? 4.8 : (s == .bounce ? 2.2 : 3.4)
+    }
+
+    /// Avance de `dt` secondes. `look` : -1…1, le curseur à gauche ou à
+    /// droite ; `canBlink` : la pose a des yeux ouverts.
+    mutating func step(_ dt: CGFloat, look: CGFloat = 0, canBlink: Bool = true) {
+        // Deux sous-pas : les ressorts raides restent stables à 30 i/s.
+        let h = dt / 2
+        for _ in 0..<2 { substep(h, look: look) }
+        updateBlink(canBlink: canBlink && style != .sway)
+    }
+
+    private mutating func substep(_ dt: CGFloat, look: CGFloat) {
+        t += dt
+        let u = t - since
+        let tau = 2 * CGFloat.pi
+
+        // Respiration : inspiration rapide, expiration lente, rythme qui flotte.
+        breathPhase += dt / breathPeriod * (1 + 0.08 * sin(t * 0.37) + 0.05 * sin(t * 0.91 + 1))
+        let p = breathPhase.truncatingRemainder(dividingBy: 1)
+        func smooth(_ x: CGFloat) -> CGFloat { x * x * (3 - 2 * x) }
+        let breath = p < 0.4 ? smooth(p / 0.4) : 1 - smooth((p - 0.4) / 0.6)
+        let amp: CGFloat = style == .sway ? 0.034 : (style == .breathe || style == .wave ? 0.020 : 0.012)
+
+        // Cibles des ressorts.
+        var sqTarget = amp * (breath - 0.5) * 2
+        var leanTarget = look * 0.045 + 0.007 * sin(t * 0.53) + 0.004 * sin(t * 1.37 + 2)   // le poids qui change de pied
+        var dxTarget = look * 1.1 + 0.5 * sin(t * 0.41)
+
+        switch style {
+        case .wave:
+            leanTarget += 0.075 * sin(tau * 1.5 * u)
+        case .sway:
+            leanTarget += 0.045 * sin(tau * u / 5.2)
+            dxTarget += 0.8 * sin(tau * u / 5.2 - 0.6)
+        case .wobble:
+            // Le tournis : le corps décrit un cercle, la tête suit en retard.
+            let w = tau * 1.05 * u
+            dxTarget += 2.2 * cos(w)
+            leanTarget += 0.12 * sin(w - 0.5)
+            sqTarget += 0.02 * sin(2 * w)
+        case .shake:
+            if t >= nextBurst { burstUntil = t + rand(0.35, 0.6); nextBurst = t + rand(1.2, 2.2) }
+            let on: CGFloat = t < burstUntil ? 1 : 0
+            tremor += (on - tremor) * min(1, dt * 18)
+            sqTarget -= 0.025 * tremor   // le corps se raidit, tassé
+        case .pop:
+            tremor *= exp(-dt * 2.2)
+        case .sob:
+            if t >= nextHiccup {
+                // Un hoquet : petite secousse vers le haut puis tassement.
+                vsq -= 1.1
+                vy += 22
+                nextHiccup = t + rand(0.32, 0.7)
+            }
+        case .bounce:
+            if y <= 0 && vy <= 0 {
+                if crouchUntil < 0 && t >= nextHop {
+                    crouchUntil = t + 0.075     // anticipation : on s'accroupit d'abord
+                    vsq -= 1.8
+                } else if crouchUntil >= 0 && t >= crouchUntil {
+                    crouchUntil = -1
+                    vy = 92 * rand(0.82, 1.18)   // décollage, étiré
+                    vsq += 2.6
+                }
+            }
+        case .breathe:
+            break
+        }
+
+        // Gravité et sol : la chute se termine par un écrasement.
+        if y > 0 || vy > 0 {
+            vy -= 880 * dt
+            y += vy * dt
+            if y <= 0 {
+                let impact = -vy
+                y = 0; vy = 0
+                vsq -= impact * 0.026
+                nextHop = t + rand(0.1, 0.32)
+            }
+        }
+
+        // Ressorts amortis (sous-amortis : un peu de « gelée »).
+        func spring(_ x: inout CGFloat, _ v: inout CGFloat, _ target: CGFloat, _ k: CGFloat, _ zeta: CGFloat) {
+            let c = 2 * zeta * sqrt(k)
+            v += ((target - x) * k - v * c) * dt
+            x += v * dt
+        }
+        spring(&sq, &vsq, sqTarget, 260, 0.38)
+        spring(&lean, &vlean, leanTarget, 55, 0.55)
+        spring(&dx, &vdx, dxTarget, 40, 0.75)
+        sq = max(-0.22, min(0.22, sq))
+    }
+
+    private mutating func updateBlink(canBlink: Bool) {
+        guard canBlink else { blink = 0; nextBlink = max(nextBlink, t + 0.8); return }
+        if t >= nextBlink && t - blinkStart > 0.4 {
+            blinkStart = t
+            secondBlink = rand(0, 1) < 0.18
+            nextBlink = t + (secondBlink ? 0.32 : rand(2.4, 5.8))
+        }
+        // Fermeture en 60 ms, tenue 30 ms, réouverture en 110 ms.
+        let a = t - blinkStart
+        if a < 0.06 { blink = a / 0.06 }
+        else if a < 0.09 { blink = 1 }
+        else if a < 0.20 { let k = (a - 0.09) / 0.11; blink = 1 - k * k * (3 - 2 * k) }
+        else { blink = 0 }
+    }
+
+    /// La transformation du moment. Le volume est conservé : étiré en
+    /// hauteur, le corps s'amincit d'autant.
+    var pose: Pose {
+        let tau = 2 * CGFloat.pi
+        let shiver = tremor * (1.2 * sin(tau * 11 * t) + 0.6 * sin(tau * 17.3 * t + 1))
+        let sy = 1 + sq
+        let sx = 1 / sqrt(max(0.5, sy))
+        let lift = max(0, sq) * 2      // en s'étirant, le corps monte un peu
+        return Pose(dx: dx + shiver, dy: y + lift, rot: lean + tremor * 0.012 * sin(tau * 13 * t), sx: sx, sy: sy)
+    }
+}
+EOF_BUDBODYMOTION_SWIFT
 
 cat << 'EOF_BUDCAPTURE_SWIFT' > "$SRC_DIR/BudCapture.swift"
 import Foundation
@@ -12028,8 +12303,8 @@ enum BudPose: String, CaseIterable {
     case cool, endormi, bisou, baille, etourdi, idee, triste, inquiet, clinOeil = "clin-oeil", rire
     case boude, taquin, adore, choque, gene, stresse, determine, pleure, furieux, dort
 
-    /// Le mouvement qui fait vivre la pose.
-    enum Motion { case breathe, bounce, wave, shake, sob, sway, wobble, pop }
+    /// Le mouvement qui fait vivre la pose (voir BudBodyMotion).
+    typealias Motion = BudBodyMotion.Style
 
     var motion: Motion {
         switch self {
@@ -12044,6 +12319,14 @@ enum BudPose: String, CaseIterable {
     }
 
     var image: NSImage? { BudArt.letter("budx-\(rawValue)") }
+
+    /// Les yeux ouverts de la pose (pour le clignement), s'il y en a.
+    var eyes: [BudEye]? { BudPose.eyeTable[rawValue] }
+    private static let eyeTable: [String: [BudEye]] = {
+        guard let u = Bundle.main.url(forResource: "budx-eyes", withExtension: "json"),
+              let d = try? Data(contentsOf: u) else { return [:] }
+        return BudEyes.load(d)
+    }()
 
     /// Disponible si chaque expression est dans les ressources de l'app.
     static var available: Bool { loadedCount == allCases.count }
@@ -12418,6 +12701,7 @@ final class BudSprite {
         sway += velSway * dt
         if !equalizer && abs(sway) < 0.05 && abs(velSway) < 0.05 { sway = 0; velSway = 0 }
 
+        if BudSprite.style == .animated && BudPose.available { stepPose(dt) }
         return true   // la respiration anime en continu, très légèrement
     }
 
@@ -12582,42 +12866,27 @@ final class BudSprite {
         }
     }
 
-    /// Le mouvement d'une pose, `u` secondes après son entrée : décalages
-    /// (en centièmes de la taille), rotation, étirements.
-    private func motion(_ p: BudPose, _ u: CGFloat, waving: Bool)
-        -> (dx: CGFloat, dy: CGFloat, rot: CGFloat, sx: CGFloat, sy: CGFloat) {
-        let tau = 2 * CGFloat.pi
-        // L'entrée : un petit « pop » amorti.
-        let pop = 1 - 0.07 * exp(-9 * u) * cos(16 * u)
-        var dx: CGFloat = 0, dy: CGFloat = 0, rot: CGFloat = 0, sx = pop, sy = pop
-        switch waving ? .wave : p.motion {
-        case .breathe:
-            let b = sin(tau * u / 3.2)
-            dy = 0.8 * b; sy *= 1 + 0.016 * b; sx *= 1 - 0.006 * b
-        case .bounce:
-            let b = abs(sin(.pi * 1.7 * u))
-            let squash = pow(1 - b, 4)
-            dy = 4.5 * b; sy *= 1 - 0.06 * squash; sx *= 1 + 0.05 * squash
-        case .wave:
-            rot = 0.07 * sin(tau * 1.6 * u)
-            dy = 1.2 * abs(sin(tau * 1.6 * u))
-        case .shake:
-            let burst: CGFloat = u.truncatingRemainder(dividingBy: 1.7) < 0.5 ? 1 : 0
-            dx = 1.4 * sin(tau * 11 * u) * burst
-            sy *= 1 + 0.01 * sin(tau * u / 1.7)
-        case .pop:
-            dx = 0.8 * sin(tau * 13 * u) * max(0, 1 - u / 0.7)
-            sy *= 1 + 0.012 * sin(tau * u / 2.4)
-        case .sob:
-            let b = abs(sin(tau * 2.1 * u))
-            dy = 1.1 * b; sy *= 1 - 0.018 * b
-        case .sway:
-            let b = sin(tau * u / 4.6)
-            rot = 0.035 * b; sy *= 1 + 0.022 * b; dy = 0.5 * b
-        case .wobble:
-            rot = 0.11 * sin(tau * 1.1 * u); dx = 1.8 * cos(tau * 1.1 * u)
+    private var body = BudBodyMotion()
+    private var bodyWaving = false
+
+    /// Avance l'expression et le corps (appelé par `step`, à 30 i/s).
+    private func stepPose(_ dt: CGFloat) {
+        let t = clock
+        let target = currentPose(t)
+        let waving = Date() < helloUntil && target == .joyeux
+        if target != pose {
+            posePrev = pose
+            posePrevSince = t
+            pose = target
+            poseSince = t
+            body.enter(waving ? .wave : target.motion)
+            bodyWaving = waving
+        } else if waving != bodyWaving {
+            body.enter(waving ? .wave : target.motion)
+            bodyWaving = waving
         }
-        return (dx, dy, rot, sx, sy)
+        // Le regard suit le curseur : le corps penche de ce côté.
+        body.step(dt, look: max(-1, min(1, lookX)), canBlink: pose.eyes != nil && posePrev == nil)
     }
 
     /// Dessine l'expression du moment, animée, avec un fondu au changement
@@ -12626,16 +12895,9 @@ final class BudSprite {
     func drawPoses(in rect: NSRect, detail: Bool, glowColor: NSColor) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let t = clock
-        let target = currentPose(t)
-        if target != pose {
-            posePrev = pose
-            posePrevSince = poseSince
-            pose = target
-            poseSince = t
-        }
-        let mix = min(1, (t - poseSince) / 0.18)
+        // Fondu bref : il a lieu pendant le tassement d'entrée, qui le masque.
+        let mix = min(1, (t - poseSince) / 0.12)
         if mix >= 1 { posePrev = nil }
-        let waving = Date() < helloUntil && pose == .joyeux
 
         let side = min(rect.width, rect.height)
         let s = side * 0.80
@@ -12658,23 +12920,34 @@ final class BudSprite {
         }
 
         let speak = BudSprite.speechLevel * 0.035
+        let m = body.pose
         // Le pivot : sous les pieds, pour que s'écraser et rebondir partent du sol.
         let foot = NSPoint(x: rect.midX, y: rect.midY - up * D * 0.43)
-
-        func paint(_ p: BudPose, since: CGFloat, alpha: CGFloat) {
-            guard let img = p.image else { return }
-            let m = motion(p, t - since, waving: waving && p == .joyeux)
+        ctx.saveGState()
+        ctx.translateBy(x: foot.x + sway * (s / 160) + m.dx * unit, y: foot.y + (jump + m.dy * unit) * up)
+        ctx.rotate(by: (tilt + m.rot) * up)
+        ctx.scaleBy(x: scaleX * m.sx * (1 - speak * 0.4), y: scaleY * m.sy * (1 + speak))
+        let r = NSRect(x: -D / 2, y: flipped ? -D * 0.93 : -D * 0.07, width: D, height: D)
+        func paint(_ p: BudPose, alpha: CGFloat) {
+            p.image?.draw(in: r, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
+                          hints: [.interpolation: NSImageInterpolation.high.rawValue])
+        }
+        if let prev = posePrev { paint(prev, alpha: 1 - mix) }
+        paint(pose, alpha: posePrev == nil ? 1 : mix)
+        // Les paupières, dans le repère de la toile (240 × 240, Y vers le bas).
+        if posePrev == nil, body.blink > 0.02, let eyes = pose.eyes {
             ctx.saveGState()
-            ctx.translateBy(x: foot.x + sway * (s / 160) + m.dx * unit, y: foot.y + (jump + m.dy * unit) * up)
-            ctx.rotate(by: (tilt + m.rot) * up)
-            ctx.scaleBy(x: scaleX * m.sx * (1 - speak * 0.4), y: scaleY * m.sy * (1 + speak))
-            let r = NSRect(x: -D / 2, y: flipped ? -D * 0.93 : -D * 0.07, width: D, height: D)
-            img.draw(in: r, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
-                     hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            if flipped {
+                ctx.translateBy(x: r.minX, y: r.minY)
+                ctx.scaleBy(x: D / 240, y: D / 240)
+            } else {
+                ctx.translateBy(x: r.minX, y: r.maxY)
+                ctx.scaleBy(x: D / 240, y: -D / 240)
+            }
+            BudEyes.drawLids(eyes, closed: body.blink, in: ctx)
             ctx.restoreGState()
         }
-        if let prev = posePrev { paint(prev, since: posePrevSince, alpha: 1 - mix) }
-        paint(pose, since: poseSince, alpha: posePrev == nil ? 1 : mix)
+        ctx.restoreGState()
     }
 
     func drawLogo(in rect: NSRect) {
@@ -43009,6 +43282,7 @@ final class ToggleRow: NSView {
         self.iconName = icon
         super.init(frame: frame)
         wantsLayer = true
+        toolTip = title
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -43053,15 +43327,18 @@ final class ToggleRow: NSView {
         card.lineWidth = 1
         card.stroke()
 
-        drawSymbol(iconName, center: NSPoint(x: r.minX + (r.width < 230 ? 18 : 20), y: r.midY),
-                   size: r.width < 230 ? 12.5 : 13, weight: .semibold,
+        // Étroite (quatre colonnes), la rangée resserre icône et interrupteur
+        // pour laisser au libellé la place de s'écrire en entier.
+        let narrow = r.width < 230
+        let tight = r.width < 175
+        drawSymbol(iconName, center: NSPoint(x: r.minX + (tight ? 14 : (narrow ? 18 : 20)), y: r.midY),
+                   size: tight ? 11.5 : (narrow ? 12.5 : 13), weight: .semibold,
                    color: isOn ? TH.accent : TH.dim(0.45))
 
         // Interrupteur, réduit quand la rangée est étroite
-        let narrow = r.width < 230
-        let tw: CGFloat = narrow ? 34 : 40
-        let th: CGFloat = narrow ? 19 : 22
-        let track = NSRect(x: r.maxX - tw - 12, y: r.midY - th / 2, width: tw, height: th)
+        let tw: CGFloat = tight ? 30 : (narrow ? 34 : 40)
+        let th: CGFloat = tight ? 17 : (narrow ? 19 : 22)
+        let track = NSRect(x: r.maxX - tw - (tight ? 8 : 12), y: r.midY - th / 2, width: tw, height: th)
         if isOn || knobT > 0.01 {
             TH.fill(0.12).setFill()
             capsule(track).fill()
@@ -43077,10 +43354,24 @@ final class ToggleRow: NSView {
         NSColor.white.withAlphaComponent(TH.dark ? 0.95 : 1).setFill()
         NSBezierPath(ovalIn: knob).fill()
 
-        let labelX = r.minX + (narrow ? 34 : 38)
-        let labelMax = max(10, track.minX - labelX - 8)
-        drawString(title, in: NSRect(x: labelX, y: r.midY - 8, width: labelMax, height: 16),
-                   size: narrow ? 11 : 11.5, weight: .medium, color: isOn ? TH.text : TH.dim(0.65))
+        let labelX = r.minX + (tight ? 26 : (narrow ? 34 : 38))
+        let labelMax = max(10, track.minX - labelX - (tight ? 5 : 8))
+        let size: CGFloat = tight ? 10.5 : (narrow ? 11 : 11.5)
+        let color = isOn ? TH.text : TH.dim(0.65)
+        if textWidth(title, size: size, weight: .medium) <= labelMax {
+            drawString(title, in: NSRect(x: labelX, y: r.midY - 8, width: labelMax, height: 16),
+                       size: size, weight: .medium, color: color)
+        } else {
+            // Trop long pour une ligne : deux lignes, coupées entre les mots.
+            let para = NSMutableParagraphStyle()
+            para.lineBreakMode = .byWordWrapping
+            para.lineHeightMultiple = 0.92
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size - 0.5, weight: .medium),
+                                                        .foregroundColor: color, .paragraphStyle: para]
+            let box = NSRect(x: labelX, y: r.midY - 13.5, width: labelMax, height: 27)
+            (title as NSString).draw(with: box, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                                     attributes: attrs)
+        }
     }
 }
 
@@ -47799,12 +48090,12 @@ if [ -d "$ART_DIR" ]; then
     && echo "Illustrations et son copiés." || echo "Rien à copier depuis Art." 
   # Les animations Lottie du compagnon (habillage « Animé »).
   N_ANIM=0
-  for J in "$ART_DIR"/bud_*.json; do
+  for J in "$ART_DIR"/bud_*.json "$ART_DIR"/budx-*.json; do
     [ -f "$J" ] || continue
     cp -f "$J" "$APP_DIR/Contents/Resources/"
     N_ANIM=$((N_ANIM + 1))
   done
-  echo "Animations Lottie copiées : $N_ANIM."
+  echo "Animations et repères copiés : $N_ANIM fichiers."
 else
   # Sans illustrations, l'habillage « Logo » retombe sur le dessin
   # vectoriel et le démarrage se passe du splash. Rien ne casse.
@@ -98903,6 +99194,63 @@ InAiOnsiYSI6MCwiayI6WzAsMF19LCJhIjp7ImEiOjAsImsiOlswLDBdfSwicyI6eyJhIjowLCJr
 IjpbMTAwLDEwMF19LCJyIjp7ImEiOjAsImsiOjB9LCJvIjp7ImEiOjAsImsiOjEwMH0sInNrIjp7
 ImEiOjAsImsiOjB9LCJzYSI6eyJhIjowLCJrIjowfSwibm0iOiJUcmFuc2Zvcm0ifV0sImlwIjow
 LCJvcCI6MTgwLCJzdCI6MCwiYm0iOjB9XSwibWFya2VycyI6W119
+EOF_BUDART_9X4
+
+base64 -D > "$ART_DIR/budx-eyes.json" << 'EOF_BUDART_9X4'
+ewogImNob3F1ZSI6IFsKICB7CiAgICJ4IjogMTAxLjQsCiAgICJ5IjogMTA0LjAsCiAgICJyeCI6
+IDkuNSwKICAgInJ5IjogMTIuNSwKICAgInNraW4iOiBbCiAgICAwLjg0MSwKICAgIDAuODM5LAog
+ICAgMC44NgogICBdCiAgfSwKICB7CiAgICJ4IjogMTMyLjIsCiAgICJ5IjogMTA0LjEsCiAgICJy
+eCI6IDkuNSwKICAgInJ5IjogMTIuNSwKICAgInNraW4iOiBbCiAgICAwLjgxNCwKICAgIDAuODEs
+CiAgICAwLjgzMgogICBdCiAgfQogXSwKICJlbWVydmVpbGxlIjogWwogIHsKICAgIngiOiAxMDQu
+OSwKICAgInkiOiAxMDkuMCwKICAgInJ4IjogOS4wLAogICAicnkiOiAxMS41LAogICAic2tpbiI6
+IFsKICAgIDAuODQ0LAogICAgMC44NDIsCiAgICAwLjg2NAogICBdCiAgfSwKICB7CiAgICJ4Ijog
+MTM0LjksCiAgICJ5IjogMTA4LjksCiAgICJyeCI6IDkuMCwKICAgInJ5IjogMTEuNSwKICAgInNr
+aW4iOiBbCiAgICAwLjgyLAogICAgMC44MTgsCiAgICAwLjgzNgogICBdCiAgfQogXSwKICJmYWNo
+ZSI6IFsKICB7CiAgICJ4IjogMTA1LjMsCiAgICJ5IjogMTEzLjIsCiAgICJyeCI6IDEyLjUsCiAg
+ICJyeSI6IDE0LjUsCiAgICJza2luIjogWwogICAgMC44NzUsCiAgICAwLjg3MSwKICAgIDAuODk0
+CiAgIF0KICB9LAogIHsKICAgIngiOiAxMzUuNywKICAgInkiOiAxMTMuMCwKICAgInJ4IjogMTIu
+NSwKICAgInJ5IjogMTQuNSwKICAgInNraW4iOiBbCiAgICAwLjgwMiwKICAgIDAuNzg2LAogICAg
+MC44MDkKICAgXQogIH0KIF0sCiAiZ2VuZSI6IFsKICB7CiAgICJ4IjogMTA1LjksCiAgICJ5Ijog
+MTExLjMsCiAgICJyeCI6IDkuMCwKICAgInJ5IjogMTIuMCwKICAgInNraW4iOiBbCiAgICAwLjgy
+OCwKICAgIDAuODI1LAogICAgMC44NDgKICAgXQogIH0sCiAgewogICAieCI6IDEzNC40LAogICAi
+eSI6IDExMS4zLAogICAicngiOiA4LjUsCiAgICJyeSI6IDEyLjAsCiAgICJza2luIjogWwogICAg
+MC44NSwKICAgIDAuODQ3LAogICAgMC44NjkKICAgXQogIH0KIF0sCiAiaWRlZSI6IFsKICB7CiAg
+ICJ4IjogMTA0LjcsCiAgICJ5IjogMTA3LjIsCiAgICJyeCI6IDExLjAsCiAgICJyeSI6IDEzLjAs
+CiAgICJza2luIjogWwogICAgMC44NjksCiAgICAwLjg2NiwKICAgIDAuODg2CiAgIF0KICB9LAog
+IHsKICAgIngiOiAxMzQuNSwKICAgInkiOiAxMDYuOSwKICAgInJ4IjogMTEuMCwKICAgInJ5Ijog
+MTMuNSwKICAgInNraW4iOiBbCiAgICAwLjgxOCwKICAgIDAuODE2LAogICAgMC44MzcKICAgXQog
+IH0KIF0sCiAiaW5xdWlldCI6IFsKICB7CiAgICJ4IjogMTA1LjEsCiAgICJ5IjogMTA4LjksCiAg
+ICJyeCI6IDkuMCwKICAgInJ5IjogMTEuNSwKICAgInNraW4iOiBbCiAgICAwLjg0MSwKICAgIDAu
+ODM3LAogICAgMC44NTgKICAgXQogIH0sCiAgewogICAieCI6IDEzNC41LAogICAieSI6IDEwOC43
+LAogICAicngiOiA5LjUsCiAgICJyeSI6IDExLjUsCiAgICJza2luIjogWwogICAgMC44MzgsCiAg
+ICAwLjgzMiwKICAgIDAuODUxCiAgIF0KICB9CiBdLAogInF1ZXN0aW9uIjogWwogIHsKICAgIngi
+OiAxMDUuOSwKICAgInkiOiAxMTIuNywKICAgInJ4IjogOS4wLAogICAicnkiOiAxMS41LAogICAi
+c2tpbiI6IFsKICAgIDAuODQ4LAogICAgMC44NDYsCiAgICAwLjg2OQogICBdCiAgfSwKICB7CiAg
+ICJ4IjogMTM1LjgsCiAgICJ5IjogMTEyLjcsCiAgICJyeCI6IDkuMCwKICAgInJ5IjogMTEuNSwK
+ICAgInNraW4iOiBbCiAgICAwLjgzNSwKICAgIDAuODMyLAogICAgMC44NTQKICAgXQogIH0KIF0s
+CiAic2FsdXQiOiBbCiAgewogICAieCI6IDEwNC44LAogICAieSI6IDExMi40LAogICAicngiOiA5
+LjAsCiAgICJyeSI6IDEyLjAsCiAgICJza2luIjogWwogICAgMC44MzcsCiAgICAwLjgzMywKICAg
+IDAuODU1CiAgIF0KICB9LAogIHsKICAgIngiOiAxMzUuMiwKICAgInkiOiAxMTIuMywKICAgInJ4
+IjogOS41LAogICAicnkiOiAxMi4wLAogICAic2tpbiI6IFsKICAgIDAuODIyLAogICAgMC44MTcs
+CiAgICAwLjg0CiAgIF0KICB9CiBdLAogInNjZXB0aXF1ZSI6IFsKICB7CiAgICJ4IjogMTA1LjYs
+CiAgICJ5IjogMTExLjEsCiAgICJyeCI6IDkuMCwKICAgInJ5IjogMTEuNSwKICAgInNraW4iOiBb
+CiAgICAwLjgzOCwKICAgIDAuODM0LAogICAgMC44NTcKICAgXQogIH0sCiAgewogICAieCI6IDEz
+NC45LAogICAieSI6IDExMC4zLAogICAicngiOiAxMS4wLAogICAicnkiOiAxMy4wLAogICAic2tp
+biI6IFsKICAgIDAuODA4LAogICAgMC44MDcsCiAgICAwLjgyOAogICBdCiAgfQogXSwKICJzdHJl
+c3NlIjogWwogIHsKICAgIngiOiAxMDUuNSwKICAgInkiOiAxMDUuNiwKICAgInJ4IjogOS41LAog
+ICAicnkiOiAxMi41LAogICAic2tpbiI6IFsKICAgIDAuODA4LAogICAgMC44MiwKICAgIDAuODU2
+CiAgIF0KICB9LAogIHsKICAgIngiOiAxMzYuOCwKICAgInkiOiAxMDUuNywKICAgInJ4IjogMTAu
+MCwKICAgInJ5IjogMTIuNSwKICAgInNraW4iOiBbCiAgICAwLjgxMywKICAgIDAuODE5LAogICAg
+MC44NQogICBdCiAgfQogXSwKICJzdXJwcmlzIjogWwogIHsKICAgIngiOiAxMTMuMywKICAgInki
+OiAxMTQuNSwKICAgInJ4IjogOS41LAogICAicnkiOiAxMi4wLAogICAic2tpbiI6IFsKICAgIDAu
+ODQsCiAgICAwLjgzNCwKICAgIDAuODU4CiAgIF0KICB9LAogIHsKICAgIngiOiAxNDQuMiwKICAg
+InkiOiAxMTQuNCwKICAgInJ4IjogOS41LAogICAicnkiOiAxMi4wLAogICAic2tpbiI6IFsKICAg
+IDAuODMyLAogICAgMC44MjUsCiAgICAwLjg0OAogICBdCiAgfQogXSwKICJ0cmlzdGUiOiBbCiAg
+ewogICAieCI6IDEwNC44LAogICAieSI6IDEwNy4xLAogICAicngiOiAxMi4wLAogICAicnkiOiAx
+NC4wLAogICAic2tpbiI6IFsKICAgIDAuODczLAogICAgMC44NjgsCiAgICAwLjg5MwogICBdCiAg
+fSwKICB7CiAgICJ4IjogMTM1LjYsCiAgICJ5IjogMTA3LjAsCiAgICJyeCI6IDExLjUsCiAgICJy
+eSI6IDE0LjAsCiAgICJza2luIjogWwogICAgMC44MTgsCiAgICAwLjgxNywKICAgIDAuODM0CiAg
+IF0KICB9CiBdCn0=
 EOF_BUDART_9X4
 
 chmod +x "$SUPPORT_DIR/build.sh"

@@ -1485,6 +1485,7 @@ final class ToggleRow: NSView {
         self.iconName = icon
         super.init(frame: frame)
         wantsLayer = true
+        toolTip = title
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -1529,15 +1530,18 @@ final class ToggleRow: NSView {
         card.lineWidth = 1
         card.stroke()
 
-        drawSymbol(iconName, center: NSPoint(x: r.minX + (r.width < 230 ? 18 : 20), y: r.midY),
-                   size: r.width < 230 ? 12.5 : 13, weight: .semibold,
+        // Étroite (quatre colonnes), la rangée resserre icône et interrupteur
+        // pour laisser au libellé la place de s'écrire en entier.
+        let narrow = r.width < 230
+        let tight = r.width < 175
+        drawSymbol(iconName, center: NSPoint(x: r.minX + (tight ? 14 : (narrow ? 18 : 20)), y: r.midY),
+                   size: tight ? 11.5 : (narrow ? 12.5 : 13), weight: .semibold,
                    color: isOn ? TH.accent : TH.dim(0.45))
 
         // Interrupteur, réduit quand la rangée est étroite
-        let narrow = r.width < 230
-        let tw: CGFloat = narrow ? 34 : 40
-        let th: CGFloat = narrow ? 19 : 22
-        let track = NSRect(x: r.maxX - tw - 12, y: r.midY - th / 2, width: tw, height: th)
+        let tw: CGFloat = tight ? 30 : (narrow ? 34 : 40)
+        let th: CGFloat = tight ? 17 : (narrow ? 19 : 22)
+        let track = NSRect(x: r.maxX - tw - (tight ? 8 : 12), y: r.midY - th / 2, width: tw, height: th)
         if isOn || knobT > 0.01 {
             TH.fill(0.12).setFill()
             capsule(track).fill()
@@ -1553,10 +1557,24 @@ final class ToggleRow: NSView {
         NSColor.white.withAlphaComponent(TH.dark ? 0.95 : 1).setFill()
         NSBezierPath(ovalIn: knob).fill()
 
-        let labelX = r.minX + (narrow ? 34 : 38)
-        let labelMax = max(10, track.minX - labelX - 8)
-        drawString(title, in: NSRect(x: labelX, y: r.midY - 8, width: labelMax, height: 16),
-                   size: narrow ? 11 : 11.5, weight: .medium, color: isOn ? TH.text : TH.dim(0.65))
+        let labelX = r.minX + (tight ? 26 : (narrow ? 34 : 38))
+        let labelMax = max(10, track.minX - labelX - (tight ? 5 : 8))
+        let size: CGFloat = tight ? 10.5 : (narrow ? 11 : 11.5)
+        let color = isOn ? TH.text : TH.dim(0.65)
+        if textWidth(title, size: size, weight: .medium) <= labelMax {
+            drawString(title, in: NSRect(x: labelX, y: r.midY - 8, width: labelMax, height: 16),
+                       size: size, weight: .medium, color: color)
+        } else {
+            // Trop long pour une ligne : deux lignes, coupées entre les mots.
+            let para = NSMutableParagraphStyle()
+            para.lineBreakMode = .byWordWrapping
+            para.lineHeightMultiple = 0.92
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size - 0.5, weight: .medium),
+                                                        .foregroundColor: color, .paragraphStyle: para]
+            let box = NSRect(x: labelX, y: r.midY - 13.5, width: labelMax, height: 27)
+            (title as NSString).draw(with: box, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                                     attributes: attrs)
+        }
     }
 }
 

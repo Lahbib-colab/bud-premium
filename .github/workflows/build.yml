@@ -144,6 +144,12 @@ jobs:
           xcrun swiftc -O Sources/BudLottie.swift Tests/lottie/main.swift -o "$RUNNER_TEMP/lottietest"
           "$RUNNER_TEMP/lottietest" Art "$RUNNER_TEMP/lottie-sheet.png"
 
+      - name: Test du mouvement de BUD (ressorts, sauts, clignements)
+        if: matrix.os == 'macos-latest'
+        run: |
+          xcrun swiftc -O Sources/BudBodyMotion.swift Tests/motion/main.swift -o "$RUNNER_TEMP/motiontest"
+          "$RUNNER_TEMP/motiontest" Art "$RUNNER_TEMP/motion.png"
+
       - name: Planche des animations
         if: matrix.os == 'macos-latest' && always()
         uses: actions/upload-artifact@v4

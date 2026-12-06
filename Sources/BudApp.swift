@@ -976,13 +976,18 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         content.addSubview(updateBanner)
         wireUpdates()
 
-        let closeBtn = GlassButton(frame: NSRect(x: W - 46, y: H - 44, width: 32, height: 28),
-                                   title: "", icon: "chevron.up")
+        // Pilule et Réduire vivent dans la marge du haut, au-dessus des
+        // panneaux : posés à cheval sur leur bord, ils recouvraient la
+        // pastille du bandeau (« Vert menthe ») et les boutons de droite
+        // de plusieurs onglets (Maison, Flux, tuiles de Courrier…).
+        let closeBtn = GlassButton(frame: NSRect(x: W - 58, y: H - 20, width: 34, height: 18),
+                                   title: "", icon: "chevron.up", compact: true)
+        closeBtn.toolTip = "Réduire BUD dans le notch"
         closeBtn.onClick = { [weak self] _ in self?.collapse() }
         content.addSubview(closeBtn)
         // Détacher BUD en pilule flottante (ou le rattacher au notch).
-        let pillBtn = GlassButton(frame: NSRect(x: W - 84, y: H - 44, width: 32, height: 28),
-                                  title: "", icon: "capsule")
+        let pillBtn = GlassButton(frame: NSRect(x: W - 98, y: H - 20, width: 34, height: 18),
+                                  title: "", icon: "capsule", compact: true)
         pillBtn.toolTip = "Pilule flottante libre : détacher BUD du notch"
         pillBtn.onClick = { [weak self] _ in self?.togglePillMode() }
         content.addSubview(pillBtn)

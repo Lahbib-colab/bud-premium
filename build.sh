@@ -310,12 +310,12 @@ if [ -d "$ART_DIR" ]; then
     && echo "Illustrations et son copiés." || echo "Rien à copier depuis Art." 
   # Les animations Lottie du compagnon (habillage « Animé »).
   N_ANIM=0
-  for J in "$ART_DIR"/bud_*.json; do
+  for J in "$ART_DIR"/bud_*.json "$ART_DIR"/budx-*.json; do
     [ -f "$J" ] || continue
     cp -f "$J" "$APP_DIR/Contents/Resources/"
     N_ANIM=$((N_ANIM + 1))
   done
-  echo "Animations Lottie copiées : $N_ANIM."
+  echo "Animations et repères copiés : $N_ANIM fichiers."
 else
   # Sans illustrations, l'habillage « Logo » retombe sur le dessin
   # vectoriel et le démarrage se passe du splash. Rien ne casse.

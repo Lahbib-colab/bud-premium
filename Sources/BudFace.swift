@@ -51,8 +51,8 @@ enum BudPose: String, CaseIterable {
     case cool, endormi, bisou, baille, etourdi, idee, triste, inquiet, clinOeil = "clin-oeil", rire
     case boude, taquin, adore, choque, gene, stresse, determine, pleure, furieux, dort
 
-    /// Le mouvement qui fait vivre la pose.
-    enum Motion { case breathe, bounce, wave, shake, sob, sway, wobble, pop }
+    /// Le mouvement qui fait vivre la pose (voir BudBodyMotion).
+    typealias Motion = BudBodyMotion.Style
 
     var motion: Motion {
         switch self {
@@ -67,6 +67,14 @@ enum BudPose: String, CaseIterable {
     }
 
     var image: NSImage? { BudArt.letter("budx-\(rawValue)") }
+
+    /// Les yeux ouverts de la pose (pour le clignement), s'il y en a.
+    var eyes: [BudEye]? { BudPose.eyeTable[rawValue] }
+    private static let eyeTable: [String: [BudEye]] = {
+        guard let u = Bundle.main.url(forResource: "budx-eyes", withExtension: "json"),
+              let d = try? Data(contentsOf: u) else { return [:] }
+        return BudEyes.load(d)
+    }()
 
     /// Disponible si chaque expression est dans les ressources de l'app.
     static var available: Bool { loadedCount == allCases.count }
@@ -441,6 +449,7 @@ final class BudSprite {
         sway += velSway * dt
         if !equalizer && abs(sway) < 0.05 && abs(velSway) < 0.05 { sway = 0; velSway = 0 }
 
+        if BudSprite.style == .animated && BudPose.available { stepPose(dt) }
         return true   // la respiration anime en continu, très légèrement
     }
 
@@ -605,42 +614,27 @@ final class BudSprite {
         }
     }
 
-    /// Le mouvement d'une pose, `u` secondes après son entrée : décalages
-    /// (en centièmes de la taille), rotation, étirements.
-    private func motion(_ p: BudPose, _ u: CGFloat, waving: Bool)
-        -> (dx: CGFloat, dy: CGFloat, rot: CGFloat, sx: CGFloat, sy: CGFloat) {
-        let tau = 2 * CGFloat.pi
-        // L'entrée : un petit « pop » amorti.
-        let pop = 1 - 0.07 * exp(-9 * u) * cos(16 * u)
-        var dx: CGFloat = 0, dy: CGFloat = 0, rot: CGFloat = 0, sx = pop, sy = pop
-        switch waving ? .wave : p.motion {
-        case .breathe:
-            let b = sin(tau * u / 3.2)
-            dy = 0.8 * b; sy *= 1 + 0.016 * b; sx *= 1 - 0.006 * b
-        case .bounce:
-            let b = abs(sin(.pi * 1.7 * u))
-            let squash = pow(1 - b, 4)
-            dy = 4.5 * b; sy *= 1 - 0.06 * squash; sx *= 1 + 0.05 * squash
-        case .wave:
-            rot = 0.07 * sin(tau * 1.6 * u)
-            dy = 1.2 * abs(sin(tau * 1.6 * u))
-        case .shake:
-            let burst: CGFloat = u.truncatingRemainder(dividingBy: 1.7) < 0.5 ? 1 : 0
-            dx = 1.4 * sin(tau * 11 * u) * burst
-            sy *= 1 + 0.01 * sin(tau * u / 1.7)
-        case .pop:
-            dx = 0.8 * sin(tau * 13 * u) * max(0, 1 - u / 0.7)
-            sy *= 1 + 0.012 * sin(tau * u / 2.4)
-        case .sob:
-            let b = abs(sin(tau * 2.1 * u))
-            dy = 1.1 * b; sy *= 1 - 0.018 * b
-        case .sway:
-            let b = sin(tau * u / 4.6)
-            rot = 0.035 * b; sy *= 1 + 0.022 * b; dy = 0.5 * b
-        case .wobble:
-            rot = 0.11 * sin(tau * 1.1 * u); dx = 1.8 * cos(tau * 1.1 * u)
+    private var body = BudBodyMotion()
+    private var bodyWaving = false
+
+    /// Avance l'expression et le corps (appelé par `step`, à 30 i/s).
+    private func stepPose(_ dt: CGFloat) {
+        let t = clock
+        let target = currentPose(t)
+        let waving = Date() < helloUntil && target == .joyeux
+        if target != pose {
+            posePrev = pose
+            posePrevSince = t
+            pose = target
+            poseSince = t
+            body.enter(waving ? .wave : target.motion)
+            bodyWaving = waving
+        } else if waving != bodyWaving {
+            body.enter(waving ? .wave : target.motion)
+            bodyWaving = waving
         }
-        return (dx, dy, rot, sx, sy)
+        // Le regard suit le curseur : le corps penche de ce côté.
+        body.step(dt, look: max(-1, min(1, lookX)), canBlink: pose.eyes != nil && posePrev == nil)
     }
 
     /// Dessine l'expression du moment, animée, avec un fondu au changement
@@ -649,16 +643,9 @@ final class BudSprite {
     func drawPoses(in rect: NSRect, detail: Bool, glowColor: NSColor) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let t = clock
-        let target = currentPose(t)
-        if target != pose {
-            posePrev = pose
-            posePrevSince = poseSince
-            pose = target
-            poseSince = t
-        }
-        let mix = min(1, (t - poseSince) / 0.18)
+        // Fondu bref : il a lieu pendant le tassement d'entrée, qui le masque.
+        let mix = min(1, (t - poseSince) / 0.12)
         if mix >= 1 { posePrev = nil }
-        let waving = Date() < helloUntil && pose == .joyeux
 
         let side = min(rect.width, rect.height)
         let s = side * 0.80
@@ -681,23 +668,34 @@ final class BudSprite {
         }
 
         let speak = BudSprite.speechLevel * 0.035
+        let m = body.pose
         // Le pivot : sous les pieds, pour que s'écraser et rebondir partent du sol.
         let foot = NSPoint(x: rect.midX, y: rect.midY - up * D * 0.43)
-
-        func paint(_ p: BudPose, since: CGFloat, alpha: CGFloat) {
-            guard let img = p.image else { return }
-            let m = motion(p, t - since, waving: waving && p == .joyeux)
+        ctx.saveGState()
+        ctx.translateBy(x: foot.x + sway * (s / 160) + m.dx * unit, y: foot.y + (jump + m.dy * unit) * up)
+        ctx.rotate(by: (tilt + m.rot) * up)
+        ctx.scaleBy(x: scaleX * m.sx * (1 - speak * 0.4), y: scaleY * m.sy * (1 + speak))
+        let r = NSRect(x: -D / 2, y: flipped ? -D * 0.93 : -D * 0.07, width: D, height: D)
+        func paint(_ p: BudPose, alpha: CGFloat) {
+            p.image?.draw(in: r, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
+                          hints: [.interpolation: NSImageInterpolation.high.rawValue])
+        }
+        if let prev = posePrev { paint(prev, alpha: 1 - mix) }
+        paint(pose, alpha: posePrev == nil ? 1 : mix)
+        // Les paupières, dans le repère de la toile (240 × 240, Y vers le bas).
+        if posePrev == nil, body.blink > 0.02, let eyes = pose.eyes {
             ctx.saveGState()
-            ctx.translateBy(x: foot.x + sway * (s / 160) + m.dx * unit, y: foot.y + (jump + m.dy * unit) * up)
-            ctx.rotate(by: (tilt + m.rot) * up)
-            ctx.scaleBy(x: scaleX * m.sx * (1 - speak * 0.4), y: scaleY * m.sy * (1 + speak))
-            let r = NSRect(x: -D / 2, y: flipped ? -D * 0.93 : -D * 0.07, width: D, height: D)
-            img.draw(in: r, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true,
-                     hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            if flipped {
+                ctx.translateBy(x: r.minX, y: r.minY)
+                ctx.scaleBy(x: D / 240, y: D / 240)
+            } else {
+                ctx.translateBy(x: r.minX, y: r.maxY)
+                ctx.scaleBy(x: D / 240, y: -D / 240)
+            }
+            BudEyes.drawLids(eyes, closed: body.blink, in: ctx)
             ctx.restoreGState()
         }
-        if let prev = posePrev { paint(prev, since: posePrevSince, alpha: 1 - mix) }
-        paint(pose, since: poseSince, alpha: posePrev == nil ? 1 : mix)
+        ctx.restoreGState()
     }
 
     func drawLogo(in rect: NSRect) {
