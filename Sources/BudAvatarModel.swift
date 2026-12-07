@@ -23,14 +23,15 @@ import CoreGraphics
 // ═══════════════════════════════════════════════════════════
 
 enum BudAvatarState: String, CaseIterable {
-    case idle, hover, curious, dragTarget, thinking, alert, success, music, sleep
+    case idle, hover, curious, dragTarget, thinking, alert, success, music, sleep, listening
 
     /// Qui l'emporte quand plusieurs choses arrivent en même temps.
     var priority: Int {
         switch self {
-        case .alert: return 8
-        case .dragTarget: return 7
-        case .success: return 6
+        case .alert: return 9
+        case .dragTarget: return 8
+        case .success: return 7
+        case .listening: return 6
         case .thinking: return 5
         case .curious: return 4
         case .hover: return 3
@@ -43,7 +44,7 @@ enum BudAvatarState: String, CaseIterable {
     /// La pose 3D de l'état (nom de fichier `budx-<pose>.png`).
     var pose: String {
         switch self {
-        case .idle, .hover: return "joyeux"
+        case .idle, .hover, .listening: return "joyeux"
         case .curious: return "question"
         case .dragTarget: return "emerveille"
         case .thinking: return "sceptique"
@@ -63,6 +64,7 @@ enum BudAvatarState: String, CaseIterable {
         case .success: return (0.36, 0.86, 0.52)      // vert
         case .music: return (0.78, 0.48, 1.0)         // violet
         case .curious: return (0.30, 0.86, 0.80)
+        case .listening: return (0.36, 0.76, 1.0)     // ondes sonores
         case .idle, .hover, .sleep: return nil
         }
     }
@@ -90,7 +92,7 @@ enum BudAvatarState: String, CaseIterable {
     var pupil: CGFloat {
         switch self {
         case .dragTarget: return 1.30
-        case .curious, .hover: return 1.12
+        case .curious, .hover, .listening: return 1.12
         case .alert: return 0.82
         default: return 1
         }
@@ -99,7 +101,7 @@ enum BudAvatarState: String, CaseIterable {
     /// Le regard s'ouvre (étirement vertical de l'œil).
     var eyeOpen: CGFloat {
         switch self {
-        case .hover, .curious: return 1.10
+        case .hover, .curious, .listening: return 1.10
         case .dragTarget, .alert: return 1.14
         default: return 1
         }
@@ -128,6 +130,7 @@ enum BudAvatarState: String, CaseIterable {
         case .success: return "content, c'est réussi"
         case .music: return "écoute de la musique"
         case .sleep: return "en veille"
+        case .listening: return "écoute la musique pour l'identifier"
         }
     }
 }

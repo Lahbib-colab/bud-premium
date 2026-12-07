@@ -931,7 +931,13 @@ final class MusicPanelView: NSView {
                               title: "Autoriser l'automatisation", icon: "lock.open", prominent: true)
         authBtn.onClick = { [weak self] _ in self?.openAutomationSettings() }
         authBtn.isHidden = true
-        bottomButtons = [openBtn, refreshBtn, authBtn]
+        // Identifier ce qui joue autour de soi (radio, enceinte, film) : le
+        // micro, quelques secondes, et AudD.
+        let identifyBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: 100, height: 36),
+                                      title: "Identifier un morceau", icon: "waveform.and.magnifyingglass")
+        identifyBtn.toolTip = "Écouter avec le micro et retrouver le titre"
+        identifyBtn.onClick = { [weak self] _ in self?.showRecognizer() }
+        bottomButtons = [identifyBtn, openBtn, refreshBtn, authBtn]
         bottomButtons.forEach {
             $0.frame.size.width = $0.idealWidth()
             addSubview($0)
@@ -939,6 +945,57 @@ final class MusicPanelView: NSView {
         layoutBottom()
 
         followSystemVolume()
+    }
+
+    /// « C'est quoi cette musique ? » depuis le chat : BUD écoute, puis
+    /// répond dans la discussion.
+    private func identifyFromChat() -> String {
+        let svc = MusicRecognitionService.shared
+        if svc.isBusy { return "J'écoute déjà : la réponse arrive." }
+        guard svc.hasKey else {
+            return "Il me faut d'abord une clé AudD : onglet Musique → « Identifier un morceau » pour la saisir (elle va dans le Trousseau, pas dans la discussion)."
+        }
+        svc.reset()
+        svc.start { phase in
+            var msg: ChatMsg
+            switch phase {
+            case .matched(let t):
+                var line = "C'est « \(t.title) »\(t.artist.isEmpty ? "" : " de \(t.artist)")"
+                if !t.subtitle.isEmpty { line += " (\(t.subtitle))" }
+                if !t.genres.isEmpty { line += " — \(t.genres.prefix(2).joined(separator: ", "))" }
+                msg = ChatMsg(fromBud: true, text: line + ".", date: Date())
+                var acts: [ChatAction] = []
+                if let am = t.appleMusicURL {
+                    acts.append(ChatAction(title: "Ouvrir dans Apple Music", icon: "music.note",
+                                           perform: { _ = NSWorkspace.shared.open(am) }))
+                }
+                if let page = t.pageURL {
+                    acts.append(ChatAction(title: "Page du morceau", icon: "link",
+                                           perform: { _ = NSWorkspace.shared.open(page) }))
+                }
+                msg.actions = acts
+            case .noMatch:
+                msg = ChatMsg(fromBud: true, text: "Je n'ai pas reconnu le morceau. Rapprochez le micro de la musique et redemandez-moi.", date: Date())
+            case let .failed(text, _):
+                msg = ChatMsg(fromBud: true, text: text, date: Date())
+            case .needsKey:
+                msg = ChatMsg(fromBud: true, text: "Il me faut une clé AudD : onglet Musique → « Identifier un morceau ».", date: Date())
+            default:
+                return   // annulé
+            }
+            ChatStore.shared.append(msg)
+        }
+        return "J'écoute… \(Int(MusicRecognitionService.maxDuration)) secondes au plus. Approchez le micro de la musique."
+    }
+
+    /// La fiche « Identifier un morceau », par-dessus le panneau.
+    func showRecognizer(listen: Bool = false) {
+        if let o = subviews.first(where: { $0 is RecognizeOverlay }) {
+            o.removeFromSuperview()
+        }
+        let o = RecognizeOverlay(frame: bounds)
+        addSubview(o)
+        if listen && MusicRecognitionService.shared.hasKey { MusicRecognitionService.shared.start() }
     }
 
     /// Les actions du bas, centrées : celles qui sont visibles seulement.
@@ -1218,6 +1275,13 @@ final class MusicPanelView: NSView {
         case "open":
             MusicBridge.launch()
             return "J'ouvre Musique."
+        case "identify":
+            return identifyFromChat()
+        case "identify-auto":
+            if last.playing && last.hasTrack {
+                return "Dans Musique : \(last.oneLine). Pour identifier une autre musique autour de vous, dites « identifie ce morceau »."
+            }
+            return identifyFromChat()
         default:
             refresh()
             if !MusicBridge.running() { return "Musique est fermée." }

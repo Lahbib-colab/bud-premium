@@ -2,6 +2,27 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.47 — Identifier un morceau
+
+**Musique → « Identifier un morceau »** : BUD écoute avec le micro et retrouve le titre de ce qui passe autour de vous (radio, enceinte, film, café).
+
+- **Le déroulé** : vérification de la clé, du micro et de son autorisation, puis écoute (niveau du micro en direct, durée). Une première recherche part à 6 s ; si rien n'est trouvé, l'écoute continue et une seconde part à 11 s avec tout l'extrait. Le micro est coupé dès qu'un morceau est trouvé.
+- **La carte du morceau** : pochette, titre, artiste, album, genres, moment de l'extrait ; **Ouvrir dans Apple Music**, **Page du morceau** (toutes les plateformes), **Copier**, **Recommencer**.
+- **Depuis le chat** : « identifie ce morceau », « shazam », « qu'est-ce qui passe à la radio ? » — BUD écoute et répond dans la discussion, avec les mêmes boutons. « C'est quoi cette musique ? » donne le morceau de Musique s'il en joue un, sinon BUD écoute.
+- **BUD écoute aussi** : nouvel état d'avatar, tête penchée l'oreille tendue, regard fixé de côté, ondes qui partent de lui ; puis le saut de la réussite si le morceau est trouvé, et retour au calme sinon. Dans la barre des menus, une **pastille rouge bat tant que le micro est ouvert**.
+
+**Pourquoi AudD et pas ShazamKit.** Apple ne laisse ShazamKit identifier un morceau que pour les apps signées avec un compte Apple Developer où le service ShazamKit est activé ; BUD étant signé sans compte, Shazam répondrait par l'erreur 202. AudD fonctionne tel quel, avec une clé que vous créez sur son tableau de bord (service payant à la requête, selon votre forfait).
+
+**Confidentialité et sécurité.**
+- La clé AudD se saisit dans la fiche, dans un champ masqué ; elle est rangée dans le **Trousseau** (Mac déverrouillé seulement, jamais synchronisée), jamais dans un fichier ni dans la discussion. « Changer la clé » et « Supprimer la clé » sont dans la fiche.
+- BUD n'écoute **que quand vous le demandez**, 11 secondes au plus, au plus deux requêtes. L'extrait reste en mémoire, part dans le corps d'une requête HTTPS (la clé aussi, jamais dans l'URL), et n'est jamais écrit sur le disque.
+- **Micro coupé sur-le-champ** (moteur arrêté, écoute retirée) à l'annulation, à la fermeture de la fiche, en changeant d'onglet, en repliant BUD, et en quittant l'application.
+- Le texte d'autorisation du micro le dit désormais.
+
+**Ce qui ne marche pas, dit clairement** : pas de micro branché (le cas d'un Mac mini sans micro externe), micro refusé (avec un bouton vers le bon volet des Réglages), entrée muette, pas de connexion, AudD injoignable ou trop lent, clé refusée (avec « Changer la clé ») ou forfait épuisé, extrait trop court, aucun morceau reconnu.
+
+- La CI vérifie la lecture des réponses d'AudD (morceau, aucun résultat, erreurs sous leurs deux formes, réponse non JSON), la pochette, l'extrait WAV et le formulaire envoyé.
+
 ## 26.46 — BUD danse au rythme, et selon le genre
 
 **Neuf façons de danser**, choisies d'après le genre du morceau dans Musique :

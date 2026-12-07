@@ -82,7 +82,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         guard st != avatarState || pose != avatarPose else { return }
         avatarState = st
         avatarPose = pose
-        let beats = [.thinking, .alert, .dragTarget].contains(st) && !c.reduceMotion
+        let beats = [.thinking, .alert, .dragTarget, .listening].contains(st) && !c.reduceMotion
         if beats && pulseTimer == nil {
             let t = Timer(timeInterval: 1.0 / 10, repeats: true) { [weak self] _ in
                 guard let s = self else { return }
@@ -106,6 +106,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         case .alert: return warnColor
         case .success: return NodeStatus.success.color
         case .dragTarget: return TH.accent
+        // Le micro est ouvert : rouge, comme le témoin du système.
+        case .listening: return NSColor.systemRed
         default: return nil
         }
     }

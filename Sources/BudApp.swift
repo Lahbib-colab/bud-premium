@@ -267,7 +267,11 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
     }
 
-    func applicationWillTerminate(_ n: Notification) { BudStore.shared.save(state) }
+    func applicationWillTerminate(_ n: Notification) {
+        // Micro coupé net, même au milieu d'une écoute.
+        MusicRecognitionService.shared.cancel()
+        BudStore.shared.save(state)
+    }
 
     // ═══════════ Thème ═══════════
 
@@ -2919,6 +2923,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             if opening { chatPanel.claimVoice() }
         }
         chrome.state = s
+        // Le grand panneau se ferme : une écoute en cours s'arrête avec lui,
+        // micro coupé sur-le-champ.
+        if s != .open { MusicRecognitionService.shared.cancel() }
         // L'aperçu porte l'en-tête à onglets ; replié, il revient à l'Aperçu.
         if s != .glance && hubPage != .overview {
             hubPage = .overview

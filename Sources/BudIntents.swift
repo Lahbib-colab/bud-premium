@@ -324,15 +324,30 @@ struct MusicIntent: IntentHandler {
                                      "ce morceau", "cette chanson", "on ecoute quoi", "c est quoi ce titre"]
 
     func score(_ u: Utterance) -> Double {
-        grade(u, strong: Self.nowPlaying + ["musique", "morceau suivant", "chanson suivante", "morceau precedent",
+        grade(u, strong: Self.nowPlaying + Self.identify + Self.identifyMaybe + ["musique", "morceau suivant", "chanson suivante", "morceau precedent",
                                             "lecture aleatoire", "playlist"],
               normal: ["chanson", "morceau", "volume", "aleatoire", "shuffle"],
               normalWords: ["suivant", "precedent"],
               weakWords: ["joue", "pause", "reprends", "reprend", "lecture"])
     }
 
+    /// Identifier ce qui joue autour de soi (le micro), pas ce que joue
+    /// Musique : « identifie ce morceau », « shazam », « c'est quoi cette
+    /// musique qui passe ».
+    private static let identify = ["identifie ce morceau", "identifie cette musique", "identifie la musique",
+                                   "identifie cette chanson", "identifie le morceau", "identifier un morceau",
+                                   "identifier ce morceau", "identifier la musique", "identifier cette chanson",
+                                   "reconnais ce morceau", "reconnais cette musique", "reconnais la musique",
+                                   "reconnais cette chanson", "shazam", "qui passe a la radio"]
+    /// Ambigu : si Musique joue, c'est sans doute son morceau ; sinon, BUD
+    /// écoute ce qui passe autour.
+    private static let identifyMaybe = ["c est quoi cette musique", "quelle est cette musique",
+                                        "quelle est cette chanson", "musique qui passe", "chanson qui passe"]
+
     func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
         let m = ctx.actions.music
+        if u.has(Self.identify) { return m("identify") }
+        if u.has(Self.identifyMaybe) { return m("identify-auto") }
         if u.has(Self.nowPlaying) { return m("status") }
         if u.has(["aleatoire", "shuffle"]) { return m("shuffle") }
         if u.hasWord(["suivant", "suivante", "next", "passe"]) { return m("next") }

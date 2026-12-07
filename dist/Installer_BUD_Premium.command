@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.46 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.47 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -925,7 +925,11 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
     }
 
-    func applicationWillTerminate(_ n: Notification) { BudStore.shared.save(state) }
+    func applicationWillTerminate(_ n: Notification) {
+        // Micro coupé net, même au milieu d'une écoute.
+        MusicRecognitionService.shared.cancel()
+        BudStore.shared.save(state)
+    }
 
     // ═══════════ Thème ═══════════
 
@@ -3577,6 +3581,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             if opening { chatPanel.claimVoice() }
         }
         chrome.state = s
+        // Le grand panneau se ferme : une écoute en cours s'arrête avec lui,
+        // micro coupé sur-le-champ.
+        if s != .open { MusicRecognitionService.shared.cancel() }
         // L'aperçu porte l'en-tête à onglets ; replié, il revient à l'Aperçu.
         if s != .glance && hubPage != .overview {
             hubPage = .overview
@@ -7391,14 +7398,15 @@ import CoreGraphics
 // ═══════════════════════════════════════════════════════════
 
 enum BudAvatarState: String, CaseIterable {
-    case idle, hover, curious, dragTarget, thinking, alert, success, music, sleep
+    case idle, hover, curious, dragTarget, thinking, alert, success, music, sleep, listening
 
     /// Qui l'emporte quand plusieurs choses arrivent en même temps.
     var priority: Int {
         switch self {
-        case .alert: return 8
-        case .dragTarget: return 7
-        case .success: return 6
+        case .alert: return 9
+        case .dragTarget: return 8
+        case .success: return 7
+        case .listening: return 6
         case .thinking: return 5
         case .curious: return 4
         case .hover: return 3
@@ -7411,7 +7419,7 @@ enum BudAvatarState: String, CaseIterable {
     /// La pose 3D de l'état (nom de fichier `budx-<pose>.png`).
     var pose: String {
         switch self {
-        case .idle, .hover: return "joyeux"
+        case .idle, .hover, .listening: return "joyeux"
         case .curious: return "question"
         case .dragTarget: return "emerveille"
         case .thinking: return "sceptique"
@@ -7431,6 +7439,7 @@ enum BudAvatarState: String, CaseIterable {
         case .success: return (0.36, 0.86, 0.52)      // vert
         case .music: return (0.78, 0.48, 1.0)         // violet
         case .curious: return (0.30, 0.86, 0.80)
+        case .listening: return (0.36, 0.76, 1.0)     // ondes sonores
         case .idle, .hover, .sleep: return nil
         }
     }
@@ -7458,7 +7467,7 @@ enum BudAvatarState: String, CaseIterable {
     var pupil: CGFloat {
         switch self {
         case .dragTarget: return 1.30
-        case .curious, .hover: return 1.12
+        case .curious, .hover, .listening: return 1.12
         case .alert: return 0.82
         default: return 1
         }
@@ -7467,7 +7476,7 @@ enum BudAvatarState: String, CaseIterable {
     /// Le regard s'ouvre (étirement vertical de l'œil).
     var eyeOpen: CGFloat {
         switch self {
-        case .hover, .curious: return 1.10
+        case .hover, .curious, .listening: return 1.10
         case .dragTarget, .alert: return 1.14
         default: return 1
         }
@@ -7496,6 +7505,7 @@ enum BudAvatarState: String, CaseIterable {
         case .success: return "content, c'est réussi"
         case .music: return "écoute de la musique"
         case .sleep: return "en veille"
+        case .listening: return "écoute la musique pour l'identifier"
         }
     }
 }
@@ -8603,6 +8613,7 @@ final class BudAvatarView: NSView {
             keys.forEach { l.removeAnimation(forKey: $0) }
         }
         rigs.forEach { $0.pupil.removeAnimation(forKey: "think"); $0.glints.removeAnimation(forKey: "think") }
+        stopRipples()
 
         // Le regard s'ouvre, les pupilles se dilatent, les paupières se
         // posent — sur un ressort.
@@ -8615,7 +8626,8 @@ final class BudAvatarView: NSView {
         brows.opacity = s == .alert ? 1 : 0
         // Tête penchée de la curiosité ; sinon droite (le regard ajoute
         // ensuite sa légère inclinaison).
-        tilt.setValue(s == .curious ? 0.09 : 0, forKeyPath: "transform.rotation.z")
+        // À l'écoute, il tend l'oreille de l'autre côté.
+        tilt.setValue(s == .curious ? 0.09 : (s == .listening ? -0.08 : 0), forKeyPath: "transform.rotation.z")
         CATransaction.commit()
         rigs.forEach { $0.setLid(lidRest(s), animated: animated) }
 
@@ -8713,10 +8725,69 @@ final class BudAvatarView: NSView {
             }
         case .dragTarget:
             if !reduce { pulseHalo(period: 0.55, low: 0.55, grow: true) }
+        case .listening:
+            // Le regard fixé de côté, vers ce qu'il écoute, et des ondes
+            // qui partent de lui.
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.3)
+            rigs.forEach { $0.setGaze(CGPoint(x: 0.6, y: 0.3)) }
+            CATransaction.commit()
+            if !reduce {
+                pulseHalo(period: 1.4, low: 0.5)
+                startRipples()
+            }
         case .curious, .hover, .idle, .sleep:
             break
         }
         scheduleBlink()
+    }
+
+    // ═════════ Ondes (écoute) ═════════
+
+    private var ripples: [CAShapeLayer] = []
+
+    /// Trois cercles qui s'élargissent et s'effacent, décalés d'un tiers
+    /// de cycle : le son qui arrive.
+    private func startRipples() {
+        guard !compact else { return }
+        if ripples.isEmpty {
+            for _ in 0..<3 {
+                let r = CAShapeLayer()
+                r.fillColor = nil
+                r.lineWidth = 1.6
+                r.opacity = 0
+                root.insertSublayer(r, above: halo)
+                ripples.append(r)
+            }
+        }
+        let f = halo.frame
+        let c = NSColor(srgbRed: 0.36, green: 0.76, blue: 1, alpha: 0.75).cgColor
+        let now = CACurrentMediaTime()
+        for (i, r) in ripples.enumerated() {
+            r.contentsScale = window?.backingScaleFactor ?? 2
+            r.frame = f
+            r.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: f.width, height: f.height).insetBy(dx: f.width * 0.12, dy: f.height * 0.12),
+                            transform: nil)
+            r.strokeColor = c
+            let sc = CABasicAnimation(keyPath: "transform.scale")
+            sc.fromValue = 0.55
+            sc.toValue = 1.05
+            let op = CABasicAnimation(keyPath: "opacity")
+            op.fromValue = 0.85
+            op.toValue = 0
+            let g = CAAnimationGroup()
+            g.animations = [sc, op]
+            g.duration = 1.8
+            g.repeatCount = .infinity
+            g.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            g.beginTime = r.convertTime(now + Double(i) * 0.6, from: nil)
+            g.fillMode = .backwards
+            r.add(g, forKey: "ripple")
+        }
+    }
+
+    private func stopRipples() {
+        ripples.forEach { $0.removeAnimation(forKey: "ripple"); $0.opacity = 0 }
     }
 
     /// Les paupières au repos ; en musique, fermées pour qui se laisse
@@ -13314,7 +13385,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.46"
+let budVersion = "26.47"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -27522,15 +27593,30 @@ struct MusicIntent: IntentHandler {
                                      "ce morceau", "cette chanson", "on ecoute quoi", "c est quoi ce titre"]
 
     func score(_ u: Utterance) -> Double {
-        grade(u, strong: Self.nowPlaying + ["musique", "morceau suivant", "chanson suivante", "morceau precedent",
+        grade(u, strong: Self.nowPlaying + Self.identify + Self.identifyMaybe + ["musique", "morceau suivant", "chanson suivante", "morceau precedent",
                                             "lecture aleatoire", "playlist"],
               normal: ["chanson", "morceau", "volume", "aleatoire", "shuffle"],
               normalWords: ["suivant", "precedent"],
               weakWords: ["joue", "pause", "reprends", "reprend", "lecture"])
     }
 
+    /// Identifier ce qui joue autour de soi (le micro), pas ce que joue
+    /// Musique : « identifie ce morceau », « shazam », « c'est quoi cette
+    /// musique qui passe ».
+    private static let identify = ["identifie ce morceau", "identifie cette musique", "identifie la musique",
+                                   "identifie cette chanson", "identifie le morceau", "identifier un morceau",
+                                   "identifier ce morceau", "identifier la musique", "identifier cette chanson",
+                                   "reconnais ce morceau", "reconnais cette musique", "reconnais la musique",
+                                   "reconnais cette chanson", "shazam", "qui passe a la radio"]
+    /// Ambigu : si Musique joue, c'est sans doute son morceau ; sinon, BUD
+    /// écoute ce qui passe autour.
+    private static let identifyMaybe = ["c est quoi cette musique", "quelle est cette musique",
+                                        "quelle est cette chanson", "musique qui passe", "chanson qui passe"]
+
     func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {
         let m = ctx.actions.music
+        if u.has(Self.identify) { return m("identify") }
+        if u.has(Self.identifyMaybe) { return m("identify-auto") }
         if u.has(Self.nowPlaying) { return m("status") }
         if u.has(["aleatoire", "shuffle"]) { return m("shuffle") }
         if u.hasWord(["suivant", "suivante", "next", "passe"]) { return m("next") }
@@ -33571,7 +33657,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         guard st != avatarState || pose != avatarPose else { return }
         avatarState = st
         avatarPose = pose
-        let beats = [.thinking, .alert, .dragTarget].contains(st) && !c.reduceMotion
+        let beats = [.thinking, .alert, .dragTarget, .listening].contains(st) && !c.reduceMotion
         if beats && pulseTimer == nil {
             let t = Timer(timeInterval: 1.0 / 10, repeats: true) { [weak self] _ in
                 guard let s = self else { return }
@@ -33595,6 +33681,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         case .alert: return warnColor
         case .success: return NodeStatus.success.color
         case .dragTarget: return TH.accent
+        // Le micro est ouvert : rouge, comme le témoin du système.
+        case .listening: return NSColor.systemRed
         default: return nil
         }
     }
@@ -34936,7 +35024,13 @@ final class MusicPanelView: NSView {
                               title: "Autoriser l'automatisation", icon: "lock.open", prominent: true)
         authBtn.onClick = { [weak self] _ in self?.openAutomationSettings() }
         authBtn.isHidden = true
-        bottomButtons = [openBtn, refreshBtn, authBtn]
+        // Identifier ce qui joue autour de soi (radio, enceinte, film) : le
+        // micro, quelques secondes, et AudD.
+        let identifyBtn = GlassButton(frame: NSRect(x: 0, y: 0, width: 100, height: 36),
+                                      title: "Identifier un morceau", icon: "waveform.and.magnifyingglass")
+        identifyBtn.toolTip = "Écouter avec le micro et retrouver le titre"
+        identifyBtn.onClick = { [weak self] _ in self?.showRecognizer() }
+        bottomButtons = [identifyBtn, openBtn, refreshBtn, authBtn]
         bottomButtons.forEach {
             $0.frame.size.width = $0.idealWidth()
             addSubview($0)
@@ -34944,6 +35038,57 @@ final class MusicPanelView: NSView {
         layoutBottom()
 
         followSystemVolume()
+    }
+
+    /// « C'est quoi cette musique ? » depuis le chat : BUD écoute, puis
+    /// répond dans la discussion.
+    private func identifyFromChat() -> String {
+        let svc = MusicRecognitionService.shared
+        if svc.isBusy { return "J'écoute déjà : la réponse arrive." }
+        guard svc.hasKey else {
+            return "Il me faut d'abord une clé AudD : onglet Musique → « Identifier un morceau » pour la saisir (elle va dans le Trousseau, pas dans la discussion)."
+        }
+        svc.reset()
+        svc.start { phase in
+            var msg: ChatMsg
+            switch phase {
+            case .matched(let t):
+                var line = "C'est « \(t.title) »\(t.artist.isEmpty ? "" : " de \(t.artist)")"
+                if !t.subtitle.isEmpty { line += " (\(t.subtitle))" }
+                if !t.genres.isEmpty { line += " — \(t.genres.prefix(2).joined(separator: ", "))" }
+                msg = ChatMsg(fromBud: true, text: line + ".", date: Date())
+                var acts: [ChatAction] = []
+                if let am = t.appleMusicURL {
+                    acts.append(ChatAction(title: "Ouvrir dans Apple Music", icon: "music.note",
+                                           perform: { _ = NSWorkspace.shared.open(am) }))
+                }
+                if let page = t.pageURL {
+                    acts.append(ChatAction(title: "Page du morceau", icon: "link",
+                                           perform: { _ = NSWorkspace.shared.open(page) }))
+                }
+                msg.actions = acts
+            case .noMatch:
+                msg = ChatMsg(fromBud: true, text: "Je n'ai pas reconnu le morceau. Rapprochez le micro de la musique et redemandez-moi.", date: Date())
+            case let .failed(text, _):
+                msg = ChatMsg(fromBud: true, text: text, date: Date())
+            case .needsKey:
+                msg = ChatMsg(fromBud: true, text: "Il me faut une clé AudD : onglet Musique → « Identifier un morceau ».", date: Date())
+            default:
+                return   // annulé
+            }
+            ChatStore.shared.append(msg)
+        }
+        return "J'écoute… \(Int(MusicRecognitionService.maxDuration)) secondes au plus. Approchez le micro de la musique."
+    }
+
+    /// La fiche « Identifier un morceau », par-dessus le panneau.
+    func showRecognizer(listen: Bool = false) {
+        if let o = subviews.first(where: { $0 is RecognizeOverlay }) {
+            o.removeFromSuperview()
+        }
+        let o = RecognizeOverlay(frame: bounds)
+        addSubview(o)
+        if listen && MusicRecognitionService.shared.hasKey { MusicRecognitionService.shared.start() }
     }
 
     /// Les actions du bas, centrées : celles qui sont visibles seulement.
@@ -35223,6 +35368,13 @@ final class MusicPanelView: NSView {
         case "open":
             MusicBridge.launch()
             return "J'ouvre Musique."
+        case "identify":
+            return identifyFromChat()
+        case "identify-auto":
+            if last.playing && last.hasTrack {
+                return "Dans Musique : \(last.oneLine). Pour identifier une autre musique autour de vous, dites « identifie ce morceau »."
+            }
+            return identifyFromChat()
         default:
             refresh()
             if !MusicBridge.running() { return "Musique est fermée." }
@@ -38912,6 +39064,982 @@ final class PhonePanelView: NSView, NSTextFieldDelegate {
     }
 }
 EOF_BUDPHONE_SWIFT
+
+cat << 'EOF_BUDRECOGNITION_SWIFT' > "$SRC_DIR/BudRecognition.swift"
+import Cocoa
+import AVFoundation
+
+// ═══════════════════════════════════════════════════════════
+//  Identifier un morceau — l'écoute
+//
+//  BUD écoute le micro quelques secondes et demande à AudD ce
+//  qui joue. Seulement quand on le lui demande (bouton, chat) ;
+//  jamais en arrière-plan.
+//
+//  Déroulé :
+//    1. vérifications : une clé AudD dans le Trousseau, un micro
+//       branché, l'autorisation micro (demandée si besoin) ;
+//    2. capture avec AVAudioEngine, convertie en mono 16 kHz ;
+//    3. première recherche à 6 s ; si rien, l'écoute continue
+//       et une seconde recherche part à 11 s, avec tout l'extrait ;
+//    4. arrêt immédiat du micro dès qu'un morceau est trouvé, en
+//       cas d'erreur, ou d'annulation (bouton, fermeture du volet).
+//
+//  L'extrait ne touche jamais le disque : il part en mémoire,
+//  dans le corps d'une requête HTTPS, avec la clé — jamais dans
+//  l'URL. Au plus deux requêtes par écoute.
+// ═══════════════════════════════════════════════════════════
+
+/// La clé AudD : dans le Trousseau, lisible seulement Mac déverrouillé,
+/// jamais synchronisée ailleurs, jamais écrite dans un fichier.
+enum RecognitionKeychain {
+    private static let service = "fr.lahbib.bud.music"
+    private static let account = "audd.token"
+
+    static var token: String? {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+              let d = out as? Data, let s = String(data: d, encoding: .utf8), !s.isEmpty else { return nil }
+        return s
+    }
+
+    @discardableResult
+    static func save(_ token: String) -> Bool {
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let d = t.data(using: .utf8) else { return false }
+        remove()
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecValueData as String: d,
+        ]
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func remove() {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: service,
+                                kSecAttrAccount as String: account]
+        SecItemDelete(q as CFDictionary)
+    }
+}
+
+final class MusicRecognitionService {
+    static let shared = MusicRecognitionService()
+
+    /// Ce qui permet de lever une erreur.
+    enum Fix: Equatable { case none, microphoneSettings, key }
+
+    enum Phase: Equatable {
+        case idle
+        /// Pas de clé AudD : il faut la saisir.
+        case needsKey
+        /// On attend la réponse à la demande d'autorisation du micro.
+        case preparing
+        /// Le micro écoute ; `searching` : une première recherche est en
+        /// cours pendant que l'écoute continue.
+        case listening(elapsed: Double, total: Double, level: Float, searching: Bool)
+        /// L'écoute est finie, la dernière recherche est en cours.
+        case identifying
+        case matched(RecognizedTrack)
+        case noMatch
+        case failed(String, Fix)
+    }
+
+    static let firstTry: Double = 6
+    static let maxDuration: Double = 11
+    private static let rate: Double = 16_000
+
+    private(set) var phase: Phase = .idle {
+        didSet { observers.values.forEach { $0(phase) } }
+    }
+    private var observers: [UUID: (Phase) -> Void] = [:]
+
+    private var engine: AVAudioEngine?
+    private var tick: Timer?
+    private var task: URLSessionDataTask?
+    private var started: Date?
+    private var attempts = 0
+    private var level: Float = 0
+    /// Change à chaque écoute et à chaque annulation : une réponse qui
+    /// arrive pour une écoute abandonnée est ignorée.
+    private var generation = 0
+    /// Les échantillons, sur leur propre file (le micro écrit depuis son fil).
+    private let q = DispatchQueue(label: "fr.lahbib.bud.recognition")
+    private var samples: [Int16] = []
+    private var liveGeneration = 0
+    /// Appelé une fois, à la fin (trouvé, rien, erreur, annulé).
+    private var completion: ((Phase) -> Void)?
+
+    private init() {
+        phase = RecognitionKeychain.token == nil ? .needsKey : .idle
+    }
+
+    @discardableResult
+    func observe(_ f: @escaping (Phase) -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = f
+        return id
+    }
+
+    func remove(_ id: UUID) { observers[id] = nil }
+
+    var hasKey: Bool { RecognitionKeychain.token != nil }
+
+    /// Le micro qu'utilisera l'écoute, pour le dire avant d'écouter.
+    var inputName: String? { AVCaptureDevice.default(for: .audio)?.localizedName }
+
+    var isBusy: Bool {
+        switch phase {
+        case .preparing, .listening, .identifying: return true
+        default: return false
+        }
+    }
+
+    func saveKey(_ token: String) -> Bool {
+        let ok = RecognitionKeychain.save(token)
+        if ok, !isBusy { phase = .idle }
+        return ok
+    }
+
+    func forgetKey() {
+        cancel()
+        RecognitionKeychain.remove()
+        phase = .needsKey
+    }
+
+    func askForKey() {
+        cancel()
+        phase = .needsKey
+    }
+
+    /// Revient à l'écran de départ (après un résultat).
+    func reset() {
+        guard !isBusy else { return }
+        phase = hasKey ? .idle : .needsKey
+    }
+
+    // ═════════ Écouter ═════════
+
+    func start(completion: ((Phase) -> Void)? = nil) {
+        guard !isBusy else { return }
+        self.completion = completion
+        guard hasKey else { finish(.needsKey); return }
+        guard AVCaptureDevice.default(for: .audio) != nil else {
+            finish(.failed("Aucun micro n'est branché sur ce Mac. Branchez un micro (USB, webcam, casque) puis réessayez.", .none))
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            begin()
+        case .notDetermined:
+            phase = .preparing
+            AVCaptureDevice.requestAccess(for: .audio) { ok in
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self, s.phase == .preparing else { return }
+                    if ok { s.begin() } else { s.finish(Self.denied) }
+                }
+            }
+        default:
+            finish(Self.denied)
+        }
+    }
+
+    private static let denied = Phase.failed(
+        "BUD n'a pas accès au micro. Autorisez-le dans Réglages Système → Confidentialité et sécurité → Micro, puis réessayez.",
+        .microphoneSettings)
+
+    private func begin() {
+        generation += 1
+        let gen = generation
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let fmt = input.outputFormat(forBus: 0)
+        // Sans entrée réelle, le format est vide : installer l'écoute
+        // planterait. On le dit plutôt.
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
+            finish(.failed("Le micro ne fournit aucun son. Vérifiez l'entrée choisie dans Réglages Système → Son → Entrée.", .none))
+            return
+        }
+        guard let out = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Self.rate, channels: 1, interleaved: true),
+              let conv = AVAudioConverter(from: fmt, to: out) else {
+            finish(.failed("Le format du micro (\(Int(fmt.sampleRate)) Hz, \(fmt.channelCount) canaux) n'a pas pu être converti.", .none))
+            return
+        }
+        q.sync {
+            samples.removeAll(keepingCapacity: true)
+            samples.reserveCapacity(Int(Self.rate * Self.maxDuration))
+            liveGeneration = gen
+        }
+        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, _ in
+            self?.ingest(buf, conv, out, gen)
+        }
+        do {
+            engine.prepare()
+            try engine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            finish(.failed("Le micro n'a pas pu démarrer : \(error.localizedDescription)", .none))
+            return
+        }
+        self.engine = engine
+        started = Date()
+        attempts = 0
+        level = 0
+        phase = .listening(elapsed: 0, total: Self.maxDuration, level: 0, searching: false)
+        BudAvatarController.shared.hold(.listening, source: "recognition")
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.progress() }
+        RunLoop.main.add(t, forMode: .common)
+        tick = t
+    }
+
+    /// Sur le fil du micro : niveau, conversion, ajout aux échantillons.
+    private func ingest(_ buf: AVAudioPCMBuffer, _ conv: AVAudioConverter, _ out: AVAudioFormat, _ gen: Int) {
+        var rms: Float = 0
+        if let ch = buf.floatChannelData?[0], buf.frameLength > 0 {
+            var sum: Float = 0
+            for i in 0..<Int(buf.frameLength) { sum += ch[i] * ch[i] }
+            rms = (sum / Float(buf.frameLength)).squareRoot()
+        }
+        let cap = AVAudioFrameCount(Double(buf.frameLength) * out.sampleRate / buf.format.sampleRate) + 64
+        guard let ob = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: cap) else { return }
+        var fed = false
+        var err: NSError?
+        conv.convert(to: ob, error: &err) { _, status in
+            if fed { status.pointee = .noDataNow; return nil }
+            fed = true
+            status.pointee = .haveData
+            return buf
+        }
+        guard err == nil, ob.frameLength > 0, let p = ob.int16ChannelData?[0] else { return }
+        let chunk = Array(UnsafeBufferPointer(start: p, count: Int(ob.frameLength)))
+        q.async { [weak self] in
+            guard let s = self, s.liveGeneration == gen else { return }
+            s.samples.append(contentsOf: chunk)
+        }
+        DispatchQueue.main.async { [weak self] in
+            // Un niveau lissé, pour l'indicateur : monte vite, descend doucement.
+            guard let s = self else { return }
+            s.level = max(rms, s.level * 0.85)
+        }
+    }
+
+    private func progress() {
+        guard case let .listening(_, total, _, searching) = phase, let t0 = started else { return }
+        let el = Date().timeIntervalSince(t0)
+        if attempts == 0 && el >= Self.firstTry {
+            attempts = 1
+            send(final: false)
+            phase = .listening(elapsed: el, total: total, level: level, searching: true)
+            return
+        }
+        if el >= Self.maxDuration {
+            stopCapture()
+            attempts = 2
+            phase = .identifying
+            BudAvatarController.shared.hold(.thinking, source: "recognition")
+            send(final: true)
+            return
+        }
+        phase = .listening(elapsed: el, total: total, level: level, searching: searching)
+    }
+
+    // ═════════ Demander à AudD ═════════
+
+    private func send(final: Bool) {
+        guard let token = RecognitionKeychain.token else { finish(.needsKey); return }
+        let gen = generation
+        let pcm = q.sync { samples }
+        let wav = WAVEncoder.encode(samples: pcm, sampleRate: Int(Self.rate))
+        let boundary = "BUD-\(UUID().uuidString)"
+        let market = (Locale.current.regionCode ?? "FR").lowercased()
+        var req = URLRequest(url: AudDRequest.endpoint, timeoutInterval: 25)
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = AudDRequest.body(token: token, wav: wav, boundary: boundary, market: market)
+        task?.cancel()
+        let t = URLSession.shared.dataTask(with: req) { [weak self] data, resp, error in
+            DispatchQueue.main.async {
+                guard let s = self, s.generation == gen else { return }
+                s.handle(data: data, response: resp, error: error, final: final)
+            }
+        }
+        task = t
+        t.resume()
+    }
+
+    private func handle(data: Data?, response: URLResponse?, error: Error?, final: Bool) {
+        if let e = error as? URLError {
+            if e.code == .cancelled { return }
+            finish(.failed(Self.networkText(e), .none))
+            return
+        }
+        if let e = error {
+            finish(.failed("La demande à AudD a échoué : \(e.localizedDescription)", .none))
+            return
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard let data = data, !data.isEmpty else {
+            finish(.failed("AudD n'a rien répondu (HTTP \(status)).", .none))
+            return
+        }
+        switch AudDResponse.parse(data) {
+        case .match(let track):
+            finish(.matched(track))
+        case .noMatch:
+            // Première recherche infructueuse : l'écoute continue, la
+            // seconde partira avec un extrait plus long.
+            if final || !isListening { finish(.noMatch) }
+            else if case let .listening(el, total, lv, _) = phase {
+                phase = .listening(elapsed: el, total: total, level: lv, searching: false)
+            }
+        case .apiError(let code, let message):
+            let fix: Fix = (code == 900) ? .key : .none
+            finish(.failed(AudDResponse.userText(code: code, message: message), fix))
+        }
+    }
+
+    private var isListening: Bool {
+        if case .listening = phase { return true }
+        return false
+    }
+
+    private static func networkText(_ e: URLError) -> String {
+        switch e.code {
+        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff:
+            return "Pas de connexion Internet : AudD ne peut pas être joint. Le micro a été coupé ; réessayez une fois connecté."
+        case .timedOut:
+            return "AudD n'a pas répondu à temps. Réessayez dans un instant."
+        case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+            return "Le service AudD est injoignable pour le moment (\(e.localizedDescription))."
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate:
+            return "La connexion sécurisée à AudD a échoué (\(e.localizedDescription))."
+        default:
+            return "La demande à AudD a échoué : \(e.localizedDescription)"
+        }
+    }
+
+    // ═════════ Fin, annulation ═════════
+
+    /// Coupe le micro tout de suite : tap retiré, moteur arrêté.
+    private func stopCapture() {
+        tick?.invalidate()
+        tick = nil
+        if let e = engine {
+            e.inputNode.removeTap(onBus: 0)
+            e.stop()
+        }
+        engine = nil
+        q.sync { liveGeneration = -1 }
+    }
+
+    private func finish(_ p: Phase) {
+        stopCapture()
+        task?.cancel()
+        task = nil
+        BudAvatarController.shared.hold(nil, source: "recognition")
+        if case .matched = p { BudAvatarController.shared.pulse(.success, for: 2.6) }
+        phase = p
+        let c = completion
+        completion = nil
+        c?(p)
+    }
+
+    /// Annule l'écoute en cours (bouton, volet fermé, application quittée).
+    func cancel() {
+        guard isBusy else { return }
+        generation += 1
+        q.sync { samples.removeAll() }
+        let c = completion
+        completion = nil
+        stopCapture()
+        task?.cancel()
+        task = nil
+        BudAvatarController.shared.hold(nil, source: "recognition")
+        phase = hasKey ? .idle : .needsKey
+        c?(.idle)
+    }
+}
+EOF_BUDRECOGNITION_SWIFT
+
+cat << 'EOF_BUDRECOGNITIONMODEL_SWIFT' > "$SRC_DIR/BudRecognitionModel.swift"
+import Foundation
+
+// ═══════════════════════════════════════════════════════════
+//  Identifier un morceau — le modèle
+//
+//  Ce que BUD sait d'un morceau reconnu, la lecture de la
+//  réponse du service, et la fabrication de ce qu'il envoie
+//  (un extrait WAV dans un formulaire multipart). Foundation
+//  seulement : la CI vérifie tout cela sans micro ni réseau.
+//
+//  Pourquoi AudD et pas ShazamKit : la reconnaissance par
+//  ShazamKit n'est accordée qu'aux apps signées avec un compte
+//  Apple Developer où le service ShazamKit est activé (sinon
+//  erreur 202). BUD est signé sans compte : AudD, avec une clé
+//  que l'utilisateur obtient lui-même et que BUD range dans le
+//  Trousseau, fonctionne tel quel.
+// ═══════════════════════════════════════════════════════════
+
+struct RecognizedTrack: Equatable {
+    var title: String
+    var artist: String
+    /// L'album, ou à défaut la date de sortie.
+    var subtitle: String
+    var genres: [String]
+    var artworkURL: URL?
+    var appleMusicURL: URL?
+    /// La page du morceau chez AudD (lis.tn), qui mène à toutes les
+    /// plateformes d'écoute.
+    var pageURL: URL?
+    /// Un extrait de 30 s (Apple Music), quand il existe.
+    var previewURL: URL?
+    var releaseDate: String
+    /// Où, dans le morceau, se situait l'extrait écouté (« 02:32 »).
+    var timecode: String
+
+    /// Pour le presse-papiers et le chat.
+    var oneLine: String { artist.isEmpty ? title : "\(title) — \(artist)" }
+}
+
+enum RecognitionOutcome: Equatable {
+    case match(RecognizedTrack)
+    case noMatch
+    /// Le service a répondu par une erreur : son code et son message.
+    case apiError(code: Int, message: String)
+}
+
+enum AudDResponse {
+    /// Lit la réponse de https://api.audd.io/.
+    static func parse(_ data: Data) -> RecognitionOutcome {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let raw = String(data: data.prefix(160), encoding: .utf8) ?? ""
+            return .apiError(code: -1, message: raw.isEmpty ? "Réponse vide." : "Réponse illisible : \(raw)")
+        }
+        let status = (obj["status"] as? String)?.lowercased() ?? ""
+        if status == "error" || obj["error"] != nil {
+            let err = obj["error"] as? [String: Any] ?? obj
+            let code = intValue(err["error_code"]) ?? intValue(err["code"]) ?? -1
+            let msg = (err["error_message"] as? String) ?? (err["message"] as? String) ?? "Erreur du service."
+            return .apiError(code: code, message: msg)
+        }
+        // Pas de correspondance : `result` nul, ou tableau vide selon la
+        // méthode.
+        guard let r = obj["result"] as? [String: Any] else { return .noMatch }
+        let title = str(r["title"]), artist = str(r["artist"])
+        guard !title.isEmpty else { return .noMatch }
+
+        let am = r["apple_music"] as? [String: Any]
+        var genres = (am?["genreNames"] as? [String]) ?? []
+        // « Musique » / « Music » est le genre fourre-tout d'Apple : il
+        // n'apprend rien.
+        genres = genres.filter { !["musique", "music"].contains($0.lowercased()) }
+        let artTemplate = ((am?["artwork"] as? [String: Any])?["url"] as? String) ?? ""
+        let previews = (am?["previews"] as? [[String: Any]]) ?? []
+        let album = str(r["album"]).isEmpty ? str(am?["albumName"]) : str(r["album"])
+        let release = str(r["release_date"])
+
+        return .match(RecognizedTrack(
+            title: title,
+            artist: artist,
+            subtitle: album.isEmpty ? release : album,
+            genres: genres,
+            artworkURL: artwork(artTemplate, size: 600),
+            appleMusicURL: url(am?["url"]),
+            pageURL: url(r["song_link"]),
+            previewURL: url(previews.first?["url"]),
+            releaseDate: release,
+            timecode: str(r["timecode"])))
+    }
+
+    /// La pochette Apple Music est un modèle « …/{w}x{h}bb.jpeg ».
+    static func artwork(_ template: String, size: Int) -> URL? {
+        guard !template.isEmpty else { return nil }
+        let s = template.replacingOccurrences(of: "{w}", with: "\(size)")
+            .replacingOccurrences(of: "{h}", with: "\(size)")
+        return URL(string: s)
+    }
+
+    private static func str(_ v: Any?) -> String {
+        (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func url(_ v: Any?) -> URL? {
+        let s = str(v)
+        guard s.hasPrefix("https://") || s.hasPrefix("http://") else { return nil }
+        return URL(string: s)
+    }
+
+    private static func intValue(_ v: Any?) -> Int? {
+        if let i = v as? Int { return i }
+        if let n = v as? NSNumber { return n.intValue }
+        if let s = v as? String { return Int(s.trimmingCharacters(in: CharacterSet(charactersIn: "# "))) }
+        return nil
+    }
+
+    /// Une phrase pour l'utilisateur, d'après le code d'erreur du service.
+    static func userText(code: Int, message: String) -> String {
+        switch code {
+        case 900: return "AudD refuse la clé enregistrée : vérifiez-la, ou collez-en une nouvelle."
+        case 901: return "La clé AudD a atteint sa limite de requêtes. Vérifiez votre forfait sur le tableau de bord AudD."
+        case 300: return "L'extrait était trop court ou trop faible pour être reconnu. Rapprochez le micro de la source et réessayez."
+        case 400: return "L'extrait dépasse la taille acceptée par AudD (10 Mo)."
+        case 500, 700: return "AudD n'a pas pu lire l'extrait envoyé (\(message))."
+        default: return "AudD a répondu par une erreur\(code > 0 ? " n° \(code)" : "") : \(message)"
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Ce qui part
+// ─────────────────────────────────────────────────────────
+
+enum AudDRequest {
+    static let endpoint = URL(string: "https://api.audd.io/")!
+
+    /// Le formulaire multipart : la clé dans le corps (jamais dans l'URL,
+    /// qui finit dans les journaux), l'extrait en WAV, et la demande des
+    /// métadonnées Apple Music.
+    static func body(token: String, wav: Data, boundary: String, market: String) -> Data {
+        var d = Data()
+        func field(_ name: String, _ value: String) {
+            d.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n"
+                .data(using: .utf8)!)
+        }
+        field("api_token", token)
+        field("return", "apple_music")
+        field("market", market)
+        d.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"extrait.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+            .data(using: .utf8)!)
+        d.append(wav)
+        d.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        return d
+    }
+}
+
+enum WAVEncoder {
+    /// PCM 16 bits mono, petit-boutiste : le format le plus simple, lu par
+    /// tous les services.
+    static func encode(samples: [Int16], sampleRate: Int) -> Data {
+        var d = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        let dataBytes = UInt32(samples.count * 2)
+        d.append("RIFF".data(using: .ascii)!)
+        u32(36 + dataBytes)
+        d.append("WAVE".data(using: .ascii)!)
+        d.append("fmt ".data(using: .ascii)!)
+        u32(16)                                  // taille du bloc fmt
+        u16(1)                                   // PCM
+        u16(1)                                   // mono
+        u32(UInt32(sampleRate))
+        u32(UInt32(sampleRate * 2))              // octets par seconde
+        u16(2)                                   // octets par échantillon
+        u16(16)                                  // bits par échantillon
+        d.append("data".data(using: .ascii)!)
+        u32(dataBytes)
+        // Les Mac (Intel comme Apple Silicon) sont petit-boutistes : les
+        // échantillons s'écrivent tels quels, d'un bloc.
+        if 1.littleEndian == 1 {
+            samples.withUnsafeBytes { d.append(contentsOf: $0) }
+        } else {
+            for s in samples { var x = s.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        }
+        return d
+    }
+}
+EOF_BUDRECOGNITIONMODEL_SWIFT
+
+cat << 'EOF_BUDRECOGNITIONVIEW_SWIFT' > "$SRC_DIR/BudRecognitionView.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  Identifier un morceau — la fiche
+//
+//  Posée par-dessus le panneau Musique. Elle suit les étapes du
+//  service : clé à saisir, prêt, écoute (niveau du micro, durée),
+//  recherche, puis la carte du morceau (pochette, titre, artiste,
+//  album, genres) avec Apple Music, la page du morceau et la
+//  copie — ou ce qui n'a pas marché, et comment y remédier.
+//
+//  Fermer la fiche, changer d'onglet ou replier BUD coupe le
+//  micro sur-le-champ.
+// ═══════════════════════════════════════════════════════════
+
+final class RecognizeOverlay: NSView {
+    var onClose: (() -> Void)?
+
+    private let card: NSView
+    private let body = NSView()
+    private var token: UUID?
+    private var shownKind = ""
+    // Les éléments vivants de l'écoute, mis à jour sans tout reconstruire.
+    private var meter: LevelMeter?
+    private var bar: ProgressBar?
+    private var listenLabel: NSTextField?
+    private var keyField: NSSecureTextField?
+    private var art: NSImageView?
+
+    private let service = MusicRecognitionService.shared
+
+    override init(frame: NSRect) {
+        let w: CGFloat = min(480, frame.width - 40), h: CGFloat = min(360, frame.height - 40)
+        card = NSView(frame: NSRect(x: (frame.width - w) / 2, y: (frame.height - h) / 2, width: w, height: h))
+        super.init(frame: frame)
+        wantsLayer = true
+        autoresizingMask = [.width, .height]
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 22
+        card.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.065, blue: 0.08, alpha: 0.97).cgColor
+        card.layer?.borderWidth = 1
+        card.layer?.borderColor = NSColor(white: 1, alpha: 0.08).cgColor
+        card.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
+        addSubview(card)
+
+        let title = mkLabel("Identifier un morceau", NSRect(x: 22, y: h - 44, width: w - 80, height: 24), 17, .bold)
+        title.textColor = .white
+        card.addSubview(title)
+        let sub = mkLabel("Avec votre micro et le service AudD", NSRect(x: 22, y: h - 62, width: w - 80, height: 16),
+                          11.5, .medium)
+        sub.textColor = NSColor(white: 1, alpha: 0.5)
+        card.addSubview(sub)
+        let close = GlassButton(frame: NSRect(x: w - 50, y: h - 50, width: 32, height: 32), title: "", icon: "xmark")
+        close.forceDark = true
+        close.toolTip = "Fermer (coupe le micro)"
+        close.onClick = { [weak self] _ in self?.close() }
+        card.addSubview(close)
+
+        body.frame = NSRect(x: 0, y: 0, width: w, height: h - 74)
+        card.addSubview(body)
+
+        token = service.observe { [weak self] p in self?.render(p) }
+        render(service.phase)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit { if let t = token { MusicRecognitionService.shared.remove(t) } }
+
+    // Le fond assombrit le panneau ; un clic dehors ferme.
+    override func draw(_ dirty: NSRect) {
+        NSColor(white: 0, alpha: 0.55).setFill()
+        bounds.fill()
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        let p = convert(e.locationInWindow, from: nil)
+        if !card.frame.contains(p) { close() }
+    }
+
+    func close() {
+        service.cancel()
+        onClose?()
+        removeFromSuperview()
+    }
+
+    // Le panneau disparaît (autre onglet, BUD replié) : micro coupé.
+    override func viewDidHide() {
+        super.viewDidHide()
+        service.cancel()
+    }
+
+    override func viewWillMove(toWindow w: NSWindow?) {
+        super.viewWillMove(toWindow: w)
+        if w == nil { service.cancel() }
+    }
+
+    // ═════════ Rendu par étape ═════════
+
+    private func kind(_ p: MusicRecognitionService.Phase) -> String {
+        switch p {
+        case .idle: return "idle"
+        case .needsKey: return "key"
+        case .preparing: return "preparing"
+        case .listening: return "listening"
+        case .identifying: return "identifying"
+        case .matched: return "matched"
+        case .noMatch: return "nomatch"
+        case .failed: return "failed"
+        }
+    }
+
+    private func render(_ p: MusicRecognitionService.Phase) {
+        let k = kind(p)
+        // Pendant l'écoute, seuls le niveau et la durée bougent.
+        if k == shownKind, case let .listening(el, total, level, searching) = p {
+            updateListening(el, total, level, searching)
+            return
+        }
+        shownKind = k
+        body.subviews.forEach { $0.removeFromSuperview() }
+        meter = nil; bar = nil; listenLabel = nil; keyField = nil; art = nil
+        switch p {
+        case .needsKey: buildKey()
+        case .idle: buildReady()
+        case .preparing: buildMessage("Autorisation du micro…", detail: "Répondez à la demande de macOS pour que BUD puisse écouter.", icon: "mic")
+        case let .listening(el, total, level, searching):
+            buildListening()
+            updateListening(el, total, level, searching)
+        case .identifying: buildIdentifying()
+        case .matched(let t): buildMatch(t)
+        case .noMatch:
+            buildMessage("Aucun morceau reconnu",
+                         detail: "La musique était peut-être trop faible, trop courte, ou absente du catalogue. Rapprochez le micro de la source et réessayez.",
+                         icon: "questionmark.circle", retry: true)
+        case let .failed(msg, fix):
+            buildMessage("Impossible d'identifier", detail: msg, icon: "exclamationmark.triangle", retry: true, fix: fix)
+        }
+    }
+
+    private var W: CGFloat { body.bounds.width }
+    private var H: CGFloat { body.bounds.height }
+
+    private func text(_ s: String, _ r: NSRect, _ size: CGFloat, _ w: NSFont.Weight = .regular, alpha: CGFloat = 1,
+                      _ align: NSTextAlignment = .left, lines: Int = 1) -> NSTextField {
+        let t: NSTextField
+        if lines > 1 {
+            t = NSTextField(wrappingLabelWithString: s)
+            t.frame = r
+            t.maximumNumberOfLines = lines
+            t.font = NSFont.systemFont(ofSize: size, weight: w)
+            t.alignment = align
+        } else {
+            t = mkLabel(s, r, size, w, alpha: 1, align)
+            t.lineBreakMode = .byTruncatingTail
+        }
+        t.textColor = NSColor(white: 1, alpha: alpha)
+        body.addSubview(t)
+        return t
+    }
+
+    private func button(_ title: String, _ icon: String, prominent: Bool = false, _ f: @escaping () -> Void) -> GlassButton {
+        let b = GlassButton(frame: NSRect(x: 0, y: 0, width: 100, height: 34), title: title, icon: icon, prominent: prominent)
+        b.forceDark = true
+        b.frame.size.width = b.idealWidth()
+        b.onClick = { _ in f() }
+        return b
+    }
+
+    /// Une rangée de boutons centrée.
+    private func row(_ buttons: [GlassButton], y: CGFloat) {
+        let total = buttons.reduce(CGFloat(0)) { $0 + $1.frame.width } + 10 * CGFloat(max(0, buttons.count - 1))
+        var x = max(16, (W - total) / 2)
+        for b in buttons {
+            b.frame.origin = NSPoint(x: x, y: y)
+            body.addSubview(b)
+            x += b.frame.width + 10
+        }
+    }
+
+    // ── La clé ──
+
+    private func buildKey() {
+        text("BUD a besoin d'une clé AudD pour identifier un morceau. Créez-la sur le tableau de bord AudD, puis collez-la ici : elle est rangée dans le Trousseau de ce Mac, jamais dans un fichier ni dans la discussion.",
+             NSRect(x: 24, y: H - 92, width: W - 48, height: 80), 12.5, .regular, alpha: 0.78, .left, lines: 4)
+        let f = NSSecureTextField(frame: NSRect(x: 24, y: H - 140, width: W - 48, height: 28))
+        f.placeholderString = "Clé API AudD"
+        f.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        f.bezelStyle = .roundedBezel
+        f.focusRingType = .default
+        f.target = self
+        f.action = #selector(saveKey)
+        body.addSubview(f)
+        keyField = f
+        DispatchQueue.main.async { [weak self] in self?.window?.makeFirstResponder(f) }
+        row([button("Obtenir une clé", "arrow.up.forward.square") {
+                if let u = URL(string: "https://dashboard.audd.io/") { NSWorkspace.shared.open(u) }
+             },
+             button("Enregistrer", "lock.fill", prominent: true) { [weak self] in self?.saveKey() }],
+            y: H - 196)
+        text("AudD facture à la requête selon votre forfait ; BUD en fait au plus deux par écoute, et seulement quand vous le demandez.",
+             NSRect(x: 24, y: 14, width: W - 48, height: 34), 11, .regular, alpha: 0.42, .center, lines: 2)
+    }
+
+    @objc private func saveKey() {
+        guard let f = keyField else { return }
+        let v = f.stringValue
+        f.stringValue = ""
+        if v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
+        if !service.saveKey(v) {
+            text("Le Trousseau a refusé d'enregistrer la clé.", NSRect(x: 24, y: H - 228, width: W - 48, height: 18),
+                 11.5, .medium, alpha: 0.8, .center).textColor = dangerColor
+        }
+    }
+
+    // ── Prêt ──
+
+    private func buildReady() {
+        let mic = service.inputName
+        let b = GlassButton(frame: NSRect(x: (W - 180) / 2, y: H - 120, width: 180, height: 64),
+                            title: "Écouter", icon: "waveform.and.magnifyingglass", prominent: true)
+        b.forceDark = true
+        b.onClick = { [weak self] _ in self?.service.start() }
+        body.addSubview(b)
+        let micLine = mic.map { "Micro : \($0)." } ?? "Aucun micro détecté : branchez-en un pour écouter."
+        text(micLine, NSRect(x: 24, y: H - 150, width: W - 48, height: 18), 12, .semibold, alpha: 0.85, .center)
+        text("BUD écoute au plus \(Int(MusicRecognitionService.maxDuration)) secondes. L'extrait est envoyé à AudD pour l'identification, puis oublié : rien n'est enregistré sur ce Mac.",
+             NSRect(x: 34, y: H - 200, width: W - 68, height: 44), 11.5, .regular, alpha: 0.55, .center, lines: 3)
+        row([button("Changer la clé", "key") { [weak self] in self?.service.askForKey() },
+             button("Supprimer la clé", "trash") { [weak self] in self?.service.forgetKey() }], y: 14)
+    }
+
+    // ── Écoute ──
+
+    private func buildListening() {
+        let m = LevelMeter(frame: NSRect(x: (W - 220) / 2, y: H - 110, width: 220, height: 64))
+        body.addSubview(m)
+        meter = m
+        let b = ProgressBar(frame: NSRect(x: 40, y: H - 140, width: W - 80, height: 8))
+        b.tint = NSColor(srgbRed: 0.36, green: 0.76, blue: 1, alpha: 1)
+        body.addSubview(b)
+        bar = b
+        listenLabel = text("J'écoute…", NSRect(x: 24, y: H - 172, width: W - 48, height: 20), 13, .semibold, alpha: 0.9, .center)
+        text("Approchez le micro de la musique.", NSRect(x: 24, y: H - 194, width: W - 48, height: 16), 11.5,
+             .regular, alpha: 0.5, .center)
+        row([button("Annuler", "xmark") { [weak self] in self?.service.cancel() }], y: 14)
+    }
+
+    private func updateListening(_ el: Double, _ total: Double, _ level: Float, _ searching: Bool) {
+        bar?.value = CGFloat(min(1, el / max(1, total)))
+        meter?.push(CGFloat(min(1, level * 6)))
+        let s = Int(el.rounded(.down))
+        listenLabel?.stringValue = searching
+            ? "J'écoute… \(s) s — je cherche déjà"
+            : "J'écoute… \(s) s / \(Int(total)) s"
+    }
+
+    // ── Recherche ──
+
+    private func buildIdentifying() {
+        let sp = NSProgressIndicator(frame: NSRect(x: (W - 32) / 2, y: H - 110, width: 32, height: 32))
+        sp.style = .spinning
+        sp.appearance = NSAppearance(named: .darkAqua)
+        sp.startAnimation(nil)
+        body.addSubview(sp)
+        text("Recherche du morceau…", NSRect(x: 24, y: H - 150, width: W - 48, height: 20), 13, .semibold, alpha: 0.9, .center)
+        text("Micro coupé. AudD compare l'extrait à son catalogue.", NSRect(x: 24, y: H - 172, width: W - 48, height: 16),
+             11.5, .regular, alpha: 0.5, .center)
+        row([button("Annuler", "xmark") { [weak self] in self?.service.cancel() }], y: 14)
+    }
+
+    // ── Le morceau ──
+
+    private func buildMatch(_ t: RecognizedTrack) {
+        let side: CGFloat = 132
+        let iv = NSImageView(frame: NSRect(x: 24, y: H - 18 - side, width: side, height: side))
+        iv.wantsLayer = true
+        iv.layer?.cornerRadius = 14
+        iv.layer?.masksToBounds = true
+        iv.layer?.backgroundColor = NSColor(white: 1, alpha: 0.06).cgColor
+        iv.imageScaling = .scaleProportionallyUpOrDown
+        iv.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)
+        iv.contentTintColor = NSColor(white: 1, alpha: 0.3)
+        body.addSubview(iv)
+        art = iv
+        if let u = t.artworkURL {
+            URLSession.shared.dataTask(with: u) { [weak iv] d, _, _ in
+                guard let d = d, let img = NSImage(data: d) else { return }
+                DispatchQueue.main.async { iv?.image = img; iv?.contentTintColor = nil }
+            }.resume()
+        }
+        let x = iv.frame.maxX + 18, w = W - x - 20
+        text(t.title, NSRect(x: x, y: H - 46, width: w, height: 26), 19, .bold)
+        text(t.artist, NSRect(x: x, y: H - 70, width: w, height: 20), 14, .medium, alpha: 0.78)
+        if !t.subtitle.isEmpty {
+            text(t.subtitle, NSRect(x: x, y: H - 90, width: w, height: 18), 12, .regular, alpha: 0.5)
+        }
+        if !t.genres.isEmpty {
+            text(t.genres.prefix(3).joined(separator: " · "), NSRect(x: x, y: H - 112, width: w, height: 18), 12,
+                 .semibold, alpha: 0.9).textColor = NSColor(srgbRed: 0.36, green: 0.76, blue: 1, alpha: 1)
+        }
+        if !t.timecode.isEmpty {
+            text("Extrait reconnu à \(t.timecode) du morceau", NSRect(x: x, y: H - 134, width: w, height: 16), 11,
+                 .regular, alpha: 0.42)
+        }
+        var bs: [GlassButton] = []
+        if let am = t.appleMusicURL {
+            bs.append(button("Ouvrir dans Apple Music", "music.note", prominent: true) { _ = NSWorkspace.shared.open(am) })
+        }
+        if let page = t.pageURL {
+            bs.append(button("Page du morceau", "link") { _ = NSWorkspace.shared.open(page) })
+        }
+        bs.append(button("Copier", "doc.on.doc") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(t.oneLine, forType: .string)
+        })
+        row(bs, y: 62)
+        row([button("Recommencer", "arrow.clockwise") { [weak self] in
+            self?.service.reset()
+            self?.service.start()
+        }], y: 14)
+    }
+
+    // ── Messages ──
+
+    private func buildMessage(_ title: String, detail: String, icon: String, retry: Bool = false,
+                              fix: MusicRecognitionService.Fix = .none) {
+        let iv = NSImageView(frame: NSRect(x: (W - 40) / 2, y: H - 70, width: 40, height: 40))
+        iv.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+        iv.contentTintColor = NSColor(white: 1, alpha: 0.7)
+        iv.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 28, weight: .regular)
+        body.addSubview(iv)
+        text(title, NSRect(x: 24, y: H - 102, width: W - 48, height: 22), 15, .bold, alpha: 0.95, .center)
+        text(detail, NSRect(x: 30, y: H - 170, width: W - 60, height: 64), 12, .regular, alpha: 0.68, .center, lines: 4)
+        var bs: [GlassButton] = []
+        switch fix {
+        case .microphoneSettings:
+            bs.append(button("Réglages du micro", "mic.slash", prominent: true) {
+                if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(u)
+                }
+            })
+        case .key:
+            bs.append(button("Changer la clé", "key", prominent: true) { [weak self] in self?.service.askForKey() })
+        case .none:
+            break
+        }
+        if retry {
+            bs.append(button("Réessayer", "arrow.clockwise", prominent: bs.isEmpty) { [weak self] in
+                self?.service.reset()
+                self?.service.start()
+            })
+        }
+        row(bs, y: 14)
+    }
+}
+
+/// Le niveau du micro : des barres qui suivent l'entrée, de droite à gauche.
+final class LevelMeter: NSView {
+    private var levels = [CGFloat](repeating: 0.05, count: 28)
+
+    func push(_ v: CGFloat) {
+        levels.removeFirst()
+        levels.append(max(0.05, min(1, v)))
+        needsDisplay = true
+    }
+
+    override func draw(_ dirty: NSRect) {
+        let n = levels.count
+        let gap: CGFloat = 3
+        let w = (bounds.width - gap * CGFloat(n - 1)) / CGFloat(n)
+        let c = NSColor(srgbRed: 0.36, green: 0.76, blue: 1, alpha: 1)
+        for (i, v) in levels.enumerated() {
+            let h = max(w, bounds.height * v)
+            let r = NSRect(x: CGFloat(i) * (w + gap), y: (bounds.height - h) / 2, width: w, height: h)
+            c.withAlphaComponent(0.35 + 0.6 * v).setFill()
+            NSBezierPath(roundedRect: r, xRadius: w / 2, yRadius: w / 2).fill()
+        }
+    }
+}
+EOF_BUDRECOGNITIONVIEW_SWIFT
 
 cat << 'EOF_BUDREMINDERS_SWIFT' > "$SRC_DIR/BudReminders.swift"
 import Cocoa
@@ -52176,7 +53304,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSRemovableVolumesUsageDescription</key>
   <string>BUD affiche et éjecte vos disques externes.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>BUD n'ouvre le microphone que pendant une dictée, ou tant que vous laissez l'écoute « Hey Bud » activée. La reconnaissance se fait sur votre Mac : votre voix n'en sort pas.</string>
+  <string>BUD n'ouvre le microphone que pendant une dictée, tant que vous laissez l'écoute « Hey Bud » activée, ou quelques secondes quand vous lui demandez d'identifier un morceau (l'extrait part alors au service AudD). La reconnaissance de la voix se fait sur votre Mac : votre voix n'en sort pas.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>BUD transforme votre parole en texte sur l'appareil. Si ce Mac ne sait pas le faire hors ligne, BUD refuse la dictée plutôt que d'envoyer votre voix sur le réseau.</string>
   <key>NSLocalNetworkUsageDescription</key>

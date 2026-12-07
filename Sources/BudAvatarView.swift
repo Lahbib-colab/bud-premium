@@ -705,6 +705,7 @@ final class BudAvatarView: NSView {
             keys.forEach { l.removeAnimation(forKey: $0) }
         }
         rigs.forEach { $0.pupil.removeAnimation(forKey: "think"); $0.glints.removeAnimation(forKey: "think") }
+        stopRipples()
 
         // Le regard s'ouvre, les pupilles se dilatent, les paupières se
         // posent — sur un ressort.
@@ -717,7 +718,8 @@ final class BudAvatarView: NSView {
         brows.opacity = s == .alert ? 1 : 0
         // Tête penchée de la curiosité ; sinon droite (le regard ajoute
         // ensuite sa légère inclinaison).
-        tilt.setValue(s == .curious ? 0.09 : 0, forKeyPath: "transform.rotation.z")
+        // À l'écoute, il tend l'oreille de l'autre côté.
+        tilt.setValue(s == .curious ? 0.09 : (s == .listening ? -0.08 : 0), forKeyPath: "transform.rotation.z")
         CATransaction.commit()
         rigs.forEach { $0.setLid(lidRest(s), animated: animated) }
 
@@ -815,10 +817,69 @@ final class BudAvatarView: NSView {
             }
         case .dragTarget:
             if !reduce { pulseHalo(period: 0.55, low: 0.55, grow: true) }
+        case .listening:
+            // Le regard fixé de côté, vers ce qu'il écoute, et des ondes
+            // qui partent de lui.
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.3)
+            rigs.forEach { $0.setGaze(CGPoint(x: 0.6, y: 0.3)) }
+            CATransaction.commit()
+            if !reduce {
+                pulseHalo(period: 1.4, low: 0.5)
+                startRipples()
+            }
         case .curious, .hover, .idle, .sleep:
             break
         }
         scheduleBlink()
+    }
+
+    // ═════════ Ondes (écoute) ═════════
+
+    private var ripples: [CAShapeLayer] = []
+
+    /// Trois cercles qui s'élargissent et s'effacent, décalés d'un tiers
+    /// de cycle : le son qui arrive.
+    private func startRipples() {
+        guard !compact else { return }
+        if ripples.isEmpty {
+            for _ in 0..<3 {
+                let r = CAShapeLayer()
+                r.fillColor = nil
+                r.lineWidth = 1.6
+                r.opacity = 0
+                root.insertSublayer(r, above: halo)
+                ripples.append(r)
+            }
+        }
+        let f = halo.frame
+        let c = NSColor(srgbRed: 0.36, green: 0.76, blue: 1, alpha: 0.75).cgColor
+        let now = CACurrentMediaTime()
+        for (i, r) in ripples.enumerated() {
+            r.contentsScale = window?.backingScaleFactor ?? 2
+            r.frame = f
+            r.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: f.width, height: f.height).insetBy(dx: f.width * 0.12, dy: f.height * 0.12),
+                            transform: nil)
+            r.strokeColor = c
+            let sc = CABasicAnimation(keyPath: "transform.scale")
+            sc.fromValue = 0.55
+            sc.toValue = 1.05
+            let op = CABasicAnimation(keyPath: "opacity")
+            op.fromValue = 0.85
+            op.toValue = 0
+            let g = CAAnimationGroup()
+            g.animations = [sc, op]
+            g.duration = 1.8
+            g.repeatCount = .infinity
+            g.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            g.beginTime = r.convertTime(now + Double(i) * 0.6, from: nil)
+            g.fillMode = .backwards
+            r.add(g, forKey: "ripple")
+        }
+    }
+
+    private func stopRipples() {
+        ripples.forEach { $0.removeAnimation(forKey: "ripple"); $0.opacity = 0 }
     }
 
     /// Les paupières au repos ; en musique, fermées pour qui se laisse
