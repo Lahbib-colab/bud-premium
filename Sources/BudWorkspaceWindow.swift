@@ -3,20 +3,19 @@ import Cocoa
 // ═══════════════════════════════════════════════════════════
 //  BUD Workspace — la fenêtre plein écran
 //
-//  « Plein écran » (bouton des en-têtes Flux et Courrier, ou
-//  ⌘⌃F) referme le notch et le popover, et ouvre une fenêtre
-//  dédiée qui passe aussitôt en plein écran :
+//  « Plein écran » (bouton de l'en-tête Flux, ou ⌘⌃F) referme
+//  le notch et le popover, et ouvre une fenêtre dédiée qui passe
+//  aussitôt en plein écran :
 //
-//    ┌ barre : Flux | Courrier · profils · synchro · zoom ┐
+//    ┌ barre : profils · synchro auto · zoom ─────────────┐
 //    │                                                    │
-//    │   le canevas (Flux) ou la boîte (Courrier)         │
+//    │   le canevas façon n8n                             │
 //    │                                        BUD ◐       │
 //    ├ tiroir : alertes et événements, filtres, actions ──┤
 //
-//  Quitter le plein écran (bouton vert, ⌘⌃F, Échap) referme la
-//  fenêtre. Le panneau Courrier, déplacé tel quel dans la
-//  fenêtre, retrouve exactement sa place : sa sélection, son
-//  défilement, un brouillon en cours — rien n'est perdu.
+//  Le plein écran est réservé au canevas : la boîte mail reste
+//  dans son onglet. Quitter le plein écran (bouton vert, ⌘⌃F,
+//  Échap) referme la fenêtre.
 //
 //  BUD, application de la barre des menus, n'a ni Dock ni ⌘⇥
 //  d'habitude ; le temps du Workspace, il en prend, pour que la
@@ -24,33 +23,27 @@ import Cocoa
 // ═══════════════════════════════════════════════════════════
 
 final class BudWorkspaceWindowController: NSWindowController, NSWindowDelegate {
-    enum Mode: Int { case flow = 0, mail = 1 }
-
     private(set) static var current: BudWorkspaceWindowController?
 
-    /// Le panneau Courrier de l'application, prêté le temps du Workspace.
-    static var mailPanelProvider: (() -> NSView?)?
     /// Avant d'ouvrir : refermer le notch et le popover.
     static var onWillOpen: (() -> Void)?
 
-    private var mode: Mode
     private let root = WorkspaceRootView()
     private var closing = false
 
     /// Ouvre le Workspace, ou le referme s'il est déjà ouvert (⌘⌃F).
-    static func toggle(_ mode: Mode) {
+    static func toggle() {
         if let c = current {
             c.leave()
             return
         }
         onWillOpen?()
-        let c = BudWorkspaceWindowController(mode: mode)
+        let c = BudWorkspaceWindowController()
         current = c
         c.present()
     }
 
-    private init(mode: Mode) {
-        self.mode = mode
+    private init() {
         let screen = NSScreen.main ?? NSScreen.screens.first
         let frame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let w = NSWindow(contentRect: frame,
@@ -68,7 +61,6 @@ final class BudWorkspaceWindowController: NSWindowController, NSWindowDelegate {
         w.delegate = self
         root.frame = NSRect(origin: .zero, size: frame.size)
         root.autoresizingMask = [.width, .height]
-        root.onMode = { [weak self] m in self?.switchTo(m) }
         root.onLeave = { [weak self] in self?.leave() }
         w.contentView = root
     }
@@ -79,17 +71,12 @@ final class BudWorkspaceWindowController: NSWindowController, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
-        switchTo(mode)
+        root.showCanvas()
         // Le temps que la fenêtre soit à l'écran, puis plein écran.
         DispatchQueue.main.async { [weak self] in
             guard let w = self?.window, !w.styleMask.contains(.fullScreen) else { return }
             w.toggleFullScreen(nil)
         }
-    }
-
-    private func switchTo(_ m: Mode) {
-        mode = m
-        root.show(m)
     }
 
     /// Sortir : quitter le plein écran d'abord (la fenêtre se fermera à la
@@ -115,7 +102,6 @@ final class BudWorkspaceWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ n: Notification) {
-        root.giveBackMail()
         root.tearDown()
         Self.current = nil
         // Plus de fenêtre : BUD redevient une application de la barre des
@@ -134,7 +120,6 @@ final class BudWorkspaceWindowController: NSWindowController, NSWindowDelegate {
 // ─────────────────────────────────────────────────────────
 
 final class WorkspaceRootView: NSView {
-    var onMode: ((BudWorkspaceWindowController.Mode) -> Void)?
     var onLeave: (() -> Void)?
 
     private let ws = BudWorkspace.shared
@@ -145,20 +130,14 @@ final class WorkspaceRootView: NSView {
     private let avatar = BudAvatarView(frame: NSRect(x: 0, y: 0, width: 150, height: 150))
     private let hint = NSTextField(labelWithString: "")
 
-    private var modeSeg: SegmentedBar!
     private var profileSeg: SegmentedBar!
     private var syncLabel: NSTextField!
     private var zoomButton: GlassButton!
     private var flowOnly: [NSView] = []
-    private var mode: BudWorkspaceWindowController.Mode = .flow
     private var token: UUID?
     private var observers: [NSObjectProtocol] = []
     private var clock: Timer?
 
-    // Le panneau Courrier prêté, et de quoi le rendre tel quel.
-    private var mail: NSView?
-    private var mailHome: (superview: NSView, frame: NSRect, bounds: NSRect, mask: NSView.AutoresizingMask,
-                           hidden: Bool, below: NSView?)?
 
     private static let barH: CGFloat = 60
 
@@ -234,14 +213,6 @@ final class WorkspaceRootView: NSView {
         title.identifier = NSUserInterfaceItemIdentifier("title")
         bar.addSubview(title)
 
-        modeSeg = SegmentedBar(frame: NSRect(x: 0, y: 0, width: 230, height: 32),
-                               items: [.init(title: "Flux", icon: "point.3.connected.trianglepath.dotted"),
-                                       .init(title: "Courrier", icon: "envelope.fill")], selected: 0)
-        modeSeg.forceDark = true
-        modeSeg.onSelect = { [weak self] i in
-            self?.onMode?(BudWorkspaceWindowController.Mode(rawValue: i) ?? .flow)
-        }
-        bar.addSubview(modeSeg)
 
         profileSeg = SegmentedBar(frame: NSRect(x: 0, y: 0, width: 360, height: 32),
                                   items: WorkspaceProfile.allCases.map { .init(title: $0.label, icon: $0.icon) },
@@ -316,8 +287,6 @@ final class WorkspaceRootView: NSView {
             v.frame = NSRect(x: x, y: cy - 11, width: 150, height: 22)
             x += 158
         }
-        modeSeg.frame = NSRect(x: x, y: cy - 16, width: 230, height: 32)
-        x = modeSeg.frame.maxX + 18
         profileSeg.frame = NSRect(x: x, y: cy - 16, width: 380, height: 32)
 
         var rx = b.width - 16
@@ -327,8 +296,6 @@ final class WorkspaceRootView: NSView {
         }
         let flowButtons = flowOnly.reversed()
         for v in flowButtons {
-            v.isHidden = mode != .flow
-            guard mode == .flow else { continue }
             v.frame = NSRect(x: rx - v.frame.width, y: cy - 15, width: v.frame.width, height: 30)
             rx -= v.frame.width + 6
         }
@@ -344,64 +311,13 @@ final class WorkspaceRootView: NSView {
         drawer.frame = NSRect(x: 0, y: 0, width: b.width, height: drawer.preferredHeight)
         content.frame = NSRect(x: 0, y: drawer.frame.maxY, width: b.width, height: b.height - barH - drawer.frame.maxY)
         canvas.frame = content.bounds
-        layoutMail()
         avatar.frame = NSRect(x: b.width - 170, y: drawer.frame.maxY + 14, width: 150, height: 150)
         hint.frame = NSRect(x: b.midX - 260, y: drawer.frame.maxY + 24, width: 520, height: 34)
     }
 
-    func show(_ m: BudWorkspaceWindowController.Mode) {
-        mode = m
-        modeSeg.selected = m.rawValue
-        canvas.isHidden = m != .flow
-        if m == .mail { borrowMail() } else { mail?.isHidden = true }
-        drawer.scope = m == .mail ? [workspaceMailNode, "security"] : nil
+    func showCanvas() {
         needsLayout = true
-        window?.makeFirstResponder(m == .flow ? canvas : self)
-    }
-
-    // ═════════ Le Courrier, prêté ═════════
-
-    private func borrowMail() {
-        if let m = mail { m.isHidden = false; return }
-        guard let m = BudWorkspaceWindowController.mailPanelProvider?(), let home = m.superview else { return }
-        let idx = home.subviews.firstIndex(of: m) ?? 0
-        let below = idx + 1 < home.subviews.count ? home.subviews[idx + 1] : nil
-        mailHome = (home, m.frame, m.bounds, m.autoresizingMask, m.isHidden, below)
-        m.removeFromSuperview()
-        m.isHidden = false
-        content.addSubview(m)
-        mail = m
-        layoutMail()
-    }
-
-    /// Le panneau garde sa mise en page d'origine ; il est agrandi en
-    /// proportion (bornes inchangées, cadre plus grand) pour remplir
-    /// l'écran sans être déformé.
-    private func layoutMail() {
-        guard let m = mail, let home = mailHome else { return }
-        let native = home.bounds.size
-        let avail = content.bounds.insetBy(dx: 40, dy: 24)
-        let k = max(1, min(1.7, min(avail.width / native.width, avail.height / native.height)))
-        let size = NSSize(width: native.width * k, height: native.height * k)
-        m.frame = NSRect(x: avail.midX - size.width / 2, y: avail.midY - size.height / 2, width: size.width, height: size.height)
-        m.bounds = NSRect(origin: .zero, size: native)
-    }
-
-    /// Rend le panneau à sa place, tel qu'il était.
-    func giveBackMail() {
-        guard let m = mail, let h = mailHome else { return }
-        m.removeFromSuperview()
-        m.frame = h.frame
-        m.bounds = h.bounds
-        m.autoresizingMask = h.mask
-        m.isHidden = h.hidden
-        if let b = h.below, b.superview === h.superview {
-            h.superview.addSubview(m, positioned: .below, relativeTo: b)
-        } else {
-            h.superview.addSubview(m)
-        }
-        mail = nil
-        mailHome = nil
+        window?.makeFirstResponder(canvas)
     }
 
     // ═════════ État ═════════

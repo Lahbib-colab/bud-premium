@@ -1939,15 +1939,13 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         watchAgentsForAvatar()
         let ws = BudWorkspace.shared
         ws.setUp()
-        // Le Workspace plein écran : il emprunte le panneau Courrier tel
-        // quel, et referme d'abord le notch et le popover.
-        BudWorkspaceWindowController.mailPanelProvider = { [weak self] in self?.mailPanel }
+        // Le Workspace plein écran (le canevas seul) : il referme d'abord
+        // le notch et le popover.
         BudWorkspaceWindowController.onWillOpen = { [weak self] in
             self?.menuBar?.close()
             self?.setState(.collapsed)
         }
-        flowPanel.onFullScreen = { BudWorkspaceWindowController.toggle(.flow) }
-        mailPanel.onFullScreen = { BudWorkspaceWindowController.toggle(.mail) }
+        flowPanel.onFullScreen = { BudWorkspaceWindowController.toggle() }
         ws.onOpenMail = { [weak self] m in self?.mailPanel.openMessage(m) }
         ws.onReview = { [weak self] _ in
             guard let s = self else { return }
@@ -3192,7 +3190,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             // l'onglet ouvert) — et de nouveau pour en sortir.
             let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if mods == [.command, .control], e.charactersIgnoringModifiers?.lowercased() == "f" {
-                BudWorkspaceWindowController.toggle(self.currentTab == self.tabMail ? .mail : .flow)
+                BudWorkspaceWindowController.toggle()
                 return nil
             }
             if e.keyCode == 53 && self.notchState == .open { self.collapse(); return nil }

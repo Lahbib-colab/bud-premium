@@ -2,6 +2,12 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.49 — Le plein écran, c'est le canevas seul
+
+- Le **BUD Workspace** plein écran ne montre plus la boîte mail : plus de bascule Flux / Courrier, plus de panneau Courrier prêté. La fenêtre est réservée au canevas façon n8n (cartes, câbles, profils, tiroir des événements, BUD).
+- Le bouton « Plein écran » quitte l'en-tête de **Courrier** ; il reste dans celui du **Flux**, et **⌘⌃F** ouvre toujours le canevas, quel que soit l'onglet.
+- Inchangé : la carte Courrier du canevas (activation, synchro, câble vers Cybersécurité), le témoin « Synchro auto » de la barre et le courrier en direct (IMAP IDLE). Dans le tiroir, « Ouvrir le mail » ouvre le message seul dans le lecteur, comme avant.
+
 ## 26.48 — BUD Workspace : Flux et Courrier en plein écran
 
 **« Plein écran »** dans les en-têtes de Flux et de Courrier, ou **⌘⌃F** : BUD referme le notch et le popover, ouvre une fenêtre dédiée et la passe en plein écran. Quitter le plein écran (bouton vert, ⌘⌃F, Échap ou « Quitter ») referme la fenêtre ; le panneau Courrier, prêté tel quel, retrouve exactement sa place et son état. Le temps du Workspace, BUD prend une icône dans le Dock et une place dans ⌘⇥, pour qu'on retrouve la fenêtre comme n'importe quelle autre.

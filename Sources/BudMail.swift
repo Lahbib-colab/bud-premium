@@ -998,8 +998,6 @@ final class MailPanelView: NSView {
     var onDanger: ((Int) -> Void)?
     var fromAddress: () -> String = { "" }
     var onAccountChange: ((String) -> Void)?
-    /// « Plein écran » : le BUD Workspace.
-    var onFullScreen: (() -> Void)?
 
     /// Branche le panneau sur la synchronisation de fond : quand du
     /// courrier arrive pendant qu'on fait autre chose, la liste se met à
@@ -1030,11 +1028,6 @@ final class MailPanelView: NSView {
         stateTile = StatTile(frame: NSRect(x: W - 128, y: H - 86, width: 118, height: 78),
                              caption: "Voie", hint: "—")
         [unreadTile, riskTile, stateTile].forEach { addSubview($0) }
-        let full = GlassButton(frame: NSRect(x: W - 384 - 44, y: H - 63, width: 34, height: 32),
-                               title: "", icon: "arrow.up.left.and.arrow.down.right", compact: true)
-        full.toolTip = "Plein écran : le BUD Workspace (⌘⌃F)"
-        full.onClick = { [weak self] _ in self?.onFullScreen?() }
-        addSubview(full)
 
         // Deux modes plutôt qu'un empilement : la liste et le formulaire
         // se disputaient 570 pt et se retrouvaient tous deux à l'étroit.
