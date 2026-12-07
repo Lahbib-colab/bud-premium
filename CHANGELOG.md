@@ -2,6 +2,32 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.48 — BUD Workspace : Flux et Courrier en plein écran
+
+**« Plein écran »** dans les en-têtes de Flux et de Courrier, ou **⌘⌃F** : BUD referme le notch et le popover, ouvre une fenêtre dédiée et la passe en plein écran. Quitter le plein écran (bouton vert, ⌘⌃F, Échap ou « Quitter ») referme la fenêtre ; le panneau Courrier, prêté tel quel, retrouve exactement sa place et son état. Le temps du Workspace, BUD prend une icône dans le Dock et une place dans ⌘⇥, pour qu'on retrouve la fenêtre comme n'importe quelle autre.
+
+**Le canevas façon n8n**
+- **Cartes déplaçables** : Courrier, Cybersécurité, Fichiers & OCR, Météo & Maison, Nettoyage, et tout agent ajouté au registre. Il faut glisser de 4 pt pour déplacer : en deçà, c'est un clic (sélection, interrupteur, Exécuter). Aimant sur une grille de 16 pt, place enregistrée dans `workspace.json` ; **Réinitialiser la disposition** la rétablit.
+- **Câblage à la souris** : on tire d'un port de sortie (à droite) vers un port d'entrée (à gauche) ; une courbe en pointillés suit la souris, et vire au rouge si le câble fermerait une boucle — refusée, même indirecte. Un câble se supprime par **clic droit**, ou en le sélectionnant puis **Suppr**.
+- **Un câble déclenche** : un message qui arrive lance ce que Courrier relie (Cybersécurité par défaut) ; un agent qui finit lance le suivant. Une **impulsion lumineuse** parcourt le câble.
+- **Navigation** : ⌘+ / ⌘− / ⌘0, bouton 100 %, pincement ou ⌘ + molette ; on se déplace en glissant le fond ou à la molette / au trackpad ; « Tout afficher ».
+- **Point d'état unifié** : gris en veille, vert prêt, cyan pulsant en cours, ambre action requise, rouge alerte ou erreur. **Exécuter** sur chaque carte (Synchroniser pour Courrier), interrupteur **Actif / Veille**, menu contextuel.
+- **BUD** en bas à droite, avec son halo : il travaille quand un agent tourne, s'alarme sur une détection, saute de joie à une réussite. Un clic : il dit où en est le flux.
+
+**Profils rapides** : **Travail** (Courrier, Cybersécurité, Fichiers & OCR), **Maison** (Météo & Maison, Courrier), **Éco / Silence** (Cybersécurité seule).
+- **En veille, rien ne tourne.** Courrier : sondage, relevé de fond et session IDLE arrêtés — plus aucune connexion. Un agent : son exécution en cours est interrompue, et un portier refuse de le lancer d'où que vienne la demande (Flux, chat, notch, câbles), en disant pourquoi. Les autres agents ne travaillent que sur demande : en veille, ils ne coûtent rien.
+
+**Tiroir des alertes et événements** (repliable) : messages arrivés (dangereux en rouge, suspects en ambre), résultats des agents, câbles et profils ; filtres par carte (un clic sur une carte filtre aussi) ; actions rapides **Ouvrir le mail**, **Indésirables** (avec confirmation), **Ouvrir le dossier**, **Valider…**.
+
+**Courrier en direct : IMAP IDLE**
+- Le serveur prévient BUD à l'instant où un message arrive, au lieu d'un sondage toutes les 90 s. Session sur son propre fil, en lecture seule (EXAMINE : rien n'est marqué lu), **renouvelée toutes les 24 minutes**.
+- **Relevé incrémental par UID** : seuls les messages arrivés depuis le dernier relevé sont rapatriés ; une suppression ou un changement de drapeau ailleurs déclenche le relevé complet.
+- **Reprise automatique** : retour du réseau (NWPathMonitor), réveil du Mac, serveur qui ferme — la session repart seule, après une attente croissante (2 s à 2 min). Le sondage reste en secours, en pause tant que le direct écoute.
+- Témoin dans la barre : **Synchro auto : Actif (direct) · Synchronisé à HH:mm**, et un bouton de synchronisation manuelle.
+- Nouvelle connexion TLS à réception continue pour IDLE : une attente qui expire ne perd plus ce qui arrive ensuite.
+
+- La CI vérifie la grille, le seuil de glissement, le refus des boucles, le clic sur un câble, les profils, le point d'état, la lecture des réponses IDLE et l'enregistrement de la disposition.
+
 ## 26.47 — Identifier un morceau
 
 **Musique → « Identifier un morceau »** : BUD écoute avec le micro et retrouve le titre de ce qui passe autour de vous (radio, enceinte, film, café).

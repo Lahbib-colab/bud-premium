@@ -332,9 +332,22 @@ final class BudAgentManager {
     /// règle l'expression. C'est ce que fait `run`, pour un travail qui n'est
     /// pas l'analyse habituelle de l'agent — ranger des fichiers déposés
     /// sous « Nettoyage & Rangement », par exemple.
+    /// Le portier : rend la raison pour laquelle un agent ne doit pas
+    /// tourner (en veille dans le Workspace), ou nil. Consulté par toute
+    /// exécution, d'où qu'elle vienne — Flux, chat, notch, câbles.
+    var gate: ((String) -> String?)?
+
     func runTask(_ id: String, title: String, then: ((AgentResult) -> Void)? = nil,
                  _ work: @escaping (AgentContext, @escaping (AgentResult) -> Void) -> Void) {
         guard agent(id) != nil, state(id).status != .running else { return }
+        if let why = gate?(id) {
+            var st = state(id)
+            st.line = why
+            states[id] = st
+            changed(id)
+            onStatus?(why)
+            return
+        }
         let a = (name: title, id: id)
         var st = state(id)
         st.status = .running

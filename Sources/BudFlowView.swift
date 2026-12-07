@@ -774,6 +774,8 @@ final class FlowPanelView: NSView {
     private var agentButtons: [NSView] = []
     private var newAutomation: GlassButton!
     private var glassCards: [NSView] = []
+    /// « Plein écran » : le BUD Workspace.
+    var onFullScreen: (() -> Void)?
 
     override init(frame: NSRect) {
         let W = frame.width, H = frame.height
@@ -799,6 +801,11 @@ final class FlowPanelView: NSView {
         }
         addSubview(pick)
         agentButtons.append(pick)
+        let full = GlassButton(frame: NSRect(x: W - 294, y: H - 36, width: 32, height: 28),
+                               title: "", icon: "arrow.up.left.and.arrow.down.right", compact: true)
+        full.toolTip = "Plein écran : le BUD Workspace (⌘⌃F)"
+        full.onClick = { [weak self] _ in self?.onFullScreen?() }
+        addSubview(full)
         let all = GlassButton(frame: NSRect(x: W - 114, y: H - 36, width: 114, height: 28),
                               title: "Tout lancer", icon: "play.fill", prominent: true, compact: true)
         all.onClick = { _ in

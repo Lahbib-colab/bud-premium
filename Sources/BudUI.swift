@@ -1689,6 +1689,8 @@ final class SegmentedBar: NSView {
     private let items: [Item]
     var selected = 0 { didSet { needsDisplay = true } }
     var onSelect: ((Int) -> Void)?
+    /// Posée sur un fond toujours sombre (Workspace) : dessinée en sombre.
+    var forceDark = false { didSet { needsDisplay = true } }
     private var hoverIndex = -1
 
     init(frame: NSRect, items: [Item], selected: Int = 0) {
@@ -1725,6 +1727,10 @@ final class SegmentedBar: NSView {
     }
 
     override func draw(_ dirty: NSRect) {
+        if forceDark && !TH.dark { withDarkTheme { paintBar() } } else { paintBar() }
+    }
+
+    private func paintBar() {
         let r = bounds.insetBy(dx: 0.5, dy: 0.5)
         // Le conteneur est creux — niveau 0 — et la cellule choisie
         // ressort au niveau 2 : c'est le même langage d'élévation que

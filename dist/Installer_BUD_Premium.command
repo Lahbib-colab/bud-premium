@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.47 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.48 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -1248,7 +1248,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     private func checkMail() {
-        guard state.mailWatch, MailRouter.gmailReady || MailBridge.mailRunning() else { return }
+        guard state.mailWatch, BudWorkspace.shared.isEnabled(workspaceMailNode),
+              MailRouter.gmailReady || MailBridge.mailRunning() else { return }
         DispatchQueue.global(qos: .utility).async {
             let snap = MailRouter.snapshot(1)
             let n = snap.unread
@@ -1973,12 +1974,17 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         mailPanel.followBackgroundSync()
         MailSync.shared.warmUp()
-        if MailRouter.gmailReady { MailSync.shared.startPolling() }
+        // Sondage de secours et session IDLE, si la carte Courrier est
+        // active dans le Workspace (sinon, rien ne tourne).
+        BudWorkspace.shared.applyMailBackground()
         mailPanel.fromAddress = { [weak self] in self?.state.mailFrom ?? "" }
         mailPanel.onAccountChange = { [weak self] addr in
             guard let s = self else { return }
             MailSync.shared.forget()
-            MailSync.shared.startPolling()
+            // Nouveau compte : la session IDLE repart avec lui (si Courrier
+            // est actif).
+            MailIdle.shared.stop()
+            BudWorkspace.shared.applyMailBackground()
             if GmailAuth.shared.isConnected {
                 s.state.oauthEmail = GmailAuth.shared.email
                 s.state.gmailAccount = ""
@@ -2589,6 +2595,23 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
         m.onStatus = { [weak self] line in self?.setStatus(line) }
         watchAgentsForAvatar()
+        let ws = BudWorkspace.shared
+        ws.setUp()
+        // Le Workspace plein écran : il emprunte le panneau Courrier tel
+        // quel, et referme d'abord le notch et le popover.
+        BudWorkspaceWindowController.mailPanelProvider = { [weak self] in self?.mailPanel }
+        BudWorkspaceWindowController.onWillOpen = { [weak self] in
+            self?.menuBar?.close()
+            self?.setState(.collapsed)
+        }
+        flowPanel.onFullScreen = { BudWorkspaceWindowController.toggle(.flow) }
+        mailPanel.onFullScreen = { BudWorkspaceWindowController.toggle(.mail) }
+        ws.onOpenMail = { [weak self] m in self?.mailPanel.openMessage(m) }
+        ws.onReview = { [weak self] _ in
+            guard let s = self else { return }
+            s.openPanel()
+            s.selectTab(s.tabAgents)
+        }
         flowPanel.refresh()
     }
 
@@ -3823,6 +3846,13 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private func installMonitors() {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self = self else { return e }
+            // ⌘⌃F : le Workspace plein écran (Flux, ou Courrier si c'est
+            // l'onglet ouvert) — et de nouveau pour en sortir.
+            let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods == [.command, .control], e.charactersIgnoringModifiers?.lowercased() == "f" {
+                BudWorkspaceWindowController.toggle(self.currentTab == self.tabMail ? .mail : .flow)
+                return nil
+            }
             if e.keyCode == 53 && self.notchState == .open { self.collapse(); return nil }
             return self.handleHotkey(e) ? nil : e
         }
@@ -13385,7 +13415,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.47"
+let budVersion = "26.48"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -18357,9 +18387,22 @@ final class BudAgentManager {
     /// règle l'expression. C'est ce que fait `run`, pour un travail qui n'est
     /// pas l'analyse habituelle de l'agent — ranger des fichiers déposés
     /// sous « Nettoyage & Rangement », par exemple.
+    /// Le portier : rend la raison pour laquelle un agent ne doit pas
+    /// tourner (en veille dans le Workspace), ou nil. Consulté par toute
+    /// exécution, d'où qu'elle vienne — Flux, chat, notch, câbles.
+    var gate: ((String) -> String?)?
+
     func runTask(_ id: String, title: String, then: ((AgentResult) -> Void)? = nil,
                  _ work: @escaping (AgentContext, @escaping (AgentResult) -> Void) -> Void) {
         guard agent(id) != nil, state(id).status != .running else { return }
+        if let why = gate?(id) {
+            var st = state(id)
+            st.line = why
+            states[id] = st
+            changed(id)
+            onStatus?(why)
+            return
+        }
         let a = (name: title, id: id)
         var st = state(id)
         st.status = .running
@@ -20421,6 +20464,8 @@ final class FlowPanelView: NSView {
     private var agentButtons: [NSView] = []
     private var newAutomation: GlassButton!
     private var glassCards: [NSView] = []
+    /// « Plein écran » : le BUD Workspace.
+    var onFullScreen: (() -> Void)?
 
     override init(frame: NSRect) {
         let W = frame.width, H = frame.height
@@ -20446,6 +20491,11 @@ final class FlowPanelView: NSView {
         }
         addSubview(pick)
         agentButtons.append(pick)
+        let full = GlassButton(frame: NSRect(x: W - 294, y: H - 36, width: 32, height: 28),
+                               title: "", icon: "arrow.up.left.and.arrow.down.right", compact: true)
+        full.toolTip = "Plein écran : le BUD Workspace (⌘⌃F)"
+        full.onClick = { [weak self] _ in self?.onFullScreen?() }
+        addSubview(full)
         let all = GlassButton(frame: NSRect(x: W - 114, y: H - 36, width: 114, height: 28),
                               title: "Tout lancer", icon: "play.fill", prominent: true, compact: true)
         all.onClick = { _ in
@@ -21055,8 +21105,11 @@ enum GmailClient {
     }
 
     /// Non-lus et derniers messages de la boîte de réception.
+    /// `aboveUID` : relevé incrémental — seuls les messages d'UID plus grand
+    /// sont rapatriés (ceux arrivés depuis le dernier relevé). Le compteur
+    /// de non-lus et `uidNext` restent ceux de toute la boîte.
     static func fetchInbox(user: String, auth: GmailAuthMode, limit: Int = 5,
-                           snippetLimit: Int = 12) -> GmailSnapshot {
+                           snippetLimit: Int = 12, aboveUID: Int? = nil) -> GmailSnapshot {
         var snap = GmailSnapshot()
         guard let s = TLSLineSocket(host: imapHost, port: 993) else {
             snap.error = "IMAP injoignable."
@@ -21113,6 +21166,7 @@ enum GmailClient {
         if let maxUID = all.compactMap({ Int($0) }).max() {
             snap.uidNext = String(maxUID + 1)
         }
+        if let known = aboveUID { all = IMAPIdle.newUIDs(all, above: known) }
 
         for (i, uid) in all.suffix(limit).reversed().enumerated() {
             let tag = "f\(i)"
@@ -28783,10 +28837,10 @@ enum MailRouter {
         return nil
     }
 
-    static func snapshot(_ limit: Int = 5)
+    static func snapshot(_ limit: Int = 5, aboveUID: Int? = nil)
         -> (unread: Int, msgs: [MailMessage], source: String, error: String?, uidNext: String) {
         if let (user, auth) = mode() {
-            let s = GmailClient.fetchInbox(user: user, auth: auth, limit: limit)
+            let s = GmailClient.fetchInbox(user: user, auth: auth, limit: limit, aboveUID: aboveUID)
             return (s.unread, s.messages, sourceLabel, s.error, s.uidNext)
         }
         guard MailBridge.mailRunning() else { return (-1, [], "Mail.app", "Mail est fermé.", "") }
@@ -29239,6 +29293,8 @@ final class MailPanelView: NSView {
     var onDanger: ((Int) -> Void)?
     var fromAddress: () -> String = { "" }
     var onAccountChange: ((String) -> Void)?
+    /// « Plein écran » : le BUD Workspace.
+    var onFullScreen: (() -> Void)?
 
     /// Branche le panneau sur la synchronisation de fond : quand du
     /// courrier arrive pendant qu'on fait autre chose, la liste se met à
@@ -29269,6 +29325,11 @@ final class MailPanelView: NSView {
         stateTile = StatTile(frame: NSRect(x: W - 128, y: H - 86, width: 118, height: 78),
                              caption: "Voie", hint: "—")
         [unreadTile, riskTile, stateTile].forEach { addSubview($0) }
+        let full = GlassButton(frame: NSRect(x: W - 384 - 44, y: H - 63, width: 34, height: 32),
+                               title: "", icon: "arrow.up.left.and.arrow.down.right", compact: true)
+        full.toolTip = "Plein écran : le BUD Workspace (⌘⌃F)"
+        full.onClick = { [weak self] _ in self?.onFullScreen?() }
+        addSubview(full)
 
         // Deux modes plutôt qu'un empilement : la liste et le formulaire
         // se disputaient 570 pt et se retrouvaient tous deux à l'étroit.
@@ -29474,6 +29535,9 @@ final class MailPanelView: NSView {
     /// devoir viser un onglet pour y arriver.
     /// Ouvre un message dans son panneau. La liste reste derrière, et
     /// l'on peut lire sans perdre sa place.
+    /// Ouvre un message dans le lecteur (depuis le tiroir du Workspace).
+    func openMessage(_ m: MailMessage) { open(m) }
+
     private func open(_ m: MailMessage) {
         select(m)
         inline.show(m)
@@ -30467,6 +30531,373 @@ final class MailPanelView: NSView {
     }
 }
 EOF_BUDMAIL_SWIFT
+
+cat << 'EOF_BUDMAILIDLE_SWIFT' > "$SRC_DIR/BudMailIdle.swift"
+import Cocoa
+import Network
+
+// ═══════════════════════════════════════════════════════════
+//  Courrier en direct : IMAP IDLE
+//
+//  Le sondage (STATUS toutes les 90 s) voyait un message avec
+//  jusqu'à une minute et demie de retard. Avec IDLE (RFC 2177),
+//  BUD garde une connexion ouverte et le serveur lui dit
+//  lui-même « * 43 EXISTS » à l'instant où un message arrive.
+//
+//  · Session sur son propre fil : connexion TLS, authentification
+//    (mot de passe d'application ou OAuth, comme le reste du
+//    Courrier), EXAMINE INBOX — lecture seule, rien n'est marqué
+//    lu —, puis IDLE.
+//  · Renouvelée toutes les 24 minutes (DONE, puis IDLE) : le
+//    serveur peut couper une session muette au bout de 29.
+//  · Un message arrive → relevé incrémental : seuls les UID plus
+//    grands que le dernier connu sont rapatriés. Une suppression
+//    ou un changement de drapeau → relevé complet.
+//  · Réseau perdu, Mac en veille, serveur qui ferme : la session
+//    tombe, et repart seule — au retour du réseau (NWPathMonitor),
+//    au réveil, ou après une attente croissante (2 s à 2 min).
+//
+//  Arrêtée (`stop`), elle ne laisse rien derrière elle : fil
+//  terminé, connexion fermée, surveillance du réseau annulée.
+// ═══════════════════════════════════════════════════════════
+
+/// Une connexion TLS qui lit en continu dans un tampon. Contrairement au
+/// socket ligne à ligne du relevé, une lecture qui expire ne perd rien :
+/// ce qui arrive ensuite attend dans le tampon. Indispensable pour IDLE,
+/// où l'on attend jusqu'à 24 minutes puis où l'on interrompt.
+final class IMAPStream {
+    private let conn: NWConnection
+    private let queue = DispatchQueue(label: "fr.lahbib.bud.idle.net")
+    private let cond = NSCondition()
+    private var buffer = Data()
+    private var closed = false
+
+    init?(host: String, port: UInt16, timeout: TimeInterval = 15) {
+        guard let p = NWEndpoint.Port(rawValue: port) else { return nil }
+        conn = NWConnection(host: NWEndpoint.Host(host), port: p, using: NWParameters(tls: NWProtocolTLS.Options()))
+        let sem = DispatchSemaphore(value: 0)
+        var ready = false
+        conn.stateUpdateHandler = { [weak self] st in
+            switch st {
+            case .ready:
+                ready = true
+                sem.signal()
+            case .failed, .cancelled:
+                self?.markClosed()
+                sem.signal()
+            default: break
+            }
+        }
+        conn.start(queue: queue)
+        _ = sem.wait(timeout: .now() + timeout)
+        guard ready else { conn.cancel(); return nil }
+        receive()
+    }
+
+    private func receive() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, error in
+            guard let s = self else { return }
+            s.cond.lock()
+            if let d = data, !d.isEmpty { s.buffer.append(d) }
+            if complete || error != nil { s.closed = true }
+            s.cond.broadcast()
+            let done = s.closed
+            s.cond.unlock()
+            if !done { s.receive() }
+        }
+    }
+
+    private func markClosed() {
+        cond.lock()
+        closed = true
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    var isClosed: Bool {
+        cond.lock(); defer { cond.unlock() }
+        return closed && buffer.range(of: Data([13, 10])) == nil
+    }
+
+    /// Une ligne, ou nil : délai écoulé (la connexion reste ouverte) ou
+    /// connexion fermée (voir `isClosed`).
+    func readLine(timeout: TimeInterval) -> String? {
+        let deadline = Date().addingTimeInterval(max(0.05, timeout))
+        cond.lock(); defer { cond.unlock() }
+        while true {
+            if let r = buffer.range(of: Data([13, 10])) {
+                let raw = buffer.subdata(in: buffer.startIndex..<r.lowerBound)
+                buffer.removeSubrange(buffer.startIndex..<r.upperBound)
+                return String(data: raw, encoding: .utf8) ?? String(decoding: raw, as: UTF8.self)
+            }
+            if closed { return nil }
+            if !cond.wait(until: deadline) { return nil }
+        }
+    }
+
+    @discardableResult
+    func write(_ s: String) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        var ok = true
+        conn.send(content: Data((s + "\r\n").utf8), completion: .contentProcessed { e in
+            ok = (e == nil)
+            sem.signal()
+        })
+        return sem.wait(timeout: .now() + 15) == .success && ok
+    }
+
+    func close() {
+        conn.cancel()
+        markClosed()
+    }
+}
+
+final class MailIdle {
+    static let shared = MailIdle()
+
+    enum State: Equatable {
+        case off
+        case connecting
+        /// À l'écoute depuis cette date.
+        case listening(Date)
+        case waitingNetwork
+        case failed(String)
+    }
+
+    private(set) var state: State = .off {
+        didSet { NotificationCenter.default.post(name: .budMailIdleChanged, object: nil) }
+    }
+    var isListening: Bool { if case .listening = state { return true }; return false }
+
+    /// Un message est arrivé (EXISTS) : relevé incrémental.
+    var onNewMail: (() -> Void)?
+    /// Suppression ou drapeaux changés ailleurs : relevé complet.
+    var onChange: (() -> Void)?
+
+    private let lock = NSLock()
+    private var running = false
+    private var stream: IMAPStream?
+    private var monitor: NWPathMonitor?
+    private var networkUp = true
+    private let wake = DispatchSemaphore(value: 0)
+    private var wakeObserver: NSObjectProtocol?
+
+    private init() {}
+
+    /// Chaque démarrage a son numéro : un fil d'une session précédente,
+    /// arrêtée puis relancée aussitôt, voit qu'il n'est plus le bon et
+    /// s'éteint au lieu de tourner en double.
+    private var generation = 0
+
+    private var stopped: Bool { lock.lock(); defer { lock.unlock() }; return !running }
+
+    private func alive(_ g: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return running && generation == g
+    }
+
+    func start() {
+        lock.lock()
+        guard !running else { lock.unlock(); return }
+        running = true
+        generation += 1
+        let g = generation
+        lock.unlock()
+
+        let m = NWPathMonitor()
+        m.pathUpdateHandler = { [weak self] path in
+            guard let s = self else { return }
+            let up = path.status == .satisfied
+            let was = s.networkUp
+            s.networkUp = up
+            if !up { s.currentStream()?.close() }          // la session est morte de toute façon
+            if up && !was { s.wake.signal() }                // on repart tout de suite
+        }
+        m.start(queue: DispatchQueue(label: "fr.lahbib.bud.idle.path"))
+        monitor = m
+        // Au réveil, la connexion d'avant la veille ne vaut plus rien.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.currentStream()?.close()
+            self?.wake.signal()
+        }
+        let t = Thread { [weak self] in self?.loop(g) }
+        t.name = "BUD IMAP IDLE"
+        t.qualityOfService = .utility
+        t.start()
+    }
+
+    /// Arrête tout : fil, connexion, surveillance du réseau.
+    func stop() {
+        lock.lock()
+        let was = running
+        running = false
+        let s = stream
+        lock.unlock()
+        guard was else { return }
+        s?.close()
+        wake.signal()
+        monitor?.cancel()
+        monitor = nil
+        if let o = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        wakeObserver = nil
+        setState(.off)
+    }
+
+    /// Relance la session (après un changement de compte).
+    func restart() {
+        stop()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.start() }
+    }
+
+    private func currentStream() -> IMAPStream? {
+        lock.lock(); defer { lock.unlock() }
+        return stream
+    }
+
+    private func setState(_ s: State) {
+        DispatchQueue.main.async { [weak self] in
+            guard let me = self else { return }
+            if me.stopped && s != .off { return }
+            me.state = s
+        }
+    }
+
+    /// Attend, réveillable par le retour du réseau, le réveil ou `stop`.
+    private func pause(_ seconds: TimeInterval) {
+        _ = wake.wait(timeout: .now() + seconds)
+    }
+
+    // ═════════ La session ═════════
+
+    private func loop(_ g: Int) {
+        var attempt = 0
+        while alive(g) {
+            guard networkUp else {
+                setState(.waitingNetwork)
+                pause(60)
+                continue
+            }
+            guard let (user, auth) = MailRouter.mode() else {
+                setState(.failed("Aucun compte Gmail relié : le direct n'est possible qu'en IMAP."))
+                pause(300)
+                continue
+            }
+            setState(.connecting)
+            let error = session(user: user, auth: auth, g)
+            if !alive(g) { break }
+            if let e = error { setState(.failed(e)) }
+            pause(IMAPIdle.backoff(attempt: attempt))
+            attempt += 1
+            // Une session qui a tenu plus d'une minute remet le compteur à zéro.
+            if error == nil { attempt = 0 }
+        }
+    }
+
+    /// Une session complète. Rend nil si elle s'est terminée normalement
+    /// (réseau, réveil, serveur qui ferme poliment), sinon la raison.
+    private func session(user: String, auth: GmailAuthMode, _ g: Int) -> String? {
+        guard let s = IMAPStream(host: GmailClient.imapHost, port: 993) else {
+            return "Serveur IMAP injoignable."
+        }
+        lock.lock(); stream = s; lock.unlock()
+        defer {
+            s.close()
+            lock.lock(); if stream === s { stream = nil }; lock.unlock()
+        }
+        _ = s.readLine(timeout: 15)                       // salutation
+        switch auth {
+        case .appPassword(let p): s.write("i1 LOGIN \"\(user)\" \"\(GmailClient.normalizedPassword(p))\"")
+        case .oauth(let token):   s.write("i1 AUTHENTICATE XOAUTH2 \(token)")
+        }
+        var logged = false
+        while let l = s.readLine(timeout: 20) {
+            if case .tagged("i1", let ok) = IMAPIdle.parse(l) { logged = ok; break }
+            if l.hasPrefix("+ ") { s.write("") }
+        }
+        guard logged else { return "Identifiants refusés par le serveur IMAP." }
+
+        // Lecture seule : écouter la boîte ne marque rien comme lu.
+        s.write("i2 EXAMINE INBOX")
+        var count = -1
+        while let l = s.readLine(timeout: 20) {
+            switch IMAPIdle.parse(l) {
+            case .exists(let n): count = n
+            case .tagged("i2", let ok): if !ok { return "La boîte de réception n'a pas pu être ouverte." }
+            default: break
+            }
+            if l.hasPrefix("i2 ") { break }
+        }
+
+        var n = 3
+        while alive(g) {
+            let tag = "i\(n)"
+            n += 1
+            guard s.write("\(tag) IDLE") else { return nil }
+            // « + idling »
+            var accepted = false
+            while let l = s.readLine(timeout: 20) {
+                switch IMAPIdle.parse(l) {
+                case .continuation: accepted = true
+                case .tagged(tag, ok: false): return "Ce serveur refuse IDLE."
+                case .exists(let c): count = c
+                default: break
+                }
+                if accepted { break }
+            }
+            guard accepted else { return s.isClosed ? nil : "Le serveur n'a pas accepté IDLE." }
+            setState(.listening(Date()))
+
+            var arrived = false, changed = false
+            let deadline = Date().addingTimeInterval(IMAPIdle.renewAfter)
+            listen: while alive(g) {
+                let left = deadline.timeIntervalSinceNow
+                if left <= 0 { break }                       // renouvellement
+                guard let line = s.readLine(timeout: left) else {
+                    if s.isClosed { return nil }             // réseau, veille : on repart
+                    break                                    // délai : renouvellement
+                }
+                switch IMAPIdle.parse(line) {
+                case .exists(let c):
+                    if c > count { arrived = true }
+                    count = c
+                    // On laisse une demi-seconde aux autres annonces d'un
+                    // même envoi groupé avant d'aller les chercher.
+                    while let more = s.readLine(timeout: 0.5) {
+                        if case .exists(let c2) = IMAPIdle.parse(more) { count = c2 }
+                    }
+                    break listen
+                case .expunge:
+                    count = max(0, count - 1)
+                    changed = true
+                    break listen
+                case .fetch:
+                    changed = true
+                    break listen
+                case .bye:
+                    return nil
+                default:
+                    continue
+                }
+            }
+            s.write("DONE")
+            while let l = s.readLine(timeout: 20) {
+                if case .tagged(tag, _) = IMAPIdle.parse(l) { break }
+                if case .exists(let c) = IMAPIdle.parse(l) { if c > count { arrived = true }; count = c }
+            }
+            if arrived { DispatchQueue.main.async { [weak self] in self?.onNewMail?() } }
+            if changed { DispatchQueue.main.async { [weak self] in self?.onChange?() } }
+        }
+        s.write("i99 LOGOUT")
+        return nil
+    }
+}
+
+extension Notification.Name {
+    static let budMailIdleChanged = Notification.Name("fr.lahbib.bud.mailIdleChanged")
+    static let budMailSynced = Notification.Name("fr.lahbib.bud.mailSynced")
+}
+EOF_BUDMAILIDLE_SWIFT
 
 cat << 'EOF_BUDMAILINLINE_SWIFT' > "$SRC_DIR/BudMailInline.swift"
 import Cocoa
@@ -32410,8 +32841,12 @@ final class MailSync {
 
     private(set) var cached = Cached()
     private var loaded = false
-    private var syncing = false
+    private(set) var syncing = false
     private var timer: Timer?
+    /// La dernière synchronisation réussie, et la dernière erreur : le
+    /// témoin « Synchronisé à HH:mm » du Workspace.
+    private(set) var lastSync: Date?
+    private(set) var lastError: String?
 
     /// Appelé sur le fil principal quand la boîte a changé.
     var onUpdate: ((Cached) -> Void)?
@@ -32485,9 +32920,12 @@ final class MailSync {
             DispatchQueue.main.async {
                 s.syncing = false
                 guard snap.error == nil, snap.unread >= 0 || !snap.msgs.isEmpty else {
+                    s.lastError = snap.error ?? "Relevé impossible."
+                    s.announce(fresh: [])
                     done?(s.cached, snap.error)
                     return
                 }
+                let known = Set(s.cached.messages.map { $0.uid })
                 var c = Cached()
                 c.savedAt = Date().timeIntervalSince1970
                 c.account = account
@@ -32498,10 +32936,64 @@ final class MailSync {
                 s.cached = c
                 s.loaded = true
                 s.persist()
+                s.lastSync = Date()
+                s.lastError = nil
+                let fresh = known.isEmpty ? [] : c.messages.filter { !$0.uid.isEmpty && !known.contains($0.uid) }
+                s.announce(fresh: fresh)
                 done?(c, nil)
                 s.onUpdate?(c)
             }
         }
+    }
+
+    /// Le relevé incrémental, déclenché par IMAP IDLE : seuls les messages
+    /// d'UID plus grand que le dernier connu sont rapatriés, puis ajoutés
+    /// en tête de la boîte gardée. Sans boîte connue (premier relevé,
+    /// autre compte, passerelle Mail.app), c'est le relevé habituel.
+    func syncNew(done: (([MailMessage]) -> Void)? = nil) {
+        let account = MailRouter.activeAddress
+        guard !syncing, cached.account == account,
+              let known = cached.messages.compactMap({ Int($0.uid) }).max() else {
+            sync(force: true) { [weak self] _, _ in done?(self?.lastFresh ?? []) }
+            return
+        }
+        syncing = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let snap = MailRouter.snapshot(60, aboveUID: known)
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.syncing = false
+                guard snap.error == nil else {
+                    s.lastError = snap.error
+                    s.announce(fresh: [])
+                    done?([])
+                    return
+                }
+                var c = s.cached
+                let have = Set(c.messages.map { $0.uid })
+                let fresh = snap.msgs.filter { !have.contains($0.uid) }
+                c.messages = Array((fresh + c.messages).prefix(60))
+                if snap.unread >= 0 { c.unread = snap.unread }
+                if !snap.uidNext.isEmpty { c.uidNext = snap.uidNext }
+                c.savedAt = Date().timeIntervalSince1970
+                s.cached = c
+                s.persist()
+                s.lastSync = Date()
+                s.lastError = nil
+                s.announce(fresh: fresh)
+                if !fresh.isEmpty { s.onUpdate?(c) }
+                done?(fresh)
+            }
+        }
+    }
+
+    /// Les derniers arrivés, pour le Workspace et Cybersécurité.
+    private(set) var lastFresh: [MailMessage] = []
+
+    private func announce(fresh: [MailMessage]) {
+        lastFresh = fresh
+        NotificationCenter.default.post(name: .budMailSynced, object: nil,
+                                        userInfo: ["fresh": fresh.count])
     }
 
     /// Démarre le sondage de fond.
@@ -32515,6 +33007,9 @@ final class MailSync {
         timer?.invalidate()
         let t = Timer(timeInterval: 90, repeats: true) { [weak self] _ in
             guard MailRouter.gmailReady else { return }
+            // IDLE écoute déjà : le serveur préviendra lui-même. Le sondage
+            // ne reprend que si la session tombe.
+            if MailIdle.shared.isListening { return }
             self?.sync()
         }
         t.tolerance = 20
@@ -48284,6 +48779,8 @@ final class SegmentedBar: NSView {
     private let items: [Item]
     var selected = 0 { didSet { needsDisplay = true } }
     var onSelect: ((Int) -> Void)?
+    /// Posée sur un fond toujours sombre (Workspace) : dessinée en sombre.
+    var forceDark = false { didSet { needsDisplay = true } }
     private var hoverIndex = -1
 
     init(frame: NSRect, items: [Item], selected: Int = 0) {
@@ -48320,6 +48817,10 @@ final class SegmentedBar: NSView {
     }
 
     override func draw(_ dirty: NSRect) {
+        if forceDark && !TH.dark { withDarkTheme { paintBar() } } else { paintBar() }
+    }
+
+    private func paintBar() {
         let r = bounds.insetBy(dx: 0.5, dy: 0.5)
         // Le conteneur est creux — niveau 0 — et la cellule choisie
         // ressort au niveau 2 : c'est le même langage d'élévation que
@@ -52731,6 +53232,1933 @@ private final class HeroText: NSView {
     }
 }
 EOF_BUDWEATHERPANEL_SWIFT
+
+cat << 'EOF_BUDWORKSPACE_SWIFT' > "$SRC_DIR/BudWorkspace.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  BUD Workspace — l'état partagé
+//
+//  La disposition (positions, câbles, actifs/en veille) est
+//  enregistrée dans `workspace.json`, à côté des autres
+//  réglages locaux de BUD. Le reste de l'application la lit :
+//
+//  · Activer ou mettre en veille a des effets réels. Courrier
+//    en veille : sondage, relevé de fond et session IDLE
+//    arrêtés — plus aucune connexion. Un agent en veille : son
+//    exécution en cours est interrompue, et le portier du
+//    gestionnaire refuse de le lancer, d'où que vienne la
+//    demande (Flux, chat, notch, câbles). Les autres agents ne
+//    tournent que sur demande : en veille, ils ne coûtent rien.
+//
+//  · Un câble déclenche : un message qui arrive lance ce que
+//    Courrier relie (Cybersécurité par défaut) ; un agent qui
+//    finit lance le suivant. Une impulsion parcourt le câble.
+//
+//  · Le journal des événements alimente le tiroir du bas :
+//    messages arrivés (et dangereux), résultats des agents,
+//    actions rapides.
+// ═══════════════════════════════════════════════════════════
+
+struct WorkspaceEvent {
+    enum Level { case info, action, alert }
+    enum Action {
+        case openMail(MailMessage)
+        case quarantine(MailMessage)
+        case openFolder(URL)
+        case review(String)          // un agent attend une validation
+    }
+    let id = UUID()
+    let date: Date
+    let node: String
+    let level: Level
+    let title: String
+    let detail: String
+    var actions: [Action]
+}
+
+final class BudWorkspace {
+    static let shared = BudWorkspace()
+
+    private(set) var layout: WorkspaceLayout
+    private let url = budSupportDir.appendingPathComponent("workspace.json")
+    private var observers: [UUID: () -> Void] = [:]
+    private var pulseObservers: [UUID: (WorkspaceLink) -> Void] = [:]
+    private var saveWork: DispatchWorkItem?
+    private var lastStatus: [String: NodeStatus] = [:]
+
+    private(set) var events: [WorkspaceEvent] = []
+    private static let maxEvents = 300
+
+    /// Ouvrir un message, la file des validations : l'application.
+    var onOpenMail: ((MailMessage) -> Void)?
+    var onReview: ((String) -> Void)?
+
+    private init() {
+        layout = WorkspaceLayout.load(from: url) ?? WorkspaceLayout()
+    }
+
+    /// À appeler une fois les agents enregistrés.
+    func setUp() {
+        let ids = nodes
+        if layout.positions.isEmpty {
+            let enabled = layout.enabled
+            layout = WorkspaceLayout.standard(nodes: ids)
+            layout.enabled = enabled
+        }
+        ids.forEach { layout.place($0) }
+        layout.prune(keeping: Set(ids))
+        save()
+
+        let m = BudAgentManager.shared
+        m.gate = { [weak self] id in
+            guard let s = self, !s.layout.isEnabled(id) else { return nil }
+            let name = m.agent(id)?.name ?? id
+            return "\(name) est en veille : activez-le dans le Workspace, ou changez de profil."
+        }
+        m.observe { [weak self] id in self?.agentChanged(id) }
+        NotificationCenter.default.addObserver(forName: .budMailSynced, object: nil, queue: .main) { [weak self] _ in
+            self?.mailSynced()
+        }
+        NotificationCenter.default.addObserver(forName: .budMailIdleChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.notify()
+        }
+        MailIdle.shared.onNewMail = { MailSync.shared.syncNew() }
+        MailIdle.shared.onChange = { MailSync.shared.sync(force: true) }
+        applyMailBackground()
+    }
+
+    // ═════════ Cartes ═════════
+
+    /// Courrier, puis les agents dans l'ordre du registre.
+    var nodes: [String] { [workspaceMailNode] + BudAgentManager.shared.agents.map { $0.id } }
+
+    func name(_ id: String) -> String {
+        id == workspaceMailNode ? "Courrier" : (BudAgentManager.shared.agent(id)?.name ?? id)
+    }
+
+    func icon(_ id: String) -> String {
+        id == workspaceMailNode ? "envelope.fill" : (BudAgentManager.shared.agent(id)?.icon ?? "circle")
+    }
+
+    func tint(_ id: String) -> NSColor {
+        id == workspaceMailNode ? NSColor(srgbRed: 0.36, green: 0.62, blue: 1, alpha: 1)
+            : (BudAgentManager.shared.agent(id)?.tint ?? TH.accent)
+    }
+
+    /// La ligne sous le nom : ce que fait la carte, ou ce qu'elle a fait.
+    func line(_ id: String) -> String {
+        if !isEnabled(id) { return "En veille — rien ne tourne." }
+        if id == workspaceMailNode {
+            let n = MailSync.shared.cached.unread
+            switch MailIdle.shared.state {
+            case .listening: return "En direct (IDLE) · \(n) non lu\(n > 1 ? "s" : "")"
+            case .connecting: return "Connexion au serveur…"
+            case .waitingNetwork: return "En attente du réseau"
+            case .failed(let e): return e
+            case .off: return MailRouter.gmailReady ? "Relevé périodique · \(n) non lu\(n > 1 ? "s" : "")"
+                                                    : "Aucun compte Gmail relié"
+            }
+        }
+        let st = BudAgentManager.shared.state(id)
+        if !st.line.isEmpty { return st.line }
+        return BudAgentManager.shared.agent(id)?.summary ?? ""
+    }
+
+    func status(_ id: String) -> WorkspaceStatus {
+        let on = isEnabled(id)
+        if id == workspaceMailNode {
+            let sync = MailSync.shared
+            let running = sync.syncing || MailIdle.shared.state == .connecting
+            var failed = sync.lastError != nil
+            if case .failed = MailIdle.shared.state { failed = true }
+            let danger = sync.cached.messages.contains { $0.unread && $0.threat.level != .clean }
+            return WorkspaceStatus(enabled: on, running: running, needsAction: danger, alert: failed)
+        }
+        let st = BudAgentManager.shared.state(id).status
+        let alert = st == .failure || (id == "security" && st == .warning)
+        return WorkspaceStatus(enabled: on, running: st == .running,
+                               needsAction: st == .needsApproval || st == .warning, alert: alert)
+    }
+
+    func isEnabled(_ id: String) -> Bool { layout.isEnabled(id) }
+
+    // ═════════ Activation ═════════
+
+    func setEnabled(_ id: String, _ on: Bool) {
+        guard layout.isEnabled(id) != on else { return }
+        layout.enabled[id] = on
+        layout.profile = nil
+        sideEffects(id, on)
+        log(id, on ? .info : .info, on ? "\(name(id)) activé" : "\(name(id)) en veille",
+            on ? "Prêt." : "Plus rien ne tourne pour cette carte.")
+        save()
+        notify()
+    }
+
+    func apply(_ p: WorkspaceProfile) {
+        let before = layout.enabled
+        p.apply(to: &layout, nodes: nodes)
+        for id in nodes where (before[id] ?? true) != layout.isEnabled(id) {
+            sideEffects(id, layout.isEnabled(id))
+        }
+        let on = nodes.filter { layout.isEnabled($0) }.map { name($0) }
+        log("workspace", .info, "Profil « \(p.label) »",
+            on.isEmpty ? "Tout est en veille." : "Actifs : " + on.joined(separator: ", ") + ".")
+        save()
+        notify()
+    }
+
+    var currentProfile: WorkspaceProfile? { layout.profile.flatMap { WorkspaceProfile(rawValue: $0) } }
+
+    private func sideEffects(_ id: String, _ on: Bool) {
+        if id == workspaceMailNode {
+            applyMailBackground()
+        } else if !on {
+            BudAgentManager.shared.cancel(id)
+        }
+    }
+
+    /// Courrier actif et compte relié : sondage de secours et session IDLE.
+    /// Sinon, tout s'arrête.
+    func applyMailBackground() {
+        if isEnabled(workspaceMailNode) && MailRouter.gmailReady {
+            MailSync.shared.startPolling()
+            MailIdle.shared.start()
+        } else {
+            MailSync.shared.stopPolling()
+            MailIdle.shared.stop()
+        }
+    }
+
+    // ═════════ Disposition ═════════
+
+    func position(_ id: String) -> CGPoint { layout.positions[id] ?? .zero }
+
+    func move(_ id: String, to p: CGPoint) {
+        layout.positions[id] = WorkspaceLayout.snap(p)
+        save()
+    }
+
+    func connect(_ from: String, _ to: String) -> WorkspaceConnectResult {
+        let r = layout.connect(from, to)
+        if r == .added {
+            log("workspace", .info, "Câble ajouté", "\(name(from)) → \(name(to))")
+            save()
+            notify()
+        }
+        return r
+    }
+
+    func disconnect(_ l: WorkspaceLink) {
+        layout.disconnect(l)
+        log("workspace", .info, "Câble supprimé", "\(name(l.from)) → \(name(l.to))")
+        save()
+        notify()
+    }
+
+    func resetLayout() {
+        let enabled = layout.enabled, profile = layout.profile
+        layout = WorkspaceLayout.standard(nodes: nodes)
+        layout.enabled = enabled
+        layout.profile = profile
+        save()
+        notify()
+    }
+
+    /// Enregistrement différé : un glissement en produit des dizaines.
+    private func save() {
+        saveWork?.cancel()
+        let snapshot = layout, target = url
+        let w = DispatchWorkItem { try? snapshot.save(to: target) }
+        saveWork = w
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4, execute: w)
+    }
+
+    // ═════════ Abonnements ═════════
+
+    @discardableResult
+    func observe(_ f: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = f
+        return id
+    }
+
+    @discardableResult
+    func observePulses(_ f: @escaping (WorkspaceLink) -> Void) -> UUID {
+        let id = UUID()
+        pulseObservers[id] = f
+        return id
+    }
+
+    func remove(_ id: UUID) {
+        observers[id] = nil
+        pulseObservers[id] = nil
+    }
+
+    private func notify() { observers.values.forEach { $0() } }
+
+    // ═════════ Les câbles déclenchent ═════════
+
+    /// `from` a produit quelque chose : impulsion le long de chaque câble
+    /// sortant, et lancement de la carte d'arrivée si elle est active.
+    private func propagate(from: String) {
+        for to in layout.downstream(of: from) {
+            let link = WorkspaceLink(from: from, to: to)
+            pulseObservers.values.forEach { $0(link) }
+            guard isEnabled(to), to != workspaceMailNode else { continue }
+            let m = BudAgentManager.shared
+            guard m.state(to).status != .running else { continue }
+            // Le temps que l'impulsion arrive.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { m.run(to) }
+        }
+    }
+
+    private func mailSynced() {
+        let fresh = MailSync.shared.lastFresh
+        for msg in fresh.prefix(20) {
+            let level: WorkspaceEvent.Level = msg.threat.level == .dangerous ? .alert
+                : (msg.threat.level == .clean ? .info : .action)
+            var acts: [WorkspaceEvent.Action] = [.openMail(msg)]
+            if msg.threat.level != .clean && !msg.uid.isEmpty { acts.append(.quarantine(msg)) }
+            log(workspaceMailNode, level, msg.subject.isEmpty ? "(sans objet)" : msg.subject,
+                msg.shortSender + (msg.threat.level == .clean ? "" : " · " + msg.threat.level.label), acts)
+        }
+        if !fresh.isEmpty && isEnabled(workspaceMailNode) { propagate(from: workspaceMailNode) }
+        notify()
+    }
+
+    private func agentChanged(_ id: String) {
+        let st = BudAgentManager.shared.state(id)
+        let before = lastStatus[id]
+        lastStatus[id] = st.status
+        defer { notify() }
+        guard before == .running, st.status != .running else { return }
+        let r = st.result
+        let level: WorkspaceEvent.Level
+        switch st.status {
+        case .failure: level = .alert
+        case .warning: level = id == "security" ? .alert : .action
+        case .needsApproval: level = .action
+        default: level = .info
+        }
+        var acts: [WorkspaceEvent.Action] = []
+        if st.status == .needsApproval { acts.append(.review(id)) }
+        if let u = r?.outputURL { acts.append(.openFolder(u)) }
+        let detail = (r?.cards ?? []).prefix(3).map { "\($0.title) : \($0.value)" }.joined(separator: " · ")
+        log(id, level, "\(name(id)) — \(r?.headline ?? st.line)", detail, acts)
+        if st.status == .success || st.status == .warning || st.status == .needsApproval {
+            propagate(from: id)
+        }
+    }
+
+    func log(_ node: String, _ level: WorkspaceEvent.Level, _ title: String, _ detail: String,
+             _ actions: [WorkspaceEvent.Action] = []) {
+        events.insert(WorkspaceEvent(date: Date(), node: node, level: level, title: title, detail: detail,
+                                     actions: actions), at: 0)
+        if events.count > Self.maxEvents { events.removeLast(events.count - Self.maxEvents) }
+    }
+
+    // ═════════ Actions rapides du tiroir ═════════
+
+    func perform(_ a: WorkspaceEvent.Action, from window: NSWindow?) {
+        switch a {
+        case .openMail(let m):
+            onOpenMail?(m)
+        case .openFolder(let u):
+            NSWorkspace.shared.activateFileViewerSelecting([u])
+        case .review(let id):
+            onReview?(id)
+        case .quarantine(let m):
+            // Déplacer vers les indésirables se reprend, mais se confirme.
+            let alert = NSAlert()
+            alert.messageText = "Déplacer vers les indésirables ?"
+            alert.informativeText = "« \(m.subject) » de \(m.shortSender) sera déplacé dans le dossier des indésirables du compte. Vous pourrez l'en sortir depuis votre messagerie."
+            alert.addButton(withTitle: "Déplacer")
+            alert.addButton(withTitle: "Annuler")
+            let go: (NSApplication.ModalResponse) -> Void = { [weak self] r in
+                guard r == .alertFirstButtonReturn else { return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let err = MailRouter.quarantine([m.uid])
+                    DispatchQueue.main.async {
+                        self?.log(workspaceMailNode, err == nil ? .info : .alert,
+                                  err == nil ? "Déplacé vers les indésirables" : "Déplacement impossible",
+                                  err ?? m.subject)
+                        if err == nil { MailSync.shared.sync(force: true) }
+                        self?.notify()
+                    }
+                }
+            }
+            if let w = window { alert.beginSheetModal(for: w, completionHandler: go) } else { go(alert.runModal()) }
+        }
+    }
+}
+EOF_BUDWORKSPACE_SWIFT
+
+cat << 'EOF_BUDWORKSPACECANVAS_SWIFT' > "$SRC_DIR/BudWorkspaceCanvas.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  BUD Workspace — le canevas
+//
+//  Le plan de travail façon n8n, en grand :
+//
+//  · Les cartes se déplacent librement. Il faut glisser de 4 pt
+//    pour que ce soit un déplacement : en deçà, c'est un clic
+//    (sélection, interrupteur, Exécuter). Elles s'aimantent sur
+//    une grille de 16 pt, et leur place est enregistrée.
+//  · Chaque carte a un port d'entrée à gauche et de sortie à
+//    droite. On tire un câble d'une sortie vers une entrée : une
+//    courbe en pointillés suit la souris ; une boucle est refusée
+//    (la courbe vire au rouge, et rien n'est relié).
+//  · Un câble se supprime par clic droit, ou en le sélectionnant
+//    puis Suppr. Quand une carte en déclenche une autre, une
+//    impulsion lumineuse le parcourt.
+//  · Zoom : ⌘+ / ⌘− / ⌘0, pincement, ou ⌘ + molette ; on se
+//    déplace en glissant le fond ou à la molette / au trackpad.
+//
+//  Tout est dessiné dans le repère du plan (le « monde ») sous
+//  une transformation zoom + décalage : le test de clic se fait
+//  dans le même repère, en convertissant le point de la souris.
+// ═══════════════════════════════════════════════════════════
+
+final class WorkspaceCanvasView: NSView {
+    var onSelectNode: ((String?) -> Void)?
+    var onZoom: ((CGFloat) -> Void)?
+    /// Un message passager en bas du canevas (« Boucle interdite »…).
+    var onHint: ((String) -> Void)?
+
+    private(set) var zoom: CGFloat = 1 { didSet { onZoom?(zoom) } }
+    private var pan = CGPoint.zero
+    private var fitted = false
+
+    private var selectedNode: String?
+    private var selectedLink: WorkspaceLink?
+    private var hoverLink: WorkspaceLink?
+    private var hoverPort: (String, Bool)?           // (carte, sortie ?)
+
+    private enum Gesture {
+        case none
+        case pending(node: String, start: CGPoint, origin: CGPoint, control: Control?)
+        case moving(node: String, start: CGPoint, origin: CGPoint)
+        case wiring(from: String, to: CGPoint)
+        case panning(last: CGPoint, start: CGPoint)
+    }
+    private enum Control { case toggle, run }
+    private var gesture: Gesture = .none
+
+    private struct Pulse { let link: WorkspaceLink; let start: CFTimeInterval }
+    private var pulses: [Pulse] = []
+    private var timer: Timer?
+    private var phase: CGFloat = 0
+    private var tokens: [UUID] = []
+
+    private let ws = BudWorkspace.shared
+    private let card = WorkspaceLayout.cardSize
+
+    override var acceptsFirstResponder: Bool { true }
+    override var isFlipped: Bool { false }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        tokens.append(ws.observe { [weak self] in self?.needsDisplay = true; self?.updateClock() })
+        tokens.append(ws.observePulses { [weak self] l in self?.pulse(l) })
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        tokens.forEach { BudWorkspace.shared.remove($0) }
+        timer?.invalidate()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { timer?.invalidate(); timer = nil } else { updateClock() }
+    }
+
+    override func layout() {
+        super.layout()
+        if !fitted && bounds.width > 100 { fit(); fitted = true }
+    }
+
+    // ═════════ Repères ═════════
+
+    private func toWorld(_ p: NSPoint) -> CGPoint { CGPoint(x: (p.x - pan.x) / zoom, y: (p.y - pan.y) / zoom) }
+
+    private func rect(_ id: String) -> CGRect {
+        let o = ws.position(id)
+        return CGRect(x: o.x, y: o.y, width: card.width, height: card.height)
+    }
+
+    private func outPort(_ id: String) -> CGPoint { let r = rect(id); return CGPoint(x: r.maxX, y: r.midY) }
+    private func inPort(_ id: String) -> CGPoint { let r = rect(id); return CGPoint(x: r.minX, y: r.midY) }
+    private func hasInput(_ id: String) -> Bool { id != workspaceMailNode }
+
+    private func toggleRect(_ id: String) -> CGRect { let r = rect(id); return CGRect(x: r.minX + 14, y: r.minY + 12, width: 92, height: 22) }
+    private func runRect(_ id: String) -> CGRect { let r = rect(id); return CGRect(x: r.maxX - 14 - 30, y: r.minY + 10, width: 30, height: 26) }
+
+    // ═════════ Navigation ═════════
+
+    /// Tout le plan dans la fenêtre, à 100 % si possible.
+    func fit() {
+        let ids = ws.nodes
+        guard !ids.isEmpty, bounds.width > 0 else { return }
+        var box = rect(ids[0])
+        ids.dropFirst().forEach { box = box.union(rect($0)) }
+        box = box.insetBy(dx: -60, dy: -60)
+        zoom = max(0.5, min(1, min(bounds.width / box.width, bounds.height / box.height)))
+        pan = CGPoint(x: bounds.midX - box.midX * zoom, y: bounds.midY - box.midY * zoom)
+        needsDisplay = true
+    }
+
+    /// Zoom autour d'un point de la vue (le centre par défaut).
+    func setZoom(_ z: CGFloat, around p: NSPoint? = nil) {
+        let c = p ?? NSPoint(x: bounds.midX, y: bounds.midY)
+        let w = toWorld(c)
+        zoom = max(0.4, min(2, z))
+        pan = CGPoint(x: c.x - w.x * zoom, y: c.y - w.y * zoom)
+        needsDisplay = true
+    }
+
+    func zoomIn() { setZoom(zoom * 1.15) }
+    func zoomOut() { setZoom(zoom / 1.15) }
+    func zoomActual() { setZoom(1) }
+
+    override func scrollWheel(with e: NSEvent) {
+        if e.modifierFlags.contains(.command) {
+            setZoom(zoom * (1 + e.scrollingDeltaY * 0.01), around: convert(e.locationInWindow, from: nil))
+            return
+        }
+        let k: CGFloat = e.hasPreciseScrollingDeltas ? 1 : 8
+        pan.x += e.scrollingDeltaX * k
+        pan.y -= e.scrollingDeltaY * k
+        needsDisplay = true
+    }
+
+    override func magnify(with e: NSEvent) {
+        setZoom(zoom * (1 + e.magnification), around: convert(e.locationInWindow, from: nil))
+    }
+
+    // ═════════ Horloge : seulement s'il y a à animer ═════════
+
+    private var needsClock: Bool {
+        !pulses.isEmpty || ws.nodes.contains { ws.status($0).pulses }
+    }
+
+    private func updateClock() {
+        if needsClock && window != nil {
+            guard timer == nil else { return }
+            let t = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.tick() }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        } else {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    private func tick() {
+        phase += 0.12
+        let now = CACurrentMediaTime()
+        pulses.removeAll { now - $0.start > 1.0 }
+        needsDisplay = true
+        if !needsClock { updateClock() }
+    }
+
+    private func pulse(_ l: WorkspaceLink) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        pulses.append(Pulse(link: l, start: CACurrentMediaTime()))
+        updateClock()
+    }
+
+    // ═════════ Dessin ═════════
+
+    override func draw(_ dirty: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        NSColor(srgbRed: 0.027, green: 0.031, blue: 0.039, alpha: 1).setFill()
+        bounds.fill()
+        drawGrid()
+
+        ctx.saveGState()
+        ctx.translateBy(x: pan.x, y: pan.y)
+        ctx.scaleBy(x: zoom, y: zoom)
+        let ids = ws.nodes
+
+        // Les câbles, sous les cartes.
+        for l in ws.layout.links where ids.contains(l.from) && ids.contains(l.to) {
+            drawWire(outPort(l.from), inPort(l.to), color: ws.tint(l.from),
+                     selected: l == selectedLink, hovered: l == hoverLink,
+                     live: ws.isEnabled(l.from) && ws.isEnabled(l.to))
+        }
+        // Le câble en cours de tirage.
+        if case let .wiring(from, to) = gesture {
+            var end = to
+            var ok = true
+            if let hp = hoverPort, !hp.1, hasInput(hp.0) {
+                let target = hp.0
+                end = inPort(target)
+                var test = ws.layout
+                let r = test.connect(from, target)
+                ok = (r == .added || r == .duplicate)
+            }
+            drawPreview(outPort(from), end, ok: ok)
+        }
+        // Les impulsions.
+        let now = CACurrentMediaTime()
+        for p in pulses {
+            let t = CGFloat(min(1, (now - p.start) / 0.9))
+            let pt = WorkspaceWire.point(outPort(p.link.from), inPort(p.link.to), t: t)
+            let c = ws.tint(p.link.from)
+            for (r, a) in [(14.0, 0.12), (8.0, 0.3), (4.0, 1.0)] as [(CGFloat, CGFloat)] {
+                c.withAlphaComponent(a * (1 - t * 0.3)).setFill()
+                NSBezierPath(ovalIn: NSRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)).fill()
+            }
+        }
+        for id in ids { drawCard(id) }
+        ctx.restoreGState()
+    }
+
+    private func drawGrid() {
+        let step = WorkspaceLayout.grid * zoom
+        guard step >= 7 else { return }
+        let ox = pan.x.truncatingRemainder(dividingBy: step), oy = pan.y.truncatingRemainder(dividingBy: step)
+        NSColor(white: 1, alpha: 0.06).setFill()
+        var y = oy
+        while y < bounds.maxY {
+            var x = ox
+            while x < bounds.maxX {
+                NSBezierPath(ovalIn: NSRect(x: x - 0.8, y: y - 0.8, width: 1.6, height: 1.6)).fill()
+                x += step
+            }
+            y += step
+        }
+    }
+
+    private func wirePath(_ a: CGPoint, _ b: CGPoint) -> NSBezierPath {
+        let (c1, c2) = WorkspaceWire.controls(a, b)
+        let p = NSBezierPath()
+        p.move(to: a)
+        p.curve(to: b, controlPoint1: c1, controlPoint2: c2)
+        return p
+    }
+
+    private func drawWire(_ a: CGPoint, _ b: CGPoint, color: NSColor, selected: Bool, hovered: Bool, live: Bool) {
+        let p = wirePath(a, b)
+        p.lineCapStyle = .round
+        if selected {
+            NSColor(white: 1, alpha: 0.18).setStroke()
+            p.lineWidth = 8
+            p.stroke()
+        }
+        (selected ? NSColor.white : color.withAlphaComponent(live ? (hovered ? 0.95 : 0.7) : 0.25)).setStroke()
+        p.lineWidth = selected || hovered ? 3 : 2.2
+        p.stroke()
+        // La flèche d'arrivée.
+        let arrow = NSBezierPath()
+        arrow.move(to: CGPoint(x: b.x - 9, y: b.y + 5))
+        arrow.line(to: CGPoint(x: b.x - 2, y: b.y))
+        arrow.line(to: CGPoint(x: b.x - 9, y: b.y - 5))
+        arrow.lineWidth = 2
+        arrow.lineCapStyle = .round
+        arrow.lineJoinStyle = .round
+        arrow.stroke()
+    }
+
+    private func drawPreview(_ a: CGPoint, _ b: CGPoint, ok: Bool) {
+        let p = wirePath(a, b)
+        p.lineWidth = 2.2
+        p.setLineDash([7, 5], count: 2, phase: -phase * 6)
+        (ok ? TH.accent : NSColor.systemRed).setStroke()
+        p.stroke()
+    }
+
+    private func drawCard(_ id: String) {
+        let r = rect(id)
+        let on = ws.isEnabled(id)
+        let tint = ws.tint(id)
+        let st = ws.status(id)
+        let selected = id == selectedNode
+        NSGraphicsContext.current?.saveGraphicsState()
+        defer { NSGraphicsContext.current?.restoreGraphicsState() }
+
+        // Ombre douce, fond, voile de la couleur de l'agent.
+        let shape = NSBezierPath(roundedRect: r, xRadius: 16, yRadius: 16)
+        let sh = NSShadow()
+        sh.shadowColor = NSColor(white: 0, alpha: 0.5)
+        sh.shadowBlurRadius = 18
+        sh.shadowOffset = NSSize(width: 0, height: -6)
+        sh.set()
+        NSColor(srgbRed: 0.075, green: 0.08, blue: 0.095, alpha: 1).setFill()
+        shape.fill()
+        NSShadow().set()
+        NSGradient(starting: tint.withAlphaComponent(on ? 0.16 : 0.05), ending: tint.withAlphaComponent(0))?
+            .draw(in: shape, angle: -90)
+        (selected ? tint.withAlphaComponent(0.9) : NSColor(white: 1, alpha: on ? 0.09 : 0.05)).setStroke()
+        shape.lineWidth = selected ? 2 : 1
+        shape.stroke()
+
+        let a: CGFloat = on ? 1 : 0.5
+        // Icône, nom, point d'état.
+        let ic = NSRect(x: r.minX + 14, y: r.maxY - 14 - 30, width: 30, height: 30)
+        tint.withAlphaComponent(0.2 * a).setFill()
+        NSBezierPath(roundedRect: ic, xRadius: 9, yRadius: 9).fill()
+        drawSymbol(ws.icon(id), center: NSPoint(x: ic.midX, y: ic.midY), size: 14, weight: .semibold,
+                   color: (tint.blended(withFraction: 0.25, of: .white) ?? tint).withAlphaComponent(a))
+        drawString(ws.name(id), in: NSRect(x: ic.maxX + 10, y: r.maxY - 32, width: r.width - 80, height: 18),
+                   size: 13.5, weight: .bold, color: NSColor(white: 1, alpha: 0.95 * a))
+        let (cr, cg, cb) = st.rgb
+        let dotColor = NSColor(srgbRed: cr, green: cg, blue: cb, alpha: 1)
+        let pulseA: CGFloat = st.pulses ? 0.5 + 0.5 * abs(sin(phase)) : 1
+        let dot = NSRect(x: ic.maxX + 10, y: r.maxY - 47, width: 8, height: 8)
+        if st.pulses {
+            dotColor.withAlphaComponent(0.25 * pulseA).setFill()
+            NSBezierPath(ovalIn: dot.insetBy(dx: -4, dy: -4)).fill()
+        }
+        dotColor.withAlphaComponent(pulseA).setFill()
+        NSBezierPath(ovalIn: dot).fill()
+        drawString(st.label, in: NSRect(x: dot.maxX + 6, y: dot.midY - 7.5, width: 120, height: 15),
+                   size: 11, weight: .semibold, color: dotColor.withAlphaComponent(0.95))
+
+        // La ligne de travail.
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingTail
+        NSAttributedString(string: ws.line(id), attributes: [
+            .font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor(white: 1, alpha: 0.55 * a),
+            .paragraphStyle: p])
+            .draw(with: NSRect(x: r.minX + 14, y: r.minY + 40, width: r.width - 28, height: 15),
+                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+
+        // Interrupteur Actif / Veille.
+        let tr = toggleRect(id)
+        let sw = NSRect(x: tr.minX, y: tr.midY - 9, width: 32, height: 18)
+        (on ? NodeStatus.success.color : NSColor(white: 1, alpha: 0.16)).setFill()
+        NSBezierPath(roundedRect: sw, xRadius: 9, yRadius: 9).fill()
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: NSRect(x: on ? sw.maxX - 16 : sw.minX + 2, y: sw.minY + 2, width: 14, height: 14)).fill()
+        drawString(on ? "Actif" : "Veille", in: NSRect(x: sw.maxX + 8, y: tr.midY - 7.5, width: 60, height: 15),
+                   size: 11.5, weight: .semibold, color: NSColor(white: 1, alpha: on ? 0.85 : 0.5))
+
+        // Exécuter.
+        let rr = runRect(id)
+        let running = st == .running
+        let runShape = NSBezierPath(roundedRect: rr, xRadius: 8, yRadius: 8)
+        (on ? tint.withAlphaComponent(0.22) : NSColor(white: 1, alpha: 0.05)).setFill()
+        runShape.fill()
+        drawSymbol(running ? "stop.fill" : (id == workspaceMailNode ? "arrow.clockwise" : "play.fill"),
+                   center: NSPoint(x: rr.midX, y: rr.midY), size: 11, weight: .bold,
+                   color: NSColor(white: 1, alpha: on ? 0.9 : 0.35))
+
+        // Les ports.
+        for (pt, isOut) in [(outPort(id), true)] + (hasInput(id) ? [(inPort(id), false)] : []) {
+            let hot = hoverPort.map { $0.0 == id && $0.1 == isOut } ?? false
+            let rad: CGFloat = hot ? 7.5 : 5.5
+            NSColor(srgbRed: 0.075, green: 0.08, blue: 0.095, alpha: 1).setFill()
+            NSBezierPath(ovalIn: NSRect(x: pt.x - rad - 2, y: pt.y - rad - 2, width: (rad + 2) * 2, height: (rad + 2) * 2)).fill()
+            (hot ? TH.accent : tint.withAlphaComponent(on ? 0.9 : 0.4)).setFill()
+            NSBezierPath(ovalIn: NSRect(x: pt.x - rad, y: pt.y - rad, width: rad * 2, height: rad * 2)).fill()
+        }
+    }
+
+    // ═════════ Tests de clic ═════════
+
+    private func port(at w: CGPoint) -> (String, Bool)? {
+        for id in ws.nodes.reversed() {
+            if hypot(w.x - outPort(id).x, w.y - outPort(id).y) <= 11 { return (id, true) }
+            if hasInput(id), hypot(w.x - inPort(id).x, w.y - inPort(id).y) <= 11 { return (id, false) }
+        }
+        return nil
+    }
+
+    private func node(at w: CGPoint) -> String? {
+        ws.nodes.reversed().first { rect($0).contains(w) }
+    }
+
+    private func link(at w: CGPoint) -> WorkspaceLink? {
+        let tolerance = 6 / zoom
+        return ws.layout.links.first { WorkspaceWire.distance(from: w, outPort($0.from), inPort($0.to)) <= tolerance }
+    }
+
+    // ═════════ Souris ═════════
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseMoved(with e: NSEvent) {
+        let w = toWorld(convert(e.locationInWindow, from: nil))
+        let hp = port(at: w)
+        let hl = hp == nil && node(at: w) == nil ? link(at: w) : nil
+        if hp?.0 != hoverPort?.0 || hp?.1 != hoverPort?.1 || hl != hoverLink {
+            hoverPort = hp
+            hoverLink = hl
+            needsDisplay = true
+        }
+        if hp != nil { NSCursor.crosshair.set() } else if hl != nil { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        window?.makeFirstResponder(self)
+        let v = convert(e.locationInWindow, from: nil)
+        let w = toWorld(v)
+        if let hp = port(at: w), hp.1 {
+            gesture = .wiring(from: hp.0, to: w)
+            return
+        }
+        if let id = node(at: w) {
+            var control: Control?
+            if toggleRect(id).insetBy(dx: -4, dy: -4).contains(w) { control = .toggle }
+            else if runRect(id).insetBy(dx: -3, dy: -3).contains(w) { control = .run }
+            gesture = .pending(node: id, start: v, origin: ws.position(id), control: control)
+            return
+        }
+        if let l = link(at: w) {
+            selectedLink = l
+            selectedNode = nil
+            onSelectNode?(nil)
+            needsDisplay = true
+            gesture = .none
+            return
+        }
+        selectedLink = nil
+        gesture = .panning(last: v, start: v)
+    }
+
+    override func mouseDragged(with e: NSEvent) {
+        let v = convert(e.locationInWindow, from: nil)
+        switch gesture {
+        case let .pending(id, start, origin, _):
+            if WorkspaceLayout.isDrag(from: start, to: v) {
+                gesture = .moving(node: id, start: start, origin: origin)
+                NSCursor.closedHand.set()
+                mouseDragged(with: e)
+            }
+        case let .moving(id, start, origin):
+            let p = CGPoint(x: origin.x + (v.x - start.x) / zoom, y: origin.y + (v.y - start.y) / zoom)
+            // Aimantation en direct : la carte saute de case en case.
+            ws.move(id, to: p)
+            needsDisplay = true
+        case let .wiring(from, _):
+            let w = toWorld(v)
+            gesture = .wiring(from: from, to: w)
+            hoverPort = port(at: w)
+            needsDisplay = true
+        case let .panning(last, start):
+            pan.x += v.x - last.x
+            pan.y += v.y - last.y
+            gesture = .panning(last: v, start: start)
+            NSCursor.closedHand.set()
+            needsDisplay = true
+        case .none:
+            break
+        }
+    }
+
+    override func mouseUp(with e: NSEvent) {
+        let v = convert(e.locationInWindow, from: nil)
+        defer { gesture = .none; NSCursor.arrow.set(); needsDisplay = true }
+        switch gesture {
+        case let .pending(id, _, _, control):
+            switch control {
+            case .toggle?:
+                ws.setEnabled(id, !ws.isEnabled(id))
+            case .run?:
+                run(id)
+            case nil:
+                selectedNode = id
+                selectedLink = nil
+                onSelectNode?(id)
+            }
+        case .moving:
+            break
+        case let .wiring(from, _):
+            let w = toWorld(v)
+            guard let hit = port(at: w) ?? node(at: w).map({ ($0, false) }), !hit.1 else { return }
+            let target = hit.0
+            switch ws.connect(from, target) {
+            case .added: onHint?("\(ws.name(from)) déclenchera \(ws.name(target)).")
+            case .duplicate: onHint?("Ces deux cartes sont déjà reliées.")
+            case .selfLink: onHint?("Une carte ne peut pas se déclencher elle-même.")
+            case .cycle: onHint?("Boucle interdite : \(ws.name(target)) mène déjà à \(ws.name(from)).")
+            }
+        case let .panning(_, start):
+            // Un simple clic sur le fond désélectionne.
+            if !WorkspaceLayout.isDrag(from: start, to: v) {
+                selectedNode = nil
+                onSelectNode?(nil)
+            }
+        case .none:
+            break
+        }
+    }
+
+    private func run(_ id: String) {
+        guard ws.isEnabled(id) else {
+            onHint?("\(ws.name(id)) est en veille : activez-le d'abord.")
+            return
+        }
+        if id == workspaceMailNode {
+            MailSync.shared.sync(force: true)
+            onHint?("Synchronisation du courrier…")
+            return
+        }
+        let m = BudAgentManager.shared
+        if m.state(id).status == .running { m.cancel(id) } else { m.run(id) }
+    }
+
+    override func rightMouseDown(with e: NSEvent) {
+        let w = toWorld(convert(e.locationInWindow, from: nil))
+        let menu = NSMenu()
+        if node(at: w) == nil, let l = link(at: w) {
+            selectedLink = l
+            needsDisplay = true
+            menu.addItem(item("Supprimer le câble \(ws.name(l.from)) → \(ws.name(l.to))") { [weak self] in
+                self?.ws.disconnect(l)
+                self?.selectedLink = nil
+            })
+        } else if let id = node(at: w) {
+            let on = ws.isEnabled(id)
+            menu.addItem(item(id == workspaceMailNode ? "Synchroniser maintenant" : "Exécuter") { [weak self] in self?.run(id) })
+            menu.addItem(item(on ? "Mettre en veille" : "Activer") { [weak self] in self?.ws.setEnabled(id, !on) })
+            let mine = ws.layout.links.filter { $0.from == id || $0.to == id }
+            if !mine.isEmpty {
+                menu.addItem(.separator())
+                menu.addItem(item("Supprimer ses \(mine.count) câble\(mine.count > 1 ? "s" : "")") { [weak self] in
+                    mine.forEach { self?.ws.disconnect($0) }
+                })
+            }
+        } else {
+            menu.addItem(item("Tout afficher") { [weak self] in self?.fit() })
+            menu.addItem(item("Réinitialiser la disposition") { [weak self] in
+                self?.ws.resetLayout()
+                self?.fit()
+            })
+        }
+        NSMenu.popUpContextMenu(menu, with: e, for: self)
+    }
+
+    private func item(_ title: String, _ f: @escaping () -> Void) -> NSMenuItem {
+        let t = MenuTarget(f)
+        let i = NSMenuItem(title: title, action: #selector(MenuTarget.fire), keyEquivalent: "")
+        i.target = t
+        i.representedObject = t
+        return i
+    }
+
+    // ═════════ Clavier ═════════
+
+    override func keyDown(with e: NSEvent) {
+        let cmd = e.modifierFlags.contains(.command)
+        let c = e.charactersIgnoringModifiers ?? ""
+        if cmd && (c == "+" || c == "=") { zoomIn(); return }
+        if cmd && c == "-" { zoomOut(); return }
+        if cmd && c == "0" { zoomActual(); return }
+        // Suppr / Retour arrière : le câble sélectionné.
+        if (e.keyCode == 51 || e.keyCode == 117), let l = selectedLink {
+            ws.disconnect(l)
+            selectedLink = nil
+            needsDisplay = true
+            return
+        }
+        super.keyDown(with: e)
+    }
+}
+EOF_BUDWORKSPACECANVAS_SWIFT
+
+cat << 'EOF_BUDWORKSPACEMODEL_SWIFT' > "$SRC_DIR/BudWorkspaceModel.swift"
+import Foundation
+import CoreGraphics
+
+// ═══════════════════════════════════════════════════════════
+//  BUD Workspace — le modèle
+//
+//  Ce que le plan de travail plein écran sait, sans rien
+//  dessiner : où sont les cartes, quels câbles les relient,
+//  quels agents sont actifs, quel profil est appliqué, quel
+//  point de couleur dit l'état de chacun — et comment lire ce
+//  que répond un serveur IMAP en IDLE.
+//
+//  Foundation et CoreGraphics seulement : la CI vérifie la
+//  grille, le seuil de glissement, l'interdiction des boucles,
+//  le test de clic sur un câble, les profils, et la lecture des
+//  réponses IDLE, sans fenêtre ni serveur.
+//
+//  Un câble veut dire « déclenche » : quand la carte de gauche
+//  a fini (ou, pour Courrier, quand un message arrive), la carte
+//  de droite se lance si elle est active. Le graphe doit donc
+//  rester sans boucle, sinon deux agents se relanceraient sans
+//  fin.
+// ═══════════════════════════════════════════════════════════
+
+/// La carte « Courrier » : la boîte mail, source des autres.
+let workspaceMailNode = "mail"
+
+struct WorkspaceLink: Codable, Hashable {
+    var from: String
+    var to: String
+}
+
+enum WorkspaceConnectResult: Equatable {
+    case added
+    case duplicate
+    /// Relier une carte à elle-même.
+    case selfLink
+    /// Le câble fermerait une boucle : `to` mène déjà à `from`.
+    case cycle
+}
+
+struct WorkspaceLayout: Codable, Equatable {
+    var positions: [String: CGPoint] = [:]
+    var links: [WorkspaceLink] = []
+    /// Actif (true) ou en veille (false). Absent : actif.
+    var enabled: [String: Bool] = [:]
+    /// Le dernier profil appliqué, s'il n'a pas été modifié depuis.
+    var profile: String?
+
+    static let grid: CGFloat = 16
+    static let dragThreshold: CGFloat = 4
+    static let cardSize = CGSize(width: 232, height: 104)
+
+    /// L'aimant de la grille : on arrondit au pas de 16 pt.
+    static func snap(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: (p.x / grid).rounded() * grid, y: (p.y / grid).rounded() * grid)
+    }
+
+    /// Au-delà de 4 pt, c'est un glissement ; en deçà, un clic (sélection,
+    /// interrupteur, Exécuter) que le glissement ne doit pas avaler.
+    static func isDrag(from a: CGPoint, to b: CGPoint) -> Bool {
+        let dx = b.x - a.x, dy = b.y - a.y
+        return (dx * dx + dy * dy).squareRoot() >= dragThreshold
+    }
+
+    func isEnabled(_ id: String) -> Bool { enabled[id] ?? true }
+
+    /// Ceux que `id` déclenche, directement.
+    func downstream(of id: String) -> [String] {
+        links.filter { $0.from == id }.map { $0.to }
+    }
+
+    /// `to` mène-t-il, par les câbles, jusqu'à `from` ?
+    func reaches(_ start: String, _ target: String) -> Bool {
+        var seen: Set<String> = []
+        var stack = [start]
+        while let n = stack.popLast() {
+            if n == target { return true }
+            guard seen.insert(n).inserted else { continue }
+            stack.append(contentsOf: downstream(of: n))
+        }
+        return false
+    }
+
+    @discardableResult
+    mutating func connect(_ from: String, _ to: String) -> WorkspaceConnectResult {
+        if from == to { return .selfLink }
+        let l = WorkspaceLink(from: from, to: to)
+        if links.contains(l) { return .duplicate }
+        if reaches(to, from) { return .cycle }
+        links.append(l)
+        return .added
+    }
+
+    mutating func disconnect(_ l: WorkspaceLink) {
+        links.removeAll { $0 == l }
+    }
+
+    /// Une carte disparue (agent désinstallé) emporte ses câbles.
+    mutating func prune(keeping ids: Set<String>) {
+        links.removeAll { !ids.contains($0.from) || !ids.contains($0.to) }
+        positions = positions.filter { ids.contains($0.key) }
+    }
+
+    /// La disposition de départ : Courrier à gauche, les agents en
+    /// colonne à droite, et le câble qui a le plus de sens — le courrier
+    /// qui arrive part à l'analyse de Cybersécurité.
+    static func standard(nodes: [String]) -> WorkspaceLayout {
+        var l = WorkspaceLayout()
+        let others = nodes.filter { $0 != workspaceMailNode }
+        let colX: CGFloat = 448, gapY: CGFloat = 144
+        let top = CGFloat(max(0, others.count - 1)) * gapY / 2
+        if nodes.contains(workspaceMailNode) {
+            l.positions[workspaceMailNode] = snap(CGPoint(x: 96, y: 0))
+        }
+        for (i, id) in others.enumerated() {
+            l.positions[id] = snap(CGPoint(x: colX, y: top - CGFloat(i) * gapY))
+        }
+        if nodes.contains(workspaceMailNode) && nodes.contains("security") {
+            l.connect(workspaceMailNode, "security")
+        }
+        return l
+    }
+
+    /// Une carte nouvelle (agent ajouté) prend la première place libre
+    /// sous les autres.
+    mutating func place(_ id: String) {
+        guard positions[id] == nil else { return }
+        let lowest = positions.values.map { $0.y }.min() ?? 0
+        positions[id] = Self.snap(CGPoint(x: 448, y: lowest - 144))
+    }
+
+    // ── Persistance ──
+
+    func save(to url: URL) throws {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try e.encode(self).write(to: url, options: .atomic)
+    }
+
+    static func load(from url: URL) -> WorkspaceLayout? {
+        guard let d = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(WorkspaceLayout.self, from: d)
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Les câbles
+// ─────────────────────────────────────────────────────────
+
+enum WorkspaceWire {
+    /// Une courbe qui part et arrive à l'horizontale, comme dans n8n.
+    static func controls(_ a: CGPoint, _ b: CGPoint) -> (CGPoint, CGPoint) {
+        let d = max(60, abs(b.x - a.x) * 0.5)
+        return (CGPoint(x: a.x + d, y: a.y), CGPoint(x: b.x - d, y: b.y))
+    }
+
+    static func point(_ a: CGPoint, _ b: CGPoint, t: CGFloat) -> CGPoint {
+        let (c1, c2) = controls(a, b)
+        let u = 1 - t
+        let x = u * u * u * a.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * b.x
+        let y = u * u * u * a.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * b.y
+        return CGPoint(x: x, y: y)
+    }
+
+    /// Distance d'un point au câble, par échantillonnage : assez précis
+    /// pour un clic, et sans algèbre fragile.
+    static func distance(from p: CGPoint, _ a: CGPoint, _ b: CGPoint, samples: Int = 48) -> CGFloat {
+        var best = CGFloat.greatestFiniteMagnitude
+        var prev = a
+        for i in 1...samples {
+            let q = point(a, b, t: CGFloat(i) / CGFloat(samples))
+            best = min(best, segmentDistance(p, prev, q))
+            prev = q
+        }
+        return best
+    }
+
+    private static func segmentDistance(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let len2 = dx * dx + dy * dy
+        var t: CGFloat = 0
+        if len2 > 0 { t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) }
+        let x = a.x + t * dx - p.x, y = a.y + t * dy - p.y
+        return (x * x + y * y).squareRoot()
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Profils et statuts
+// ─────────────────────────────────────────────────────────
+
+enum WorkspaceProfile: String, CaseIterable {
+    case work, home, eco
+
+    var label: String {
+        switch self {
+        case .work: return "Travail"
+        case .home: return "Maison"
+        case .eco: return "Éco / Silence"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .work: return "briefcase.fill"
+        case .home: return "house.fill"
+        case .eco: return "leaf.fill"
+        }
+    }
+
+    /// Les cartes actives ; toutes les autres passent en veille.
+    var active: Set<String> {
+        switch self {
+        case .work: return [workspaceMailNode, "security", "files"]
+        case .home: return ["weatherhome", workspaceMailNode]
+        case .eco: return ["security"]
+        }
+    }
+
+    /// Applique le profil à des cartes données.
+    func apply(to layout: inout WorkspaceLayout, nodes: [String]) {
+        for n in nodes { layout.enabled[n] = active.contains(n) }
+        layout.profile = rawValue
+    }
+}
+
+/// Le point de couleur unique de chaque carte.
+enum WorkspaceStatus: Equatable {
+    case off        // gris : en veille
+    case ready      // vert : actif, prêt
+    case running    // cyan, pulsant : en cours
+    case action     // ambre : une action est requise
+    case alert      // rouge : alerte ou erreur
+
+    init(enabled: Bool, running: Bool, needsAction: Bool, alert: Bool) {
+        if !enabled { self = .off }
+        else if running { self = .running }
+        else if alert { self = .alert }
+        else if needsAction { self = .action }
+        else { self = .ready }
+    }
+
+    var rgb: (CGFloat, CGFloat, CGFloat) {
+        switch self {
+        case .off: return (0.52, 0.54, 0.58)
+        case .ready: return (0.30, 0.84, 0.50)
+        case .running: return (0.28, 0.82, 0.98)
+        case .action: return (1.0, 0.70, 0.22)
+        case .alert: return (1.0, 0.33, 0.30)
+        }
+    }
+
+    var pulses: Bool { self == .running }
+
+    var label: String {
+        switch self {
+        case .off: return "En veille"
+        case .ready: return "Prêt"
+        case .running: return "En cours"
+        case .action: return "Action requise"
+        case .alert: return "Alerte"
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  IMAP IDLE (RFC 2177)
+// ─────────────────────────────────────────────────────────
+
+enum IMAPIdle {
+    /// Le serveur peut couper une session IDLE après 29 minutes ; on la
+    /// renouvelle (DONE, puis IDLE) avant, toutes les 24 minutes.
+    static let renewAfter: TimeInterval = 24 * 60
+
+    enum Event: Equatable {
+        /// « + idling » : le serveur écoute.
+        case continuation
+        /// « * 42 EXISTS » : la boîte compte maintenant 42 messages.
+        case exists(Int)
+        /// « * 7 EXPUNGE » : un message a été supprimé.
+        case expunge(Int)
+        /// « * 3 FETCH (FLAGS …) » : des drapeaux ont changé (lu, etc.).
+        case fetch(Int)
+        /// « * BYE … » : le serveur ferme.
+        case bye(String)
+        /// Réponse étiquetée : `ok` vaut false pour NO ou BAD.
+        case tagged(String, ok: Bool)
+        case other(String)
+    }
+
+    static func parse(_ line: String) -> Event {
+        let l = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if l.hasPrefix("+") { return .continuation }
+        let parts = l.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true).map(String.init)
+        if parts.first == "*" {
+            if parts.count >= 2 && parts[1].uppercased() == "BYE" {
+                return .bye(parts.count > 2 ? parts[2...].joined(separator: " ") : "")
+            }
+            if parts.count >= 3, let n = Int(parts[1]) {
+                switch parts[2].uppercased() {
+                case "EXISTS": return .exists(n)
+                case "EXPUNGE": return .expunge(n)
+                case "FETCH": return .fetch(n)
+                default: break
+                }
+            }
+            return .other(l)
+        }
+        if parts.count >= 2 {
+            let status = parts[1].uppercased()
+            if status == "OK" { return .tagged(parts[0], ok: true) }
+            if status == "NO" || status == "BAD" { return .tagged(parts[0], ok: false) }
+        }
+        return .other(l)
+    }
+
+    /// Attente avant une nouvelle tentative de connexion : courte au
+    /// début, plafonnée à deux minutes.
+    static func backoff(attempt: Int) -> TimeInterval {
+        let steps: [TimeInterval] = [2, 5, 15, 30, 60, 120]
+        return steps[min(max(0, attempt), steps.count - 1)]
+    }
+
+    /// Les UID à rapatrier : ceux au-delà du plus grand déjà connu.
+    static func newUIDs(_ all: [String], above known: Int) -> [String] {
+        all.filter { (Int($0) ?? 0) > known }
+    }
+}
+EOF_BUDWORKSPACEMODEL_SWIFT
+
+cat << 'EOF_BUDWORKSPACEWINDOW_SWIFT' > "$SRC_DIR/BudWorkspaceWindow.swift"
+import Cocoa
+
+// ═══════════════════════════════════════════════════════════
+//  BUD Workspace — la fenêtre plein écran
+//
+//  « Plein écran » (bouton des en-têtes Flux et Courrier, ou
+//  ⌘⌃F) referme le notch et le popover, et ouvre une fenêtre
+//  dédiée qui passe aussitôt en plein écran :
+//
+//    ┌ barre : Flux | Courrier · profils · synchro · zoom ┐
+//    │                                                    │
+//    │   le canevas (Flux) ou la boîte (Courrier)         │
+//    │                                        BUD ◐       │
+//    ├ tiroir : alertes et événements, filtres, actions ──┤
+//
+//  Quitter le plein écran (bouton vert, ⌘⌃F, Échap) referme la
+//  fenêtre. Le panneau Courrier, déplacé tel quel dans la
+//  fenêtre, retrouve exactement sa place : sa sélection, son
+//  défilement, un brouillon en cours — rien n'est perdu.
+//
+//  BUD, application de la barre des menus, n'a ni Dock ni ⌘⇥
+//  d'habitude ; le temps du Workspace, il en prend, pour que la
+//  fenêtre plein écran se retrouve comme n'importe quelle autre.
+// ═══════════════════════════════════════════════════════════
+
+final class BudWorkspaceWindowController: NSWindowController, NSWindowDelegate {
+    enum Mode: Int { case flow = 0, mail = 1 }
+
+    private(set) static var current: BudWorkspaceWindowController?
+
+    /// Le panneau Courrier de l'application, prêté le temps du Workspace.
+    static var mailPanelProvider: (() -> NSView?)?
+    /// Avant d'ouvrir : refermer le notch et le popover.
+    static var onWillOpen: (() -> Void)?
+
+    private var mode: Mode
+    private let root = WorkspaceRootView()
+    private var closing = false
+
+    /// Ouvre le Workspace, ou le referme s'il est déjà ouvert (⌘⌃F).
+    static func toggle(_ mode: Mode) {
+        if let c = current {
+            c.leave()
+            return
+        }
+        onWillOpen?()
+        let c = BudWorkspaceWindowController(mode: mode)
+        current = c
+        c.present()
+    }
+
+    private init(mode: Mode) {
+        self.mode = mode
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let frame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let w = NSWindow(contentRect: frame,
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
+        w.title = "BUD Workspace"
+        w.collectionBehavior = [.fullScreenPrimary]
+        w.appearance = NSAppearance(named: .darkAqua)
+        w.backgroundColor = NSColor(srgbRed: 0.027, green: 0.031, blue: 0.039, alpha: 1)
+        w.isReleasedWhenClosed = false
+        w.minSize = NSSize(width: 900, height: 600)
+        super.init(window: w)
+        w.delegate = self
+        root.frame = NSRect(origin: .zero, size: frame.size)
+        root.autoresizingMask = [.width, .height]
+        root.onMode = { [weak self] m in self?.switchTo(m) }
+        root.onLeave = { [weak self] in self?.leave() }
+        w.contentView = root
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func present() {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        switchTo(mode)
+        // Le temps que la fenêtre soit à l'écran, puis plein écran.
+        DispatchQueue.main.async { [weak self] in
+            guard let w = self?.window, !w.styleMask.contains(.fullScreen) else { return }
+            w.toggleFullScreen(nil)
+        }
+    }
+
+    private func switchTo(_ m: Mode) {
+        mode = m
+        root.show(m)
+    }
+
+    /// Sortir : quitter le plein écran d'abord (la fenêtre se fermera à la
+    /// fin de l'animation), sinon fermer directement.
+    func leave() {
+        guard let w = window else { return }
+        if w.styleMask.contains(.fullScreen) {
+            w.toggleFullScreen(nil)
+        } else {
+            w.close()
+        }
+    }
+
+    // ═════════ NSWindowDelegate ═════════
+
+    func windowWillExitFullScreen(_ n: Notification) {
+        closing = true
+    }
+
+    func windowDidExitFullScreen(_ n: Notification) {
+        guard closing else { return }
+        window?.close()
+    }
+
+    func windowWillClose(_ n: Notification) {
+        root.giveBackMail()
+        root.tearDown()
+        Self.current = nil
+        // Plus de fenêtre : BUD redevient une application de la barre des
+        // menus, sans icône dans le Dock.
+        DispatchQueue.main.async { NSApp.setActivationPolicy(.accessory) }
+    }
+
+    func window(_ window: NSWindow, willUseFullScreenPresentationOptions o: NSApplication.PresentationOptions)
+        -> NSApplication.PresentationOptions {
+        [.fullScreen, .autoHideMenuBar, .autoHideToolbar]
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Le contenu
+// ─────────────────────────────────────────────────────────
+
+final class WorkspaceRootView: NSView {
+    var onMode: ((BudWorkspaceWindowController.Mode) -> Void)?
+    var onLeave: (() -> Void)?
+
+    private let ws = BudWorkspace.shared
+    private let bar = NSView()
+    private let content = NSView()
+    private let canvas = WorkspaceCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+    private let drawer = WorkspaceDrawer(frame: .zero)
+    private let avatar = BudAvatarView(frame: NSRect(x: 0, y: 0, width: 150, height: 150))
+    private let hint = NSTextField(labelWithString: "")
+
+    private var modeSeg: SegmentedBar!
+    private var profileSeg: SegmentedBar!
+    private var syncLabel: NSTextField!
+    private var zoomButton: GlassButton!
+    private var flowOnly: [NSView] = []
+    private var mode: BudWorkspaceWindowController.Mode = .flow
+    private var token: UUID?
+    private var observers: [NSObjectProtocol] = []
+    private var clock: Timer?
+
+    // Le panneau Courrier prêté, et de quoi le rendre tel quel.
+    private var mail: NSView?
+    private var mailHome: (superview: NSView, frame: NSRect, bounds: NSRect, mask: NSView.AutoresizingMask,
+                           hidden: Bool, below: NSView?)?
+
+    private static let barH: CGFloat = 60
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(srgbRed: 0.027, green: 0.031, blue: 0.039, alpha: 1).cgColor
+        addSubview(content)
+        content.addSubview(canvas)
+        addSubview(bar)
+        addSubview(drawer)
+        addSubview(avatar)
+        hint.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        hint.textColor = .white
+        hint.alignment = .center
+        hint.wantsLayer = true
+        hint.layer?.cornerRadius = 12
+        hint.layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.92).cgColor
+        hint.alphaValue = 0
+        addSubview(hint)
+        buildBar()
+        canvas.onHint = { [weak self] t in self?.flash(t) }
+        canvas.onZoom = { [weak self] z in self?.zoomButton?.title = "\(Int((z * 100).rounded())) %" }
+        canvas.onSelectNode = { [weak self] id in self?.drawer.filter = id }
+        drawer.onToggle = { [weak self] in self?.needsLayout = true }
+        avatar.onClick = { [weak self] in
+            // Un clic sur BUD : il dit où en est le flux.
+            guard let s = self else { return }
+            let running = s.ws.nodes.filter { s.ws.status($0) == .running }.map { s.ws.name($0) }
+            let alerts = s.ws.nodes.filter { s.ws.status($0) == .alert }.map { s.ws.name($0) }
+            if !alerts.isEmpty { s.flash("À regarder : " + alerts.joined(separator: ", ") + ".") }
+            else if !running.isEmpty { s.flash("Au travail : " + running.joined(separator: ", ") + ".") }
+            else { s.flash("Tout est calme. \(s.ws.nodes.filter { s.ws.isEnabled($0) }.count) carte(s) active(s).") }
+        }
+        token = ws.observe { [weak self] in self?.refresh() }
+        observers.append(NotificationCenter.default.addObserver(forName: .budMailSynced, object: nil, queue: .main) { [weak self] _ in
+            self?.refresh()
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: .budMailIdleChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.refresh()
+        })
+        // L'heure relative (« il y a 2 min ») se met à jour d'elle-même.
+        let t = Timer(timeInterval: 20, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(t, forMode: .common)
+        clock = t
+        refresh()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func tearDown() {
+        if let t = token { ws.remove(t) }
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        clock?.invalidate()
+    }
+
+    // Échap quitte le plein écran (et donc le Workspace).
+    override func cancelOperation(_ sender: Any?) { onLeave?() }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with e: NSEvent) {
+        if e.keyCode == 53 { onLeave?(); return }
+        super.keyDown(with: e)
+    }
+
+    // ═════════ La barre ═════════
+
+    private func buildBar() {
+        bar.wantsLayer = true
+        bar.layer?.backgroundColor = NSColor(white: 1, alpha: 0.03).cgColor
+
+        let title = mkLabel("BUD Workspace", NSRect(x: 0, y: 0, width: 160, height: 22), 16, .bold)
+        title.textColor = .white
+        title.identifier = NSUserInterfaceItemIdentifier("title")
+        bar.addSubview(title)
+
+        modeSeg = SegmentedBar(frame: NSRect(x: 0, y: 0, width: 230, height: 32),
+                               items: [.init(title: "Flux", icon: "point.3.connected.trianglepath.dotted"),
+                                       .init(title: "Courrier", icon: "envelope.fill")], selected: 0)
+        modeSeg.forceDark = true
+        modeSeg.onSelect = { [weak self] i in
+            self?.onMode?(BudWorkspaceWindowController.Mode(rawValue: i) ?? .flow)
+        }
+        bar.addSubview(modeSeg)
+
+        profileSeg = SegmentedBar(frame: NSRect(x: 0, y: 0, width: 360, height: 32),
+                                  items: WorkspaceProfile.allCases.map { .init(title: $0.label, icon: $0.icon) },
+                                  selected: -1)
+        profileSeg.forceDark = true
+        profileSeg.toolTip = "Profils : seules les cartes du profil restent actives ; les autres passent en veille et ne consomment rien."
+        profileSeg.onSelect = { [weak self] i in
+            guard let s = self else { return }
+            let p = WorkspaceProfile.allCases[i]
+            s.ws.apply(p)
+            s.flash("Profil « \(p.label) » appliqué.")
+        }
+        bar.addSubview(profileSeg)
+
+        syncLabel = mkLabel("", NSRect(x: 0, y: 0, width: 330, height: 18), 12, .semibold, alpha: 1, .right)
+        syncLabel.lineBreakMode = .byTruncatingTail
+        bar.addSubview(syncLabel)
+
+        let syncBtn = icon("arrow.clockwise", "Synchroniser le courrier maintenant") { [weak self] in
+            MailSync.shared.sync(force: true)
+            self?.flash("Synchronisation du courrier…")
+        }
+        bar.addSubview(syncBtn)
+
+        let zOut = icon("minus.magnifyingglass", "Zoom arrière (⌘−)") { [weak self] in self?.canvas.zoomOut() }
+        let zIn = icon("plus.magnifyingglass", "Zoom avant (⌘+)") { [weak self] in self?.canvas.zoomIn() }
+        let z100 = GlassButton(frame: NSRect(x: 0, y: 0, width: 70, height: 30), title: "100 %", icon: nil, compact: true)
+        z100.forceDark = true
+        z100.toolTip = "Taille réelle (⌘0)"
+        z100.onClick = { [weak self] _ in self?.canvas.zoomActual() }
+        zoomButton = z100
+        let fit = icon("arrow.up.left.and.down.right.magnifyingglass", "Tout afficher") { [weak self] in self?.canvas.fit() }
+        let reset = GlassButton(frame: NSRect(x: 0, y: 0, width: 200, height: 30),
+                                title: "Réinitialiser la disposition", icon: "square.grid.3x3", compact: true)
+        reset.forceDark = true
+        reset.onClick = { [weak self] _ in
+            self?.ws.resetLayout()
+            self?.canvas.fit()
+            self?.flash("Disposition d'origine rétablie.")
+        }
+        [zOut, z100, zIn, fit, reset].forEach { bar.addSubview($0) }
+        flowOnly = [zOut, z100, zIn, fit, reset]
+
+        let exit = GlassButton(frame: NSRect(x: 0, y: 0, width: 150, height: 30), title: "Quitter (Échap)",
+                               icon: "arrow.down.right.and.arrow.up.left", compact: true)
+        exit.forceDark = true
+        exit.identifier = NSUserInterfaceItemIdentifier("exit")
+        exit.onClick = { [weak self] _ in self?.onLeave?() }
+        bar.addSubview(exit)
+    }
+
+    private func icon(_ symbol: String, _ tip: String, _ f: @escaping () -> Void) -> GlassButton {
+        let b = GlassButton(frame: NSRect(x: 0, y: 0, width: 34, height: 30), title: "", icon: symbol, compact: true)
+        b.forceDark = true
+        b.toolTip = tip
+        b.onClick = { _ in f() }
+        return b
+    }
+
+    // ═════════ Mise en page ═════════
+
+    override func layout() {
+        super.layout()
+        let b = bounds
+        let barH = Self.barH
+        // En plein écran, plus de boutons de fenêtre : la barre commence au bord.
+        let fullscreen = window?.styleMask.contains(.fullScreen) ?? false
+        bar.frame = NSRect(x: 0, y: b.height - barH, width: b.width, height: barH)
+        var x: CGFloat = fullscreen ? 20 : 84
+        let cy = barH / 2 - 2
+        for v in bar.subviews where v.identifier?.rawValue == "title" {
+            v.frame = NSRect(x: x, y: cy - 11, width: 150, height: 22)
+            x += 158
+        }
+        modeSeg.frame = NSRect(x: x, y: cy - 16, width: 230, height: 32)
+        x = modeSeg.frame.maxX + 18
+        profileSeg.frame = NSRect(x: x, y: cy - 16, width: 380, height: 32)
+
+        var rx = b.width - 16
+        for v in bar.subviews where v.identifier?.rawValue == "exit" {
+            v.frame = NSRect(x: rx - 150, y: cy - 15, width: 150, height: 30)
+            rx -= 158
+        }
+        let flowButtons = flowOnly.reversed()
+        for v in flowButtons {
+            v.isHidden = mode != .flow
+            guard mode == .flow else { continue }
+            v.frame = NSRect(x: rx - v.frame.width, y: cy - 15, width: v.frame.width, height: 30)
+            rx -= v.frame.width + 6
+        }
+        rx -= 8
+        for v in bar.subviews {
+            guard let g = v as? GlassButton, g.toolTip == "Synchroniser le courrier maintenant" else { continue }
+            g.frame = NSRect(x: rx - 34, y: cy - 15, width: 34, height: 30)
+            rx -= 42
+        }
+        let syncW = max(120, min(360, rx - profileSeg.frame.maxX - 16))
+        syncLabel.frame = NSRect(x: rx - syncW, y: cy - 9, width: syncW, height: 18)
+
+        drawer.frame = NSRect(x: 0, y: 0, width: b.width, height: drawer.preferredHeight)
+        content.frame = NSRect(x: 0, y: drawer.frame.maxY, width: b.width, height: b.height - barH - drawer.frame.maxY)
+        canvas.frame = content.bounds
+        layoutMail()
+        avatar.frame = NSRect(x: b.width - 170, y: drawer.frame.maxY + 14, width: 150, height: 150)
+        hint.frame = NSRect(x: b.midX - 260, y: drawer.frame.maxY + 24, width: 520, height: 34)
+    }
+
+    func show(_ m: BudWorkspaceWindowController.Mode) {
+        mode = m
+        modeSeg.selected = m.rawValue
+        canvas.isHidden = m != .flow
+        if m == .mail { borrowMail() } else { mail?.isHidden = true }
+        drawer.scope = m == .mail ? [workspaceMailNode, "security"] : nil
+        needsLayout = true
+        window?.makeFirstResponder(m == .flow ? canvas : self)
+    }
+
+    // ═════════ Le Courrier, prêté ═════════
+
+    private func borrowMail() {
+        if let m = mail { m.isHidden = false; return }
+        guard let m = BudWorkspaceWindowController.mailPanelProvider?(), let home = m.superview else { return }
+        let idx = home.subviews.firstIndex(of: m) ?? 0
+        let below = idx + 1 < home.subviews.count ? home.subviews[idx + 1] : nil
+        mailHome = (home, m.frame, m.bounds, m.autoresizingMask, m.isHidden, below)
+        m.removeFromSuperview()
+        m.isHidden = false
+        content.addSubview(m)
+        mail = m
+        layoutMail()
+    }
+
+    /// Le panneau garde sa mise en page d'origine ; il est agrandi en
+    /// proportion (bornes inchangées, cadre plus grand) pour remplir
+    /// l'écran sans être déformé.
+    private func layoutMail() {
+        guard let m = mail, let home = mailHome else { return }
+        let native = home.bounds.size
+        let avail = content.bounds.insetBy(dx: 40, dy: 24)
+        let k = max(1, min(1.7, min(avail.width / native.width, avail.height / native.height)))
+        let size = NSSize(width: native.width * k, height: native.height * k)
+        m.frame = NSRect(x: avail.midX - size.width / 2, y: avail.midY - size.height / 2, width: size.width, height: size.height)
+        m.bounds = NSRect(origin: .zero, size: native)
+    }
+
+    /// Rend le panneau à sa place, tel qu'il était.
+    func giveBackMail() {
+        guard let m = mail, let h = mailHome else { return }
+        m.removeFromSuperview()
+        m.frame = h.frame
+        m.bounds = h.bounds
+        m.autoresizingMask = h.mask
+        m.isHidden = h.hidden
+        if let b = h.below, b.superview === h.superview {
+            h.superview.addSubview(m, positioned: .below, relativeTo: b)
+        } else {
+            h.superview.addSubview(m)
+        }
+        mail = nil
+        mailHome = nil
+    }
+
+    // ═════════ État ═════════
+
+    private func refresh() {
+        // Profil : surligné tant qu'il est celui appliqué.
+        if let p = ws.currentProfile, let i = WorkspaceProfile.allCases.firstIndex(of: p) {
+            profileSeg.selected = i
+        } else {
+            profileSeg.selected = -1
+        }
+        // « Synchro auto : Actif · Synchronisé à 14:05 »
+        let on = ws.isEnabled(workspaceMailNode)
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        var parts: [String] = []
+        var color = NSColor(white: 1, alpha: 0.55)
+        if !on {
+            parts.append("Synchro auto : en veille")
+        } else if !MailRouter.gmailReady {
+            parts.append("Synchro auto : aucun compte Gmail relié")
+        } else {
+            switch MailIdle.shared.state {
+            case .listening:
+                parts.append("● Synchro auto : Actif (direct)")
+                color = NSColor(srgbRed: 0.30, green: 0.84, blue: 0.50, alpha: 1)
+            case .connecting: parts.append("Synchro auto : connexion…")
+            case .waitingNetwork:
+                parts.append("Synchro auto : en attente du réseau")
+                color = NSColor(srgbRed: 1, green: 0.7, blue: 0.22, alpha: 1)
+            case .failed:
+                parts.append("Synchro auto : relevé périodique")
+                color = NSColor(srgbRed: 1, green: 0.7, blue: 0.22, alpha: 1)
+            case .off: parts.append("Synchro auto : relevé périodique")
+            }
+        }
+        if let d = MailSync.shared.lastSync { parts.append("Synchronisé à \(f.string(from: d))") }
+        if let e = MailSync.shared.lastError, on { parts.append(e); color = NSColor(srgbRed: 1, green: 0.4, blue: 0.36, alpha: 1) }
+        syncLabel.stringValue = parts.joined(separator: " · ")
+        syncLabel.textColor = color
+        syncLabel.toolTip = MailIdle.shared.isListening
+            ? "Le serveur prévient BUD à l'instant où un message arrive (IMAP IDLE, renouvelé toutes les 24 min)."
+            : "BUD relève la boîte toutes les 90 s en attendant que le direct reprenne."
+        drawer.reload()
+        canvas.needsDisplay = true
+    }
+
+    private var hintWork: DispatchWorkItem?
+
+    func flash(_ text: String) {
+        hint.stringValue = text
+        hintWork?.cancel()
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0.18
+            hint.animator().alphaValue = 1
+        }
+        let w = DispatchWorkItem { [weak self] in
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.4
+                self?.hint.animator().alphaValue = 0
+            }
+        }
+        hintWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8, execute: w)
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Le tiroir : alertes et événements
+// ─────────────────────────────────────────────────────────
+
+final class WorkspaceDrawer: NSView {
+    var onToggle: (() -> Void)?
+    /// Filtre posé par la sélection d'une carte (nil : tout).
+    var filter: String? { didSet { reload() } }
+    /// Les cartes que montre le mode courant (nil : toutes).
+    var scope: [String]? { didSet { reload() } }
+
+    private(set) var open = true
+    var preferredHeight: CGFloat { open ? 250 : 40 }
+
+    private let header = NSView()
+    private let title = NSTextField(labelWithString: "")
+    private let chevron = NSImageView()
+    private var chips: [GlassButton] = []
+    private let scroll = NSScrollView()
+    private let list = FlippedView()
+    private let ws = BudWorkspace.shared
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(srgbRed: 0.05, green: 0.055, blue: 0.065, alpha: 0.98).cgColor
+        let top = NSView()
+        top.wantsLayer = true
+        top.layer?.backgroundColor = NSColor(white: 1, alpha: 0.07).cgColor
+        top.identifier = NSUserInterfaceItemIdentifier("rule")
+        addSubview(top)
+        addSubview(header)
+        title.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+        title.textColor = .white
+        header.addSubview(title)
+        chevron.contentTintColor = NSColor(white: 1, alpha: 0.6)
+        header.addSubview(chevron)
+        let click = NSClickGestureRecognizer(target: self, action: #selector(toggle))
+        header.addGestureRecognizer(click)
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.documentView = list
+        addSubview(scroll)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func toggle() {
+        open.toggle()
+        onToggle?()
+        reload()
+    }
+
+    override func layout() {
+        super.layout()
+        let b = bounds
+        for v in subviews where v.identifier?.rawValue == "rule" { v.frame = NSRect(x: 0, y: b.height - 1, width: b.width, height: 1) }
+        header.frame = NSRect(x: 0, y: b.height - 40, width: b.width, height: 40)
+        chevron.frame = NSRect(x: 18, y: 12, width: 16, height: 16)
+        title.frame = NSRect(x: 42, y: 11, width: 320, height: 18)
+        var x: CGFloat = 370
+        for c in chips {
+            c.frame = NSRect(x: x, y: 6, width: c.idealWidth(), height: 28)
+            x += c.frame.width + 6
+        }
+        scroll.isHidden = !open
+        scroll.frame = NSRect(x: 12, y: 8, width: b.width - 24, height: max(0, b.height - 52))
+        layoutRows()
+    }
+
+    private var visibleNodes: [String] { scope ?? ws.nodes }
+
+    private var shown: [WorkspaceEvent] {
+        ws.events.filter { e in
+            let inScope = scope == nil || scope!.contains(e.node) || e.node == "workspace"
+            let matches = filter == nil || e.node == filter
+            return inScope && matches
+        }
+    }
+
+    func reload() {
+        let events = shown
+        let alerts = events.filter { $0.level != .info }.count
+        title.stringValue = "Détails des alertes / Événements · \(events.count)" + (alerts > 0 ? " · \(alerts) à traiter" : "")
+        chevron.image = NSImage(systemSymbolName: open ? "chevron.down" : "chevron.up", accessibilityDescription: nil)
+
+        // Les filtres : Tous, puis une puce par carte.
+        chips.forEach { $0.removeFromSuperview() }
+        chips = []
+        let all = GlassButton(frame: .zero, title: "Tous", icon: nil, prominent: filter == nil, compact: true)
+        all.forceDark = true
+        all.onClick = { [weak self] _ in self?.filter = nil }
+        chips.append(all)
+        for id in visibleNodes {
+            let c = GlassButton(frame: .zero, title: ws.name(id), icon: ws.icon(id), prominent: filter == id, compact: true)
+            c.forceDark = true
+            c.onClick = { [weak self] _ in self?.filter = (self?.filter == id) ? nil : id }
+            chips.append(c)
+        }
+        chips.forEach { header.addSubview($0) }
+        buildRows(events)
+        needsLayout = true
+    }
+
+    private var rows: [NSView] = []
+
+    private func buildRows(_ events: [WorkspaceEvent]) {
+        rows.forEach { $0.removeFromSuperview() }
+        rows = []
+        guard open else { return }
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        if events.isEmpty {
+            let empty = mkLabel("Rien pour l'instant : les messages qui arrivent, les résultats des agents et les changements de profil s'afficheront ici.",
+                                NSRect(x: 8, y: 0, width: 900, height: 18), 12, .regular, alpha: 0.5)
+            list.addSubview(empty)
+            rows.append(empty)
+            return
+        }
+        for e in events.prefix(120) {
+            let row = NSView()
+            let c: NSColor
+            switch e.level {
+            case .alert: c = NSColor(srgbRed: 1, green: 0.33, blue: 0.30, alpha: 1)
+            case .action: c = NSColor(srgbRed: 1, green: 0.70, blue: 0.22, alpha: 1)
+            case .info: c = NSColor(white: 1, alpha: 0.35)
+            }
+            let dot = NSView(frame: NSRect(x: 6, y: 14, width: 8, height: 8))
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 4
+            dot.layer?.backgroundColor = c.cgColor
+            row.addSubview(dot)
+            let time = mkLabel(f.string(from: e.date), NSRect(x: 22, y: 10, width: 44, height: 16), 11.5, .semibold, alpha: 0.5, .left, mono: true)
+            row.addSubview(time)
+            let who = mkLabel(e.node == "workspace" ? "Workspace" : ws.name(e.node), NSRect(x: 70, y: 10, width: 130, height: 16),
+                              11.5, .bold, alpha: 0.7)
+            who.lineBreakMode = .byTruncatingTail
+            row.addSubview(who)
+            let t = mkLabel(e.title, NSRect(x: 206, y: 10, width: 420, height: 16), 12.5, .semibold)
+            t.textColor = .white
+            t.lineBreakMode = .byTruncatingTail
+            row.addSubview(t)
+            let d = mkLabel(e.detail, NSRect(x: 632, y: 10, width: 400, height: 16), 11.5, .regular, alpha: 0.5)
+            d.lineBreakMode = .byTruncatingTail
+            d.identifier = NSUserInterfaceItemIdentifier("detail")
+            row.addSubview(d)
+            for a in e.actions {
+                let label: String, icon: String
+                switch a {
+                case .openMail: label = "Ouvrir le mail"; icon = "envelope.open"
+                case .quarantine: label = "Indésirables"; icon = "xmark.bin"
+                case .openFolder: label = "Ouvrir le dossier"; icon = "folder"
+                case .review: label = "Valider…"; icon = "hand.raised.fill"
+                }
+                let b = GlassButton(frame: NSRect(x: 0, y: 4, width: 100, height: 26), title: label, icon: icon, compact: true)
+                b.forceDark = true
+                b.frame.size.width = b.idealWidth()
+                b.identifier = NSUserInterfaceItemIdentifier("action")
+                b.onClick = { [weak self] _ in self?.ws.perform(a, from: self?.window) }
+                row.addSubview(b)
+            }
+            list.addSubview(row)
+            rows.append(row)
+        }
+    }
+
+    private func layoutRows() {
+        let w = scroll.contentSize.width
+        let rowH: CGFloat = 34
+        list.frame = NSRect(x: 0, y: 0, width: w, height: max(scroll.contentSize.height, CGFloat(rows.count) * rowH))
+        for (i, r) in rows.enumerated() {
+            r.frame = NSRect(x: 0, y: CGFloat(i) * rowH, width: w, height: rowH)
+            // Les boutons d'action, alignés à droite.
+            var x = w - 8
+            for b in r.subviews.reversed() where b.identifier?.rawValue == "action" {
+                x -= b.frame.width
+                b.frame.origin = NSPoint(x: x, y: 4)
+                x -= 6
+            }
+            for d in r.subviews where d.identifier?.rawValue == "detail" {
+                d.frame.size.width = max(80, x - d.frame.minX - 8)
+            }
+        }
+    }
+}
+EOF_BUDWORKSPACEWINDOW_SWIFT
 
 cat << 'EOF_MAIN_SWIFT' > "$SRC_DIR/main.swift"
 import Cocoa

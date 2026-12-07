@@ -52,8 +52,12 @@ final class MailSync {
 
     private(set) var cached = Cached()
     private var loaded = false
-    private var syncing = false
+    private(set) var syncing = false
     private var timer: Timer?
+    /// La dernière synchronisation réussie, et la dernière erreur : le
+    /// témoin « Synchronisé à HH:mm » du Workspace.
+    private(set) var lastSync: Date?
+    private(set) var lastError: String?
 
     /// Appelé sur le fil principal quand la boîte a changé.
     var onUpdate: ((Cached) -> Void)?
@@ -127,9 +131,12 @@ final class MailSync {
             DispatchQueue.main.async {
                 s.syncing = false
                 guard snap.error == nil, snap.unread >= 0 || !snap.msgs.isEmpty else {
+                    s.lastError = snap.error ?? "Relevé impossible."
+                    s.announce(fresh: [])
                     done?(s.cached, snap.error)
                     return
                 }
+                let known = Set(s.cached.messages.map { $0.uid })
                 var c = Cached()
                 c.savedAt = Date().timeIntervalSince1970
                 c.account = account
@@ -140,10 +147,64 @@ final class MailSync {
                 s.cached = c
                 s.loaded = true
                 s.persist()
+                s.lastSync = Date()
+                s.lastError = nil
+                let fresh = known.isEmpty ? [] : c.messages.filter { !$0.uid.isEmpty && !known.contains($0.uid) }
+                s.announce(fresh: fresh)
                 done?(c, nil)
                 s.onUpdate?(c)
             }
         }
+    }
+
+    /// Le relevé incrémental, déclenché par IMAP IDLE : seuls les messages
+    /// d'UID plus grand que le dernier connu sont rapatriés, puis ajoutés
+    /// en tête de la boîte gardée. Sans boîte connue (premier relevé,
+    /// autre compte, passerelle Mail.app), c'est le relevé habituel.
+    func syncNew(done: (([MailMessage]) -> Void)? = nil) {
+        let account = MailRouter.activeAddress
+        guard !syncing, cached.account == account,
+              let known = cached.messages.compactMap({ Int($0.uid) }).max() else {
+            sync(force: true) { [weak self] _, _ in done?(self?.lastFresh ?? []) }
+            return
+        }
+        syncing = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let snap = MailRouter.snapshot(60, aboveUID: known)
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.syncing = false
+                guard snap.error == nil else {
+                    s.lastError = snap.error
+                    s.announce(fresh: [])
+                    done?([])
+                    return
+                }
+                var c = s.cached
+                let have = Set(c.messages.map { $0.uid })
+                let fresh = snap.msgs.filter { !have.contains($0.uid) }
+                c.messages = Array((fresh + c.messages).prefix(60))
+                if snap.unread >= 0 { c.unread = snap.unread }
+                if !snap.uidNext.isEmpty { c.uidNext = snap.uidNext }
+                c.savedAt = Date().timeIntervalSince1970
+                s.cached = c
+                s.persist()
+                s.lastSync = Date()
+                s.lastError = nil
+                s.announce(fresh: fresh)
+                if !fresh.isEmpty { s.onUpdate?(c) }
+                done?(fresh)
+            }
+        }
+    }
+
+    /// Les derniers arrivés, pour le Workspace et Cybersécurité.
+    private(set) var lastFresh: [MailMessage] = []
+
+    private func announce(fresh: [MailMessage]) {
+        lastFresh = fresh
+        NotificationCenter.default.post(name: .budMailSynced, object: nil,
+                                        userInfo: ["fresh": fresh.count])
     }
 
     /// Démarre le sondage de fond.
@@ -157,6 +218,9 @@ final class MailSync {
         timer?.invalidate()
         let t = Timer(timeInterval: 90, repeats: true) { [weak self] _ in
             guard MailRouter.gmailReady else { return }
+            // IDLE écoute déjà : le serveur préviendra lui-même. Le sondage
+            // ne reprend que si la session tombe.
+            if MailIdle.shared.isListening { return }
             self?.sync()
         }
         t.tolerance = 20

@@ -224,8 +224,11 @@ enum GmailClient {
     }
 
     /// Non-lus et derniers messages de la boîte de réception.
+    /// `aboveUID` : relevé incrémental — seuls les messages d'UID plus grand
+    /// sont rapatriés (ceux arrivés depuis le dernier relevé). Le compteur
+    /// de non-lus et `uidNext` restent ceux de toute la boîte.
     static func fetchInbox(user: String, auth: GmailAuthMode, limit: Int = 5,
-                           snippetLimit: Int = 12) -> GmailSnapshot {
+                           snippetLimit: Int = 12, aboveUID: Int? = nil) -> GmailSnapshot {
         var snap = GmailSnapshot()
         guard let s = TLSLineSocket(host: imapHost, port: 993) else {
             snap.error = "IMAP injoignable."
@@ -282,6 +285,7 @@ enum GmailClient {
         if let maxUID = all.compactMap({ Int($0) }).max() {
             snap.uidNext = String(maxUID + 1)
         }
+        if let known = aboveUID { all = IMAPIdle.newUIDs(all, above: known) }
 
         for (i, uid) in all.suffix(limit).reversed().enumerated() {
             let tag = "f\(i)"

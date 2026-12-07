@@ -590,7 +590,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     private func checkMail() {
-        guard state.mailWatch, MailRouter.gmailReady || MailBridge.mailRunning() else { return }
+        guard state.mailWatch, BudWorkspace.shared.isEnabled(workspaceMailNode),
+              MailRouter.gmailReady || MailBridge.mailRunning() else { return }
         DispatchQueue.global(qos: .utility).async {
             let snap = MailRouter.snapshot(1)
             let n = snap.unread
@@ -1315,12 +1316,17 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         mailPanel.followBackgroundSync()
         MailSync.shared.warmUp()
-        if MailRouter.gmailReady { MailSync.shared.startPolling() }
+        // Sondage de secours et session IDLE, si la carte Courrier est
+        // active dans le Workspace (sinon, rien ne tourne).
+        BudWorkspace.shared.applyMailBackground()
         mailPanel.fromAddress = { [weak self] in self?.state.mailFrom ?? "" }
         mailPanel.onAccountChange = { [weak self] addr in
             guard let s = self else { return }
             MailSync.shared.forget()
-            MailSync.shared.startPolling()
+            // Nouveau compte : la session IDLE repart avec lui (si Courrier
+            // est actif).
+            MailIdle.shared.stop()
+            BudWorkspace.shared.applyMailBackground()
             if GmailAuth.shared.isConnected {
                 s.state.oauthEmail = GmailAuth.shared.email
                 s.state.gmailAccount = ""
@@ -1931,6 +1937,23 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
         m.onStatus = { [weak self] line in self?.setStatus(line) }
         watchAgentsForAvatar()
+        let ws = BudWorkspace.shared
+        ws.setUp()
+        // Le Workspace plein écran : il emprunte le panneau Courrier tel
+        // quel, et referme d'abord le notch et le popover.
+        BudWorkspaceWindowController.mailPanelProvider = { [weak self] in self?.mailPanel }
+        BudWorkspaceWindowController.onWillOpen = { [weak self] in
+            self?.menuBar?.close()
+            self?.setState(.collapsed)
+        }
+        flowPanel.onFullScreen = { BudWorkspaceWindowController.toggle(.flow) }
+        mailPanel.onFullScreen = { BudWorkspaceWindowController.toggle(.mail) }
+        ws.onOpenMail = { [weak self] m in self?.mailPanel.openMessage(m) }
+        ws.onReview = { [weak self] _ in
+            guard let s = self else { return }
+            s.openPanel()
+            s.selectTab(s.tabAgents)
+        }
         flowPanel.refresh()
     }
 
@@ -3165,6 +3188,13 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private func installMonitors() {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self = self else { return e }
+            // ⌘⌃F : le Workspace plein écran (Flux, ou Courrier si c'est
+            // l'onglet ouvert) — et de nouveau pour en sortir.
+            let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods == [.command, .control], e.charactersIgnoringModifiers?.lowercased() == "f" {
+                BudWorkspaceWindowController.toggle(self.currentTab == self.tabMail ? .mail : .flow)
+                return nil
+            }
             if e.keyCode == 53 && self.notchState == .open { self.collapse(); return nil }
             return self.handleHotkey(e) ? nil : e
         }

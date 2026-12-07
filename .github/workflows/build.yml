@@ -162,6 +162,12 @@ jobs:
           xcrun swiftc -O Sources/BudRecognitionModel.swift Tests/recognition/main.swift -o "$RUNNER_TEMP/recotest"
           "$RUNNER_TEMP/recotest"
 
+      - name: Test du Workspace (grille, câbles, profils, IMAP IDLE)
+        if: matrix.os == 'macos-latest'
+        run: |
+          xcrun swiftc -O Sources/BudWorkspaceModel.swift Tests/workspace/main.swift -o "$RUNNER_TEMP/wstest"
+          "$RUNNER_TEMP/wstest"
+
       - name: Planche des animations
         if: matrix.os == 'macos-latest' && always()
         uses: actions/upload-artifact@v4
