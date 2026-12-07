@@ -168,6 +168,12 @@ jobs:
           xcrun swiftc -O Sources/BudWorkspaceModel.swift Tests/workspace/main.swift -o "$RUNNER_TEMP/wstest"
           "$RUNNER_TEMP/wstest"
 
+      - name: Test de Santé du Mac (tampon de 60, fenêtre de 15 s, sourdine, courbe)
+        if: matrix.os == 'macos-latest'
+        run: |
+          xcrun swiftc -O Sources/BudMacHealthModel.swift Tests/machealth/main.swift -o "$RUNNER_TEMP/healthtest"
+          "$RUNNER_TEMP/healthtest"
+
       - name: Planche des animations
         if: matrix.os == 'macos-latest' && always()
         uses: actions/upload-artifact@v4

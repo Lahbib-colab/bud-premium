@@ -1938,6 +1938,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         m.onStatus = { [weak self] line in self?.setStatus(line) }
         watchAgentsForAvatar()
         let ws = BudWorkspace.shared
+        // Santé du Mac reprend le seuil d'espace libre des réglages.
+        MacHealthMonitor.shared.diskThreshold = { [weak self] in self?.state.lowDiskThreshold ?? 10 }
         ws.setUp()
         // Le Workspace plein écran (le canevas seul) : il referme d'abord
         // le notch et le popover.
@@ -2010,9 +2012,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             var l = [Double](repeating: 0, count: 3)
             getloadavg(&l, 3)
             let m = memoryStats()
-            return String(format: "Charge CPU %.2f, mémoire %.1f Go sur %.0f Go, allumé depuis %@.",
-                          l[0], m.used / 1_073_741_824, m.total / 1_073_741_824,
-                          formatUptime(ProcessInfo.processInfo.systemUptime))
+            let base = String(format: "Charge CPU %.2f, mémoire %.1f Go sur %.0f Go, allumé depuis %@.",
+                              l[0], m.used / 1_073_741_824, m.total / 1_073_741_824,
+                              formatUptime(ProcessInfo.processInfo.systemUptime))
+            return base + "\n" + MacHealthMonitor.shared.chatSummary
         }
         a.focusReport = { [weak self] in
             guard let s = self else { return "" }

@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.49 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.50 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -2596,6 +2596,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         m.onStatus = { [weak self] line in self?.setStatus(line) }
         watchAgentsForAvatar()
         let ws = BudWorkspace.shared
+        // Santé du Mac reprend le seuil d'espace libre des réglages.
+        MacHealthMonitor.shared.diskThreshold = { [weak self] in self?.state.lowDiskThreshold ?? 10 }
         ws.setUp()
         // Le Workspace plein écran (le canevas seul) : il referme d'abord
         // le notch et le popover.
@@ -2668,9 +2670,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             var l = [Double](repeating: 0, count: 3)
             getloadavg(&l, 3)
             let m = memoryStats()
-            return String(format: "Charge CPU %.2f, mémoire %.1f Go sur %.0f Go, allumé depuis %@.",
-                          l[0], m.used / 1_073_741_824, m.total / 1_073_741_824,
-                          formatUptime(ProcessInfo.processInfo.systemUptime))
+            let base = String(format: "Charge CPU %.2f, mémoire %.1f Go sur %.0f Go, allumé depuis %@.",
+                              l[0], m.used / 1_073_741_824, m.total / 1_073_741_824,
+                              formatUptime(ProcessInfo.processInfo.systemUptime))
+            return base + "\n" + MacHealthMonitor.shared.chatSummary
         }
         a.focusReport = { [weak self] in
             guard let s = self else { return "" }
@@ -13413,7 +13416,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.49"
+let budVersion = "26.50"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -18517,6 +18520,7 @@ enum BudAgentCatalog {
         m.register(SecurityAgent(mail: mail))
         m.register(WeatherHomeAgent(city: city, openHome: openHome))
         m.register(FileToolkitAgent.shared)
+        m.register(MacHealthAgent())
         // Prochains agents : m.register(MonNouvelAgent())
     }
 }
@@ -28289,6 +28293,1301 @@ final class LottieAnimation {
     }
 }
 EOF_BUDLOTTIE_SWIFT
+
+cat << 'EOF_BUDMACHEALTH_SWIFT' > "$SRC_DIR/BudMacHealth.swift"
+import Cocoa
+import Darwin
+
+// ═══════════════════════════════════════════════════════════
+//  Santé du Mac — relevés, surveillance, agent
+//
+//  ProcessResourceSampler lit, toutes les 2 s, le temps CPU et
+//  l'empreinte mémoire (ri_phys_footprint, le chiffre « Mémoire »
+//  du Moniteur d'activité) de chaque processus de l'utilisateur,
+//  par proc_pid_rusage(RUSAGE_INFO_V4). Les processus auxiliaires
+//  (Chrome Helper, WebContent…) sont rattachés à leur app par la
+//  filiation proc_pidinfo(PROC_PIDTBSDINFO) : une app = la somme
+//  de son arbre.
+//
+//  MacHealthMonitor ne tourne que si la carte « Santé du Mac » est
+//  active dans le Workspace : en veille (ou profil Éco), aucun
+//  minuteur, aucun relevé. Une app ne déclenche une alerte qu'après
+//  15 s d'affilée au-dessus du seuil ; « Ignorer 1 h » et « Toujours
+//  autoriser » sont enregistrés dans le dossier de BUD.
+//
+//  Rien ne sort du Mac. Quitter une app passe par terminate (l'app
+//  peut demander d'enregistrer) ; forcer à quitter n'arrive qu'après
+//  confirmation, proposée d'office si l'app ne s'est pas fermée en
+//  4 s.
+// ═══════════════════════════════════════════════════════════
+
+let machealthNode = "machealth"
+
+/// Une app ouverte, relevée sur le fil principal.
+struct HealthAppHandle {
+    let pid: pid_t
+    let key: String          // identifiant de bundle, ou chemin
+    let name: String
+    let isSelf: Bool
+}
+
+/// Ce que consomme une app (son arbre de processus compris).
+struct HealthAppUsage {
+    let pid: pid_t
+    let key: String
+    let name: String
+    let isSelf: Bool
+    var cpu: Double          // % d'un cœur
+    var memory: Double       // octets
+    var processes: Int
+}
+
+struct HealthSystemUsage {
+    var cpu: Double          // 0…100, le Mac entier
+    var memUsed: Double
+    var memTotal: Double
+    var memPercent: Double { memTotal > 0 ? memUsed / memTotal * 100 : 0 }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Le relevé
+// ─────────────────────────────────────────────────────────
+
+final class ProcessResourceSampler {
+    private var prevCPU: [pid_t: UInt64] = [:]
+    private var prevUptime: Double = 0
+    private var prevTicks: [UInt64]?
+    private let numer: UInt32
+    private let denom: UInt32
+    private let host = mach_host_self()
+    private let uid = getuid()
+
+    init() {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        numer = tb.numer
+        denom = tb.denom
+    }
+
+    func reset() {
+        prevCPU = [:]
+        prevUptime = 0
+        prevTicks = nil
+    }
+
+    /// À appeler hors du fil principal. Le premier relevé n'a pas de
+    /// référence : ses pourcentages CPU valent 0.
+    func sample(apps: [HealthAppHandle]) -> (apps: [HealthAppUsage], system: HealthSystemUsage) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let wall = prevUptime > 0 ? now - prevUptime : 0
+        prevUptime = now
+
+        // La filiation des processus de l'utilisateur.
+        var parent: [pid_t: pid_t] = [:]
+        for pid in Self.allPIDs() where pid > 0 {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                  info.pbi_uid == uid else { continue }
+            parent[pid] = pid_t(info.pbi_ppid)
+        }
+
+        let appPIDs = Dictionary(apps.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+        var usage: [pid_t: HealthAppUsage] = [:]
+        for a in apps {
+            usage[a.pid] = HealthAppUsage(pid: a.pid, key: a.key, name: a.name, isSelf: a.isSelf,
+                                          cpu: 0, memory: 0, processes: 0)
+        }
+        var seenCPU: [pid_t: UInt64] = [:]
+        for pid in parent.keys {
+            // Rattacher à l'app la plus proche dans la filiation.
+            var p = pid, owner: pid_t? = nil
+            for _ in 0..<8 {
+                if appPIDs[p] != nil { owner = p; break }
+                guard let up = parent[p], up > 1, up != p else { break }
+                p = up
+            }
+            guard let o = owner, let ri = Self.rusage(pid) else { continue }
+            let cpuNanos = HealthCPU.nanos(ticks: ri.ri_user_time &+ ri.ri_system_time, numer: numer, denom: denom)
+            seenCPU[pid] = cpuNanos
+            var u = usage[o]!
+            if let before = prevCPU[pid], wall > 0 {
+                u.cpu += HealthCPU.percent(prevNanos: before, nowNanos: cpuNanos, wallSeconds: wall)
+            }
+            u.memory += Double(ri.ri_phys_footprint)
+            u.processes += 1
+            usage[o] = u
+        }
+        prevCPU = seenCPU
+
+        let m = memoryStats()
+        let sys = HealthSystemUsage(cpu: systemCPU(), memUsed: m.used, memTotal: m.total)
+        let list = usage.values.filter { $0.processes > 0 }.sorted { $0.cpu > $1.cpu }
+        return (list, sys)
+    }
+
+    // ── Appels système ──
+
+    static func allPIDs() -> [pid_t] {
+        let n = proc_listallpids(nil, 0)
+        guard n > 0 else { return [] }
+        var buf = [pid_t](repeating: 0, count: Int(n) + 64)
+        let got = buf.withUnsafeMutableBytes { raw -> Int32 in
+            proc_listallpids(raw.baseAddress, Int32(raw.count))
+        }
+        guard got > 0 else { return [] }
+        return Array(buf.prefix(Int(got)))
+    }
+
+    static func rusage(_ pid: pid_t) -> rusage_info_v4? {
+        var ri = rusage_info_v4()
+        let r = withUnsafeMutablePointer(to: &ri) { p -> Int32 in
+            p.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        return r == 0 ? ri : nil
+    }
+
+    /// Charge de tout le Mac, par les compteurs de ticks du noyau.
+    private func systemCPU() -> Double {
+        var load = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &load) { p -> kern_return_t in
+            p.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(host, HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return 0 }
+        let t = load.cpu_ticks
+        let ticks = [UInt64(t.0), UInt64(t.1), UInt64(t.2), UInt64(t.3)]   // user, system, idle, nice
+        defer { prevTicks = ticks }
+        guard let p = prevTicks else { return 0 }
+        let d = zip(ticks, p).map { $0 >= $1 ? $0 - $1 : 0 }
+        let total = d.reduce(0, +)
+        guard total > 0 else { return 0 }
+        return Double(total - d[2]) / Double(total) * 100
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Une alerte en cours
+// ─────────────────────────────────────────────────────────
+
+struct HealthAlert: Equatable {
+    let key: String
+    let kind: HealthKind
+    let app: String          // clé de l'app (ou « disk »)
+    var name: String
+    var pid: pid_t
+    var level: HealthLevel
+    var value: String
+    let since: Date
+
+    var title: String {
+        switch kind {
+        case .cpu: return "\(name) sollicite le processeur"
+        case .memory: return "\(name) occupe beaucoup de mémoire"
+        case .disk: return "Disque de démarrage presque plein"
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  La surveillance
+// ─────────────────────────────────────────────────────────
+
+final class MacHealthMonitor {
+    static let shared = MacHealthMonitor()
+
+    static let capacity = 60
+    static let interval: TimeInterval = 2
+
+    var thresholds = HealthThresholds()
+    /// Seuil du disque, repris des réglages de BUD (branché par l'application).
+    var diskThreshold: () -> Int = { 10 }
+
+    private(set) var samples = HealthRing<HealthSample>(capacity: MacHealthMonitor.capacity)
+    private(set) var apps: [HealthAppUsage] = []
+    private(set) var system = HealthSystemUsage(cpu: 0, memUsed: 0, memTotal: 0)
+    private(set) var alerts: [HealthAlert] = []
+    private(set) var diskFree: Int?
+    private(set) var mutes: HealthMuteList
+    private(set) var running = false
+
+    private let sampler = ProcessResourceSampler()
+    private let queue = DispatchQueue(label: "fr.lahbib.bud.machealth", qos: .utility)
+    private var timer: Timer?
+    private var tracker = OverloadTracker(window: 15)
+    private var tick = 0
+    private var busy = false
+    private var lastEmit: [String: Date] = [:]
+    private var observers: [UUID: () -> Void] = [:]
+    private let muteURL = budSupportDir.appendingPathComponent("machealth.json")
+
+    /// Les apps qu'on ne propose jamais de quitter.
+    static let protected: Set<String> = ["com.apple.finder", "com.apple.dock", "com.apple.loginwindow",
+                                         "com.apple.systemuiserver", "com.apple.controlcenter",
+                                         "com.apple.WindowManager", "com.apple.notificationcenterui"]
+
+    private init() {
+        mutes = HealthMuteList.load(from: muteURL)
+        tracker = OverloadTracker(window: thresholds.confirm)
+    }
+
+    // ── Abonnements ──
+
+    @discardableResult
+    func observe(_ f: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = f
+        return id
+    }
+
+    func remove(_ id: UUID) { observers[id] = nil }
+    private func changed() { observers.values.forEach { $0() } }
+
+    // ── Marche / arrêt ──
+
+    /// Suit l'interrupteur de la carte dans le Workspace.
+    func setActive(_ on: Bool) { on ? start() : stop() }
+
+    func start() {
+        guard !running else { return }
+        running = true
+        tracker.reset()
+        queue.async { [sampler] in sampler.reset() }
+        let t = Timer(timeInterval: Self.interval, repeats: true) { [weak self] _ in self?.step() }
+        t.tolerance = 0.4
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        step()
+    }
+
+    func stop() {
+        guard running else { return }
+        running = false
+        timer?.invalidate()
+        timer = nil
+        tracker.reset()
+        samples.removeAll()
+        apps = []
+        let had = !alerts.isEmpty
+        alerts = []
+        if had { alertsChanged(newly: []) }
+        changed()
+    }
+
+    /// Un relevé tout de suite (Exécuter, le chat) ; `then` reçoit la main
+    /// une fois les chiffres à jour. Sans historique, deux relevés à 1 s
+    /// d'écart pour que les pourcentages veuillent dire quelque chose.
+    func refresh(then: @escaping () -> Void) {
+        if samples.count >= 2 { step(then: then); return }
+        step { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.step(then: then) }
+        }
+    }
+
+    private func handles() -> [HealthAppHandle] {
+        let me = ProcessInfo.processInfo.processIdentifier
+        return NSWorkspace.shared.runningApplications.compactMap { a in
+            guard a.activationPolicy != .prohibited, !a.isTerminated, a.processIdentifier > 0 else { return nil }
+            let key = a.bundleIdentifier ?? a.bundleURL?.path ?? a.executableURL?.path ?? "pid:\(a.processIdentifier)"
+            let name = a.localizedName ?? a.bundleURL?.deletingPathExtension().lastPathComponent ?? key
+            return HealthAppHandle(pid: a.processIdentifier, key: key, name: name, isSelf: a.processIdentifier == me)
+        }
+    }
+
+    private func step(then: (() -> Void)? = nil) {
+        guard !busy else { if let t = then { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: t) }; return }
+        busy = true
+        let list = handles()
+        tick += 1
+        let checkDisk = tick % 30 == 1
+        queue.async { [weak self, sampler] in
+            let r = sampler.sample(apps: list)
+            var disk: Int?
+            if checkDisk {
+                let vols = scanVolumes()
+                disk = (vols.first(where: { $0.isBoot }) ?? vols.first)?.freePercent
+            }
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.busy = false
+                s.ingest(r.apps, r.system, disk: disk)
+                then?()
+            }
+        }
+    }
+
+    // ── Analyse ──
+
+    private func ingest(_ list: [HealthAppUsage], _ sys: HealthSystemUsage, disk: Int?) {
+        let now = Date()
+        apps = list
+        system = sys
+        if let d = disk { diskFree = d }
+        let top = list.first { !$0.isSelf && $0.cpu >= 1 }?.name ?? ""
+        samples.append(HealthSample(date: now, cpu: sys.cpu, mem: sys.memPercent, top: top))
+        if mutes.prune(at: now) { saveMutes() }
+
+        // Ce qui dépasse, hors apps en sourdine. Rien n'est confirmé
+        // avant 15 s d'affilée.
+        var over = Set<String>()
+        var byKey: [String: (HealthAppUsage, HealthKind, HealthLevel)] = [:]
+        for a in list where !a.isSelf && !mutes.isMuted(a.key, at: now) {
+            let c = thresholds.cpuLevel(a.cpu)
+            if c > .ok { let k = HealthKey.make(.cpu, a.key); over.insert(k); byKey[k] = (a, .cpu, c) }
+            let m = thresholds.memLevel(a.memory, physical: sys.memTotal)
+            if m > .ok { let k = HealthKey.make(.memory, a.key); over.insert(k); byKey[k] = (a, .memory, m) }
+        }
+        let change = tracker.update(over: over, at: now)
+
+        var next = alerts.filter { $0.kind != .disk && tracker.confirmed.contains($0.key) }
+        for i in next.indices {
+            guard let t = byKey[next[i].key] else { continue }
+            let (a, kind, lvl) = t
+            next[i].level = lvl
+            next[i].pid = a.pid
+            next[i].value = kind == .cpu ? HealthFormat.percent(a.cpu) : HealthFormat.memory(a.memory)
+        }
+        var fresh: [HealthAlert] = []
+        for k in change.newly.sorted() {
+            guard let t = byKey[k] else { continue }
+            let (a, kind, lvl) = t
+            let al = HealthAlert(key: k, kind: kind, app: a.key, name: a.name, pid: a.pid, level: lvl,
+                                 value: kind == .cpu ? HealthFormat.percent(a.cpu) : HealthFormat.memory(a.memory),
+                                 since: now.addingTimeInterval(-tracker.elapsed(k, at: now)))
+            next.append(al)
+            fresh.append(al)
+        }
+
+        // Le disque : lent par nature, pas de fenêtre de 15 s.
+        var th = thresholds
+        th.diskWarningFree = diskThreshold()
+        th.diskCriticalFree = max(2, th.diskWarningFree / 2)
+        let old = alerts.first { $0.kind == .disk }
+        if let free = diskFree, th.diskLevel(freePercent: free) > .ok, !mutes.isMuted("disk", at: now) {
+            var d = old ?? HealthAlert(key: "disk:boot", kind: .disk, app: "disk", name: "Disque de démarrage",
+                                       pid: 0, level: .warning, value: "", since: now)
+            d.level = th.diskLevel(freePercent: free)
+            d.value = "\(free) % libres"
+            next.append(d)
+            if old == nil { fresh.append(d) }
+        }
+
+        let changedLevels = next.map { $0.level } != alerts.map { $0.level } || next.count != alerts.count
+        alerts = next.sorted { $0.level != $1.level ? $0.level > $1.level : $0.since < $1.since }
+        if !fresh.isEmpty || !change.cleared.isEmpty || changedLevels { alertsChanged(newly: fresh) }
+        changed()
+    }
+
+    var level: HealthLevel { alerts.map { $0.level }.max() ?? .ok }
+
+    // ── Réactions : Workspace, BUD, Flux ──
+
+    private func alertsChanged(newly: [HealthAlert]) {
+        let ws = BudWorkspace.shared
+        for a in newly {
+            var acts: [WorkspaceEvent.Action] = []
+            if a.kind == .disk {
+                acts = [.muteApp("disk", a.name)]
+            } else {
+                acts.append(.showApp(a.pid))
+                if canQuit(a.app) { acts.append(.quitApp(a.pid, a.name)) }
+                acts.append(.muteApp(a.app, a.name))
+                acts.append(.allowApp(a.app, a.name))
+            }
+            let detail = a.kind == .disk ? a.value
+                : "\(a.value) depuis \(Int(Date().timeIntervalSince(a.since))) s · \(a.level.label)"
+            ws.record(machealthNode, a.level == .critical ? .alert : .action, a.title, detail, acts)
+            BudAgentManager.shared.onStatus?("Santé du Mac : " + a.title.lowercased(with: Locale(identifier: "fr_FR")) + ".")
+            // Le câble de sortie : une alerte déclenche ce qui est branché
+            // (« Nettoyage & Rangement » sur une alerte disque, par
+            // exemple). Une fois par alerte et par 10 minutes au plus.
+            if lastEmit[a.key].map({ Date().timeIntervalSince($0) > 600 }) ?? true {
+                lastEmit[a.key] = Date()
+                ws.emit(from: machealthNode)
+            }
+        }
+        let avatar = BudAvatarController.shared
+        avatar.hold(alerts.isEmpty ? nil : .alert, source: machealthNode)
+        BudAgentManager.shared.publish(machealthNode, MacHealthAgent.result(self))
+    }
+
+    func canQuit(_ app: String) -> Bool {
+        !Self.protected.contains(app) && app != (Bundle.main.bundleIdentifier ?? "")
+    }
+
+    // ── Actions ──
+
+    func show(_ pid: pid_t) {
+        guard let a = NSRunningApplication(processIdentifier: pid) else { return }
+        a.unhide()
+        _ = a.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+    }
+
+    /// Quitter poliment. Si l'app est toujours là 4 s plus tard, BUD
+    /// propose de forcer — avec confirmation.
+    func quit(_ pid: pid_t, name: String, from window: NSWindow?) {
+        guard let a = NSRunningApplication(processIdentifier: pid), !a.isTerminated else {
+            BudWorkspace.shared.record(machealthNode, .info, "\(name) est déjà fermée", "")
+            return
+        }
+        guard canQuit(a.bundleIdentifier ?? "") else { return }
+        let asked = a.terminate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + (asked ? 4 : 0.1)) { [weak self] in
+            if a.isTerminated {
+                BudWorkspace.shared.record(machealthNode, .info, "\(name) a été quittée", "")
+                self?.step()
+                return
+            }
+            BudWorkspace.shared.record(machealthNode, .action, "\(name) ne s'est pas fermée",
+                                       "Elle attend peut-être une réponse (enregistrer ?).",
+                                       [.showApp(pid), .forceQuitApp(pid, name)])
+            self?.forceQuit(pid, name: name, from: window, reason: "\(name) ne s'est pas fermée en 4 secondes. Elle attend peut-être que vous enregistriez un document : vérifiez-la d'abord si possible.")
+        }
+    }
+
+    func forceQuit(_ pid: pid_t, name: String, from window: NSWindow?, reason: String? = nil) {
+        guard let a = NSRunningApplication(processIdentifier: pid), !a.isTerminated,
+              canQuit(a.bundleIdentifier ?? "") else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Forcer « \(name) » à quitter ?"
+        alert.informativeText = (reason.map { $0 + "\n\n" } ?? "") + "Les modifications non enregistrées dans cette app seront perdues."
+        alert.addButton(withTitle: "Forcer à quitter")
+        alert.addButton(withTitle: "Annuler")
+        alert.addButton(withTitle: "Afficher l'app")
+        let go: (NSApplication.ModalResponse) -> Void = { [weak self] r in
+            switch r {
+            case .alertFirstButtonReturn:
+                let ok = a.forceTerminate()
+                BudWorkspace.shared.record(machealthNode, ok ? .info : .alert,
+                                           ok ? "\(name) a été forcée à quitter" : "Impossible de forcer \(name) à quitter",
+                                           ok ? "" : "macOS a refusé : l'app appartient peut-être à un autre utilisateur.")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self?.step() }
+            case .alertThirdButtonReturn:
+                self?.show(pid)
+            default: break
+            }
+        }
+        if let w = window, w.isVisible { alert.beginSheetModal(for: w, completionHandler: go) } else { go(alert.runModal()) }
+    }
+
+    func mute(_ app: String, name: String, hours: Double = 1) {
+        mutes.mute(app, for: hours * 3600, at: Date())
+        saveMutes()
+        dropAlerts(for: app)
+        BudWorkspace.shared.record(machealthNode, .info, "\(name) ignorée pendant 1 h", "")
+    }
+
+    func allow(_ app: String, name: String) {
+        mutes.allow(app)
+        saveMutes()
+        dropAlerts(for: app)
+        BudWorkspace.shared.record(machealthNode, .info, "\(name) toujours autorisée",
+                                   "Retirable depuis « Santé du Mac » dans le Flux.")
+    }
+
+    func forgetExclusions() {
+        mutes = HealthMuteList()
+        saveMutes()
+        BudWorkspace.shared.record(machealthNode, .info, "Exclusions effacées", "Toutes les apps sont de nouveau surveillées.")
+        changed()
+    }
+
+    private func dropAlerts(for app: String) {
+        let before = alerts.count
+        alerts.removeAll { $0.app == app }
+        if alerts.count != before { alertsChanged(newly: []) }
+        changed()
+    }
+
+    private func saveMutes() {
+        let snapshot = mutes, url = muteURL
+        queue.async { try? snapshot.save(to: url) }
+    }
+
+    // ── Le chat ──
+
+    var chatSummary: String {
+        guard running, !samples.isEmpty else {
+            return "La surveillance « Santé du Mac » est en veille (Workspace)."
+        }
+        var s = String(format: "Processeur %.0f %%, mémoire %.0f %%.", system.cpu, system.memPercent)
+        let top = apps.filter { !$0.isSelf }.prefix(3)
+        if !top.isEmpty {
+            s += " En tête : " + top.map { "\($0.name) (\(HealthFormat.percent($0.cpu)), \(HealthFormat.memory($0.memory)))" }
+                .joined(separator: ", ") + "."
+        }
+        if !alerts.isEmpty {
+            s += "\nÀ surveiller : " + alerts.map { "\($0.title) — \($0.value)" }.joined(separator: " ; ") + "."
+        }
+        return s
+    }
+
+    /// La ligne sous le nom de la carte.
+    var line: String {
+        guard running, let last = samples.last else { return "Démarrage de la surveillance…" }
+        if let a = alerts.first { return "\(a.title) · \(a.value)" }
+        var s = String(format: "CPU %.0f %% · Mém. %.0f %%", last.cpu, last.mem)
+        if !last.top.isEmpty { s += " · \(last.top)" }
+        return s
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  L'agent, dans le Flux et le Workspace
+// ─────────────────────────────────────────────────────────
+
+final class MacHealthAgent: BudAgent {
+    let id = machealthNode
+    let name = "Santé du Mac"
+    let summary = "Processeur, mémoire et disque en continu ; repère les apps trop gourmandes après 15 s."
+    let icon = "waveform.path.ecg"
+    var tint: NSColor { NSColor(srgbRed: 1.0, green: 0.42, blue: 0.48, alpha: 1) }
+    let sources = [
+        FlowSource(id: "processes", title: "Apps ouvertes", icon: "cpu",
+                   tint: NSColor(srgbRed: 1.0, green: 0.55, blue: 0.45, alpha: 1),
+                   note: "Temps processeur et mémoire de vos apps, lus par macOS toutes les 2 s. Rien ne sort du Mac.")
+    ]
+
+    var inputSummary: String? {
+        let m = MacHealthMonitor.shared
+        return m.running && !m.samples.isEmpty ? m.line : nil
+    }
+
+    var actions: [AgentAction] {
+        let m = MacHealthMonitor.shared
+        var out: [AgentAction] = []
+        if let a = m.alerts.first(where: { $0.kind != .disk }) {
+            out.append(AgentAction(title: "Afficher \(a.name)", icon: "macwindow", perform: { m.show(a.pid) }))
+            if m.canQuit(a.app) {
+                out.append(AgentAction(title: "Quitter", icon: "xmark.circle", perform: {
+                    m.quit(a.pid, name: a.name, from: NSApp.keyWindow)
+                }))
+            }
+            out.append(AgentAction(title: "Ignorer 1 h", icon: "bell.slash", perform: { m.mute(a.app, name: a.name) }))
+        }
+        if !m.mutes.allowed.isEmpty || !m.mutes.mutedUntil.isEmpty {
+            out.append(AgentAction(title: "Effacer les exclusions", icon: "arrow.uturn.backward",
+                                   perform: { m.forgetExclusions() }))
+        }
+        return out
+    }
+
+    func run(_ ctx: AgentContext, done: @escaping (AgentResult) -> Void) {
+        let m = MacHealthMonitor.shared
+        ctx.progress("Relevé des apps ouvertes…")
+        DispatchQueue.main.async {
+            if !m.running { m.start() }
+            m.refresh { done(Self.result(m)) }
+        }
+    }
+
+    static func result(_ m: MacHealthMonitor) -> AgentResult {
+        let sys = m.system
+        let lvl = m.level
+        var cards: [BudCard] = []
+        let cpuTint = sys.cpu >= m.thresholds.systemCPU ? warnColor : NSColor(srgbRed: 0.38, green: 0.78, blue: 1, alpha: 1)
+        cards.append(BudCard(icon: "cpu", title: "Processeur", value: HealthFormat.percent(sys.cpu),
+                             detail: "Le Mac entier", tint: cpuTint))
+        cards.append(BudCard(icon: "memorychip", title: "Mémoire", value: HealthFormat.percent(sys.memPercent),
+                             detail: "\(HealthFormat.memory(sys.memUsed)) sur \(HealthFormat.memory(sys.memTotal))",
+                             tint: sys.memPercent >= m.thresholds.systemMem ? warnColor : NSColor(srgbRed: 0.72, green: 0.55, blue: 1, alpha: 1)))
+        if let d = m.diskFree {
+            cards.append(BudCard(icon: "internaldrive", title: "Disque", value: "\(d) %", detail: "libres au démarrage",
+                                 tint: d <= m.diskThreshold() ? warnColor : NSColor(srgbRed: 0.30, green: 0.82, blue: 0.55, alpha: 1)))
+        }
+        for a in m.apps.filter({ !$0.isSelf }).prefix(3) {
+            cards.append(BudCard(icon: "app.badge", title: a.name, value: HealthFormat.percent(a.cpu),
+                                 detail: "RAM \(HealthFormat.memory(a.memory))" + (a.processes > 1 ? " · \(a.processes) processus" : ""),
+                                 tint: m.thresholds.cpuLevel(a.cpu) > .ok ? warnColor : NSColor(white: 0.75, alpha: 1),
+                                 open: { _ in m.show(a.pid) }))
+        }
+        let headline: String
+        if let a = m.alerts.first {
+            headline = m.alerts.count == 1 ? "\(a.title) (\(a.value))." : "\(m.alerts.count) alertes : \(a.title.lowercased()), …"
+        } else {
+            headline = String(format: "Tout va bien : processeur %.0f %%, mémoire %.0f %%.", sys.cpu, sys.memPercent)
+        }
+        return AgentResult(status: lvl == .ok ? .success : .warning,
+                           expression: lvl == .critical ? .annoyed : (lvl == .warning ? .reflection : .happy),
+                           headline: headline, cards: cards, hold: lvl == .ok ? 2.5 : 5)
+    }
+}
+EOF_BUDMACHEALTH_SWIFT
+
+cat << 'EOF_BUDMACHEALTHMODEL_SWIFT' > "$SRC_DIR/BudMacHealthModel.swift"
+import Foundation
+import CoreGraphics
+
+// ═══════════════════════════════════════════════════════════
+//  Santé du Mac — le modèle
+//
+//  Tout ce qui se décide sans toucher au système : l'historique
+//  circulaire de 60 relevés, la fenêtre de confirmation (une app
+//  ne déclenche une alerte qu'après 15 s d'affilée au-dessus du
+//  seuil), la liste « Ignorer 1 h » / « Toujours autoriser », les
+//  niveaux d'alerte, et la courbe lissée de la sparkline.
+//
+//  Ce fichier ne dépend que de Foundation et CoreGraphics : il est
+//  compilé seul par le test de la CI (Tests/machealth).
+// ═══════════════════════════════════════════════════════════
+
+/// Un tampon circulaire de taille fixe : le plus ancien relevé sort
+/// quand un nouveau entre. Rien n'est réalloué après la création.
+struct HealthRing<T> {
+    let capacity: Int
+    private var storage: [T?]
+    private var head = 0          // prochaine case écrite
+    private(set) var count = 0
+
+    init(capacity: Int) {
+        precondition(capacity > 0)
+        self.capacity = capacity
+        storage = Array(repeating: nil, count: capacity)
+    }
+
+    mutating func append(_ v: T) {
+        storage[head] = v
+        head = (head + 1) % capacity
+        count = min(capacity, count + 1)
+    }
+
+    /// Du plus ancien au plus récent.
+    var values: [T] {
+        let start = (head - count + capacity) % capacity
+        return (0..<count).compactMap { storage[(start + $0) % capacity] }
+    }
+
+    var last: T? { count == 0 ? nil : storage[(head - 1 + capacity) % capacity] }
+    var isEmpty: Bool { count == 0 }
+
+    mutating func removeAll() {
+        storage = Array(repeating: nil, count: capacity)
+        head = 0
+        count = 0
+    }
+}
+
+/// Un relevé du système, pour la sparkline.
+struct HealthSample: Equatable {
+    var date: Date
+    /// Charge processeur du Mac entier, 0…100.
+    var cpu: Double
+    /// Mémoire occupée, 0…100.
+    var mem: Double
+    /// L'app la plus gourmande à cet instant (nom affiché).
+    var top: String
+}
+
+enum HealthLevel: Int, Comparable, Codable {
+    case ok = 0, warning = 1, critical = 2
+    static func < (a: HealthLevel, b: HealthLevel) -> Bool { a.rawValue < b.rawValue }
+
+    var label: String {
+        switch self {
+        case .ok: return "Normal"
+        case .warning: return "Gourmand"
+        case .critical: return "Critique"
+        }
+    }
+}
+
+/// Ce qui déclenche une alerte.
+enum HealthKind: String, Codable {
+    case cpu, memory, disk
+
+    var label: String {
+        switch self {
+        case .cpu: return "processeur"
+        case .memory: return "mémoire"
+        case .disk: return "disque"
+        }
+    }
+}
+
+/// Les seuils. Le processeur d'une app se compte comme dans le Moniteur
+/// d'activité : 100 % = un cœur entier, et une app peut dépasser 100 %.
+struct HealthThresholds: Equatable {
+    var appCPUWarning: Double = 80
+    var appCPUCritical: Double = 180
+    /// Mémoire d'une app, en part de la mémoire physique (0…1), avec un
+    /// plancher en octets pour les Mac très dotés.
+    var appMemWarningShare: Double = 0.15
+    var appMemCriticalShare: Double = 0.30
+    var appMemFloor: Double = 2 * 1_073_741_824
+    /// Le Mac entier.
+    var systemCPU: Double = 85
+    var systemMem: Double = 90
+    /// Disque de démarrage, en pourcentage libre.
+    var diskWarningFree: Int = 10
+    var diskCriticalFree: Int = 5
+    /// La fenêtre de confirmation.
+    var confirm: TimeInterval = 15
+
+    func cpuLevel(_ pct: Double) -> HealthLevel {
+        pct >= appCPUCritical ? .critical : (pct >= appCPUWarning ? .warning : .ok)
+    }
+
+    func memLevel(_ bytes: Double, physical: Double) -> HealthLevel {
+        guard physical > 0 else { return .ok }
+        let crit = max(appMemFloor * 2, physical * appMemCriticalShare)
+        let warn = max(appMemFloor, physical * appMemWarningShare)
+        return bytes >= crit ? .critical : (bytes >= warn ? .warning : .ok)
+    }
+
+    func diskLevel(freePercent: Int) -> HealthLevel {
+        freePercent <= diskCriticalFree ? .critical : (freePercent <= diskWarningFree ? .warning : .ok)
+    }
+}
+
+/// La fenêtre de confirmation : une clé (« cpu:com.exemple.app ») n'est
+/// confirmée qu'après être restée au-dessus du seuil sans interruption
+/// pendant `window` secondes. Un seul relevé en dessous, ou une clé
+/// absente d'un relevé (app quittée), remet son compteur à zéro.
+struct OverloadTracker {
+    let window: TimeInterval
+    private(set) var since: [String: Date] = [:]
+    private(set) var confirmed: Set<String> = []
+
+    init(window: TimeInterval) { self.window = window }
+
+    struct Change: Equatable {
+        var newly: Set<String> = []
+        var cleared: Set<String> = []
+    }
+
+    mutating func update(over: Set<String>, at now: Date) -> Change {
+        var c = Change()
+        for k in since.keys where !over.contains(k) { since[k] = nil }
+        for k in over where since[k] == nil { since[k] = now }
+        let nowConfirmed = Set(since.filter { now.timeIntervalSince($0.value) >= window - 0.001 }.keys)
+        c.newly = nowConfirmed.subtracting(confirmed)
+        c.cleared = confirmed.subtracting(nowConfirmed)
+        confirmed = nowConfirmed
+        return c
+    }
+
+    /// Depuis combien de temps une clé est au-dessus du seuil.
+    func elapsed(_ k: String, at now: Date) -> TimeInterval {
+        since[k].map { now.timeIntervalSince($0) } ?? 0
+    }
+
+    mutating func reset() {
+        since = [:]
+        confirmed = []
+    }
+}
+
+/// « Ignorer 1 h » et « Toujours autoriser », par identifiant d'app.
+/// Enregistré en JSON dans le dossier de BUD, sur ce Mac seulement.
+struct HealthMuteList: Codable, Equatable {
+    var allowed: Set<String> = []
+    var mutedUntil: [String: Date] = [:]
+
+    func isMuted(_ app: String, at now: Date) -> Bool {
+        if allowed.contains(app) { return true }
+        if let d = mutedUntil[app] { return d > now }
+        return false
+    }
+
+    mutating func mute(_ app: String, for seconds: TimeInterval, at now: Date) {
+        mutedUntil[app] = now.addingTimeInterval(seconds)
+    }
+
+    mutating func allow(_ app: String) {
+        allowed.insert(app)
+        mutedUntil[app] = nil
+    }
+
+    mutating func forget(_ app: String) {
+        allowed.remove(app)
+        mutedUntil[app] = nil
+    }
+
+    /// Retire les mises en sourdine expirées. Vrai si quelque chose a changé.
+    @discardableResult
+    mutating func prune(at now: Date) -> Bool {
+        let before = mutedUntil.count
+        mutedUntil = mutedUntil.filter { $0.value > now }
+        return mutedUntil.count != before
+    }
+
+    func save(to url: URL) throws {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        try e.encode(self).write(to: url, options: .atomic)
+    }
+
+    static func load(from url: URL) -> HealthMuteList {
+        guard let d = try? Data(contentsOf: url) else { return HealthMuteList() }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        return (try? dec.decode(HealthMuteList.self, from: d)) ?? HealthMuteList()
+    }
+}
+
+/// Les clés de la fenêtre de confirmation.
+enum HealthKey {
+    static func make(_ kind: HealthKind, _ app: String) -> String { kind.rawValue + ":" + app }
+    static func split(_ key: String) -> (HealthKind, String)? {
+        guard let i = key.firstIndex(of: ":"), let k = HealthKind(rawValue: String(key[..<i])) else { return nil }
+        return (k, String(key[key.index(after: i)...]))
+    }
+}
+
+/// Le temps CPU d'un processus, converti en pourcentage d'un cœur
+/// entre deux relevés.
+enum HealthCPU {
+    /// `cpuNanos` : temps CPU cumulé (utilisateur + système), en ns.
+    static func percent(prevNanos: UInt64, nowNanos: UInt64, wallSeconds: Double) -> Double {
+        guard wallSeconds > 0, nowNanos >= prevNanos else { return 0 }
+        return Double(nowNanos - prevNanos) / (wallSeconds * 1e9) * 100
+    }
+
+    /// Ticks Mach → nanosecondes (Apple Silicon : 125/3 ; Intel : 1/1).
+    static func nanos(ticks: UInt64, numer: UInt32, denom: UInt32) -> UInt64 {
+        guard denom > 0 else { return ticks }
+        let (hi, lo) = ticks.multipliedFullWidth(by: UInt64(numer))
+        // Le quotient ne tiendrait pas sur 64 bits : on plafonne.
+        guard hi < UInt64(denom) else { return UInt64.max }
+        return UInt64(denom).dividingFullWidth((hi, lo)).quotient
+    }
+}
+
+/// La courbe lissée : Catmull-Rom convertie en Bézier cubiques, bornée
+/// verticalement pour ne jamais sortir du cadre (pas de dépassement sur
+/// un pic).
+enum HealthCurve {
+    struct Segment: Equatable { var to: CGPoint; var c1: CGPoint; var c2: CGPoint }
+
+    /// Les points d'une série dans `rect`, valeurs entre 0 et `maxValue`.
+    /// Le dernier relevé touche le bord droit ; une série courte reste
+    /// collée à droite, comme un graphique qui défile.
+    static func points(_ values: [Double], capacity: Int, in rect: CGRect, maxValue: Double = 100) -> [CGPoint] {
+        guard !values.isEmpty, capacity > 1, maxValue > 0 else { return [] }
+        let step = rect.width / CGFloat(capacity - 1)
+        let offset = capacity - values.count
+        return values.enumerated().map { i, v in
+            let t = CGFloat(min(max(v / maxValue, 0), 1))
+            return CGPoint(x: rect.minX + CGFloat(i + offset) * step, y: rect.minY + t * rect.height)
+        }
+    }
+
+    static func segments(_ p: [CGPoint], in rect: CGRect, tension: CGFloat = 1) -> [Segment] {
+        guard p.count > 1 else { return [] }
+        func clampY(_ q: CGPoint) -> CGPoint { CGPoint(x: q.x, y: min(max(q.y, rect.minY), rect.maxY)) }
+        var out: [Segment] = []
+        for i in 0..<(p.count - 1) {
+            let p0 = p[max(0, i - 1)], p1 = p[i], p2 = p[i + 1], p3 = p[min(p.count - 1, i + 2)]
+            let c1 = CGPoint(x: p1.x + (p2.x - p0.x) / 6 * tension, y: p1.y + (p2.y - p0.y) / 6 * tension)
+            let c2 = CGPoint(x: p2.x - (p3.x - p1.x) / 6 * tension, y: p2.y - (p3.y - p1.y) / 6 * tension)
+            out.append(Segment(to: p2, c1: clampY(c1), c2: clampY(c2)))
+        }
+        return out
+    }
+
+    /// La ligne seule.
+    static func line(_ values: [Double], capacity: Int, in rect: CGRect, maxValue: Double = 100) -> CGPath {
+        let path = CGMutablePath()
+        let p = points(values, capacity: capacity, in: rect, maxValue: maxValue)
+        guard let first = p.first else { return path }
+        path.move(to: first)
+        if p.count == 1 { path.addLine(to: CGPoint(x: rect.maxX, y: first.y)); return path }
+        for s in segments(p, in: rect) { path.addCurve(to: s.to, control1: s.c1, control2: s.c2) }
+        return path
+    }
+
+    /// La surface sous la ligne, fermée sur le bas du cadre.
+    static func area(_ values: [Double], capacity: Int, in rect: CGRect, maxValue: Double = 100) -> CGPath {
+        let path = CGMutablePath()
+        let p = points(values, capacity: capacity, in: rect, maxValue: maxValue)
+        guard let first = p.first, let last = p.last else { return path }
+        path.move(to: CGPoint(x: first.x, y: rect.minY))
+        path.addLine(to: first)
+        if p.count == 1 {
+            path.addLine(to: CGPoint(x: rect.maxX, y: first.y))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        } else {
+            for s in segments(p, in: rect) { path.addCurve(to: s.to, control1: s.c1, control2: s.c2) }
+            path.addLine(to: CGPoint(x: last.x, y: rect.minY))
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Mise en forme française.
+enum HealthFormat {
+    static func percent(_ v: Double) -> String { String(format: "%.0f %%", v) }
+
+    static func memory(_ bytes: Double) -> String {
+        let gb = bytes / 1_073_741_824
+        if gb >= 10 { return String(format: "%.0f Go", gb).replacingOccurrences(of: ".", with: ",") }
+        if gb >= 1 { return String(format: "%.1f Go", gb).replacingOccurrences(of: ".", with: ",") }
+        return String(format: "%.0f Mo", bytes / 1_048_576)
+    }
+}
+EOF_BUDMACHEALTHMODEL_SWIFT
+
+cat << 'EOF_BUDMACHEALTHVIEW_SWIFT' > "$SRC_DIR/BudMacHealthView.swift"
+import Cocoa
+import QuartzCore
+
+// ═══════════════════════════════════════════════════════════
+//  Santé du Mac — la sparkline et le panneau des apps
+//
+//  MacHealthSparklineView : les 60 derniers relevés (2 min), en
+//  Core Animation pure. Une CAShapeLayer trace la courbe lissée
+//  (Catmull-Rom, voir HealthCurve), une CAGradientLayer masquée
+//  par la surface remplit le dessous, une ligne en pointillés
+//  marque le seuil. Pas de drawRect : à chaque relevé, on remplace
+//  trois chemins, sans animation implicite. La vue ne s'abonne à
+//  la surveillance que tant qu'elle est dans une fenêtre.
+//
+//  Deux tailles : compacte (sur la carte du Workspace) et complète
+//  (dans le tiroir : CPU et mémoire, libellés, app en tête).
+// ═══════════════════════════════════════════════════════════
+
+let healthCPUColor = NSColor(srgbRed: 0.36, green: 0.78, blue: 1.0, alpha: 1)
+let healthMemColor = NSColor(srgbRed: 0.74, green: 0.56, blue: 1.0, alpha: 1)
+let healthWarnColor = NSColor(srgbRed: 1.0, green: 0.70, blue: 0.22, alpha: 1)
+let healthCritColor = NSColor(srgbRed: 1.0, green: 0.36, blue: 0.33, alpha: 1)
+
+final class MacHealthSparklineView: NSView {
+    enum Style { case compact, full }
+    let style: Style
+
+    private let cpuFill = CAGradientLayer()
+    private let cpuMask = CAShapeLayer()
+    private let cpuLine = CAShapeLayer()
+    private let memFill = CAGradientLayer()
+    private let memMask = CAShapeLayer()
+    private let memLine = CAShapeLayer()
+    private let threshold = CAShapeLayer()
+    private let head = CAShapeLayer()
+    private let cpuLabel = NSTextField(labelWithString: "")
+    private let memLabel = NSTextField(labelWithString: "")
+    private let topLabel = NSTextField(labelWithString: "")
+    private var token: UUID?
+
+    init(frame: NSRect, style: Style) {
+        self.style = style
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        guard let root = layer else { return }
+        if style == .full {
+            root.backgroundColor = NSColor(white: 1, alpha: 0.035).cgColor
+            root.cornerRadius = 12
+            root.borderWidth = 1
+            root.borderColor = NSColor(white: 1, alpha: 0.06).cgColor
+        }
+        for g in [memFill, cpuFill] {
+            g.startPoint = CGPoint(x: 0.5, y: 1)
+            g.endPoint = CGPoint(x: 0.5, y: 0)
+            root.addSublayer(g)
+        }
+        cpuFill.mask = cpuMask
+        memFill.mask = memMask
+        memFill.isHidden = style == .compact
+        threshold.fillColor = nil
+        threshold.strokeColor = NSColor(white: 1, alpha: 0.28).cgColor
+        threshold.lineWidth = 1
+        threshold.lineDashPattern = [3, 3]
+        root.addSublayer(threshold)
+        for l in [memLine, cpuLine] {
+            l.fillColor = nil
+            l.lineCap = .round
+            l.lineJoin = .round
+            root.addSublayer(l)
+        }
+        memLine.lineWidth = style == .full ? 1.4 : 1
+        memLine.strokeColor = healthMemColor.withAlphaComponent(style == .full ? 0.95 : 0.55).cgColor
+        cpuLine.lineWidth = style == .full ? 2 : 1.5
+        head.lineWidth = 2
+        head.isHidden = style == .compact
+        root.addSublayer(head)
+        if style == .full {
+            for (t, c) in [(cpuLabel, healthCPUColor), (memLabel, healthMemColor)] {
+                t.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .bold)
+                t.textColor = c
+                addSubview(t)
+            }
+            topLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            topLabel.textColor = NSColor(white: 1, alpha: 0.55)
+            topLabel.alignment = .right
+            topLabel.lineBreakMode = .byTruncatingTail
+            addSubview(topLabel)
+        }
+        applyColors(.ok)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit { if let t = token { MacHealthMonitor.shared.remove(t) } }
+
+    override var isFlipped: Bool { false }
+
+    /// Sur la carte du canevas, les clics vont au canevas (glisser la carte).
+    override func hitTest(_ p: NSPoint) -> NSView? { style == .compact ? nil : super.hitTest(p) }
+
+    // Ne coûte rien hors écran : l'abonnement suit la fenêtre.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let t = token { MacHealthMonitor.shared.remove(t); token = nil }
+        guard window != nil else { return }
+        token = MacHealthMonitor.shared.observe { [weak self] in self?.reload() }
+        updateScale()
+        reload()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
+    }
+
+    private func updateScale() {
+        let s = window?.backingScaleFactor ?? 2
+        let all: [CALayer?] = [layer, cpuFill, cpuMask, cpuLine, memFill, memMask, memLine, threshold, head]
+        for l in all { l?.contentsScale = s }
+    }
+
+    override func layout() {
+        super.layout()
+        if style == .full {
+            let b = bounds
+            cpuLabel.frame = NSRect(x: 10, y: b.height - 20, width: 110, height: 16)
+            memLabel.frame = NSRect(x: 112, y: b.height - 20, width: 120, height: 16)
+            topLabel.frame = NSRect(x: 230, y: b.height - 20, width: max(40, b.width - 240), height: 16)
+        }
+        reload()
+    }
+
+    private var plot: CGRect {
+        let b = bounds
+        switch style {
+        case .compact: return b.insetBy(dx: 1, dy: 2)
+        case .full: return CGRect(x: 10, y: 8, width: max(1, b.width - 20), height: max(1, b.height - 34))
+        }
+    }
+
+    private func applyColors(_ lvl: HealthLevel) {
+        let c = lvl == .critical ? healthCritColor : (lvl == .warning ? healthWarnColor : healthCPUColor)
+        cpuLine.strokeColor = c.cgColor
+        cpuFill.colors = [c.withAlphaComponent(style == .full ? 0.42 : 0.38).cgColor, c.withAlphaComponent(0).cgColor]
+        memFill.colors = [healthMemColor.withAlphaComponent(0.20).cgColor, healthMemColor.withAlphaComponent(0).cgColor]
+        head.fillColor = NSColor(srgbRed: 0.07, green: 0.08, blue: 0.095, alpha: 1).cgColor
+        head.strokeColor = c.cgColor
+    }
+
+    func reload() {
+        let m = MacHealthMonitor.shared
+        let values = m.samples.values
+        let r = plot
+        let cap = MacHealthMonitor.capacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyColors(m.level)
+        for g in [cpuFill, memFill] { g.frame = bounds }
+        cpuMask.frame = bounds
+        memMask.frame = bounds
+        let cpu = values.map { $0.cpu }, mem = values.map { $0.mem }
+        cpuLine.path = HealthCurve.line(cpu, capacity: cap, in: r)
+        cpuMask.path = HealthCurve.area(cpu, capacity: cap, in: r)
+        memLine.path = HealthCurve.line(mem, capacity: cap, in: r)
+        memMask.path = HealthCurve.area(mem, capacity: cap, in: r)
+        let ty = r.minY + CGFloat(m.thresholds.systemCPU / 100) * r.height
+        let tp = CGMutablePath()
+        tp.move(to: CGPoint(x: r.minX, y: ty))
+        tp.addLine(to: CGPoint(x: r.maxX, y: ty))
+        threshold.path = tp
+        if let p = HealthCurve.points(cpu, capacity: cap, in: r).last {
+            head.path = CGPath(ellipseIn: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6), transform: nil)
+        } else {
+            head.path = nil
+        }
+        CATransaction.commit()
+
+        if style == .full {
+            if let last = values.last {
+                cpuLabel.stringValue = "CPU " + HealthFormat.percent(last.cpu)
+                memLabel.stringValue = "Mémoire " + HealthFormat.percent(last.mem)
+                topLabel.stringValue = last.top.isEmpty ? "2 dernières minutes" : "En tête : \(last.top)"
+            } else {
+                cpuLabel.stringValue = "CPU —"
+                memLabel.stringValue = "Mémoire —"
+                topLabel.stringValue = m.running ? "Premier relevé…" : "En veille"
+            }
+        }
+        toolTip = values.last.map {
+            String(format: "Processeur %.0f %% · mémoire %.0f %%", $0.cpu, $0.mem) + ($0.top.isEmpty ? "" : " · \($0.top) en tête")
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────
+//  Le panneau du tiroir : la courbe, puis les 3 apps en tête
+// ─────────────────────────────────────────────────────────
+
+final class MacHealthPanelView: NSView {
+    private let spark = MacHealthSparklineView(frame: NSRect(x: 0, y: 0, width: 400, height: 86), style: .full)
+    private var rows: [Row] = []
+    private var token: UUID?
+    private let empty = NSTextField(labelWithString: "")
+
+    private final class Row: NSView {
+        let pid: pid_t
+        let key: String
+        let name: String
+        let icon = NSImageView()
+        let title = NSTextField(labelWithString: "")
+        let cpu = NSTextField(labelWithString: "")
+        let ram = NSTextField(labelWithString: "")
+        let bar = CALayer()
+        let barFill = CALayer()
+        var buttons: [GlassButton] = []
+
+        init(_ a: HealthAppUsage, window: @escaping () -> NSWindow?) {
+            pid = a.pid
+            key = a.key
+            name = a.name
+            super.init(frame: .zero)
+            wantsLayer = true
+            layer?.cornerRadius = 9
+            layer?.backgroundColor = NSColor(white: 1, alpha: 0.03).cgColor
+            icon.image = NSRunningApplication(processIdentifier: a.pid)?.icon
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            addSubview(icon)
+            title.stringValue = a.name
+            title.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            title.textColor = .white
+            title.lineBreakMode = .byTruncatingTail
+            addSubview(title)
+            for t in [cpu, ram] {
+                t.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+                t.alignment = .right
+                addSubview(t)
+            }
+            cpu.textColor = healthCPUColor
+            ram.textColor = healthMemColor
+            bar.backgroundColor = NSColor(white: 1, alpha: 0.07).cgColor
+            bar.cornerRadius = 1.5
+            barFill.cornerRadius = 1.5
+            layer?.addSublayer(bar)
+            layer?.addSublayer(barFill)
+            let m = MacHealthMonitor.shared
+            let pid = a.pid, nm = a.name, key = a.key
+            let show = GlassButton(frame: .zero, title: "", icon: "macwindow", compact: true)
+            show.toolTip = "Afficher l'app"
+            show.onClick = { _ in m.show(pid) }
+            buttons.append(show)
+            if m.canQuit(key) {
+                let q = GlassButton(frame: .zero, title: "", icon: "xmark.circle", compact: true)
+                q.toolTip = "Quitter \(nm) (forcer seulement après confirmation)"
+                q.onClick = { _ in m.quit(pid, name: nm, from: window()) }
+                buttons.append(q)
+            }
+            let mute = GlassButton(frame: .zero, title: "", icon: "bell.slash", compact: true)
+            mute.toolTip = "Ignorer 1 h"
+            mute.onClick = { _ in m.mute(key, name: nm) }
+            buttons.append(mute)
+            for b in buttons { b.forceDark = true; addSubview(b) }
+            update(a)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        func update(_ a: HealthAppUsage) {
+            let m = MacHealthMonitor.shared
+            cpu.stringValue = HealthFormat.percent(a.cpu)
+            ram.stringValue = HealthFormat.memory(a.memory)
+            let lvl = max(m.thresholds.cpuLevel(a.cpu), m.thresholds.memLevel(a.memory, physical: m.system.memTotal))
+            let c = lvl == .critical ? healthCritColor : (lvl == .warning ? healthWarnColor : healthCPUColor)
+            cpu.textColor = m.thresholds.cpuLevel(a.cpu) > .ok ? c : healthCPUColor
+            frac = CGFloat(min(1, a.cpu / max(100, m.thresholds.appCPUCritical)))
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            barFill.backgroundColor = c.cgColor
+            CATransaction.commit()
+            needsLayout = true
+        }
+        private var frac: CGFloat = 0
+
+        override func layout() {
+            super.layout()
+            let b = bounds
+            icon.frame = NSRect(x: 8, y: (b.height - 22) / 2, width: 22, height: 22)
+            var x = b.width - 6
+            for btn in buttons.reversed() {
+                x -= 30
+                btn.frame = NSRect(x: x, y: (b.height - 24) / 2, width: 30, height: 24)
+                x -= 4
+            }
+            ram.frame = NSRect(x: x - 64, y: (b.height - 16) / 2, width: 60, height: 16)
+            cpu.frame = NSRect(x: ram.frame.minX - 58, y: (b.height - 16) / 2, width: 54, height: 16)
+            let tw = max(40, cpu.frame.minX - 38 - 6)
+            title.frame = NSRect(x: 38, y: b.height / 2 - 4, width: tw, height: 16)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            bar.frame = CGRect(x: 38, y: b.height / 2 - 9, width: tw, height: 3)
+            barFill.frame = CGRect(x: 38, y: b.height / 2 - 9, width: max(2, tw * frac), height: 3)
+            CATransaction.commit()
+        }
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        addSubview(spark)
+        empty.font = NSFont.systemFont(ofSize: 12)
+        empty.textColor = NSColor(white: 1, alpha: 0.5)
+        addSubview(empty)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit { if let t = token { MacHealthMonitor.shared.remove(t) } }
+
+    override var isFlipped: Bool { false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let t = token { MacHealthMonitor.shared.remove(t); token = nil }
+        guard window != nil else { return }
+        token = MacHealthMonitor.shared.observe { [weak self] in self?.reload() }
+        reload()
+    }
+
+    private func reload() {
+        let m = MacHealthMonitor.shared
+        let top = Array(m.apps.filter { !$0.isSelf }.prefix(3))
+        if top.map({ $0.pid }) != rows.map({ $0.pid }) {
+            rows.forEach { $0.removeFromSuperview() }
+            rows = top.map { Row($0, window: { [weak self] in self?.window }) }
+            rows.forEach { addSubview($0) }
+            needsLayout = true
+        } else {
+            for (r, a) in zip(rows, top) { r.update(a) }
+        }
+        empty.isHidden = !rows.isEmpty
+        empty.stringValue = m.running ? "Relevé des apps ouvertes…"
+            : "Santé du Mac est en veille : activez sa carte pour suivre les apps."
+    }
+
+    override func layout() {
+        super.layout()
+        let b = bounds
+        spark.frame = NSRect(x: 0, y: b.height - 86, width: b.width, height: 86)
+        let rowH: CGFloat = 32
+        for (i, r) in rows.enumerated() {
+            r.frame = NSRect(x: 0, y: b.height - 86 - 8 - CGFloat(i + 1) * rowH - CGFloat(i) * 4, width: b.width, height: rowH)
+        }
+        empty.frame = NSRect(x: 8, y: b.height - 86 - 30, width: b.width - 16, height: 18)
+    }
+}
+EOF_BUDMACHEALTHVIEW_SWIFT
 
 cat << 'EOF_BUDMAIL_SWIFT' > "$SRC_DIR/BudMail.swift"
 import Cocoa
@@ -53258,6 +54557,12 @@ struct WorkspaceEvent {
         case quarantine(MailMessage)
         case openFolder(URL)
         case review(String)          // un agent attend une validation
+        // Santé du Mac
+        case showApp(pid_t)
+        case quitApp(pid_t, String)
+        case forceQuitApp(pid_t, String)
+        case muteApp(String, String)     // clé de l'app, nom
+        case allowApp(String, String)
     }
     let id = UUID()
     let date: Date
@@ -53317,6 +54622,19 @@ final class BudWorkspace {
         MailIdle.shared.onNewMail = { MailSync.shared.syncNew() }
         MailIdle.shared.onChange = { MailSync.shared.sync(force: true) }
         applyMailBackground()
+        MacHealthMonitor.shared.setActive(isEnabled(machealthNode))
+        MacHealthMonitor.shared.observe { [weak self] in self?.healthTicked() }
+    }
+
+    /// La surveillance tourne toutes les 2 s : la carte se redessine (sa
+    /// ligne, son point) sans reconstruire le tiroir à chaque relevé.
+    private var lastHealth: (HealthLevel, Int) = (.ok, 0)
+    var onHealthTick: (() -> Void)?
+    private func healthTicked() {
+        let m = MacHealthMonitor.shared
+        let now = (m.level, m.alerts.count)
+        onHealthTick?()
+        if now != lastHealth { lastHealth = now; notify() }
     }
 
     // ═════════ Cartes ═════════
@@ -53351,6 +54669,7 @@ final class BudWorkspace {
                                                     : "Aucun compte Gmail relié"
             }
         }
+        if id == machealthNode { return MacHealthMonitor.shared.line }
         let st = BudAgentManager.shared.state(id)
         if !st.line.isEmpty { return st.line }
         return BudAgentManager.shared.agent(id)?.summary ?? ""
@@ -53365,6 +54684,13 @@ final class BudWorkspace {
             if case .failed = MailIdle.shared.state { failed = true }
             let danger = sync.cached.messages.contains { $0.unread && $0.threat.level != .clean }
             return WorkspaceStatus(enabled: on, running: running, needsAction: danger, alert: failed)
+        }
+        if id == machealthNode {
+            // Ambre : une app gourmande ; rouge : critique.
+            let m = MacHealthMonitor.shared
+            let running = BudAgentManager.shared.state(id).status == .running
+            return WorkspaceStatus(enabled: on, running: running, needsAction: m.level == .warning,
+                                   alert: m.level == .critical)
         }
         let st = BudAgentManager.shared.state(id).status
         let alert = st == .failure || (id == "security" && st == .warning)
@@ -53405,6 +54731,9 @@ final class BudWorkspace {
     private func sideEffects(_ id: String, _ on: Bool) {
         if id == workspaceMailNode {
             applyMailBackground()
+        } else if id == machealthNode {
+            MacHealthMonitor.shared.setActive(on)
+            if !on { BudAgentManager.shared.cancel(id) }
         } else if !on {
             BudAgentManager.shared.cancel(id)
         }
@@ -53543,6 +54872,21 @@ final class BudWorkspace {
         }
     }
 
+    /// Un événement venu d'ailleurs que d'un agent (la surveillance),
+    /// affiché tout de suite.
+    func record(_ node: String, _ level: WorkspaceEvent.Level, _ title: String, _ detail: String,
+                _ actions: [WorkspaceEvent.Action] = []) {
+        log(node, level, title, detail, actions)
+        notify()
+    }
+
+    /// Une carte a produit une sortie hors exécution (une alerte de la
+    /// surveillance) : elle part dans ses câbles.
+    func emit(from id: String) {
+        guard isEnabled(id) else { return }
+        propagate(from: id)
+    }
+
     func log(_ node: String, _ level: WorkspaceEvent.Level, _ title: String, _ detail: String,
              _ actions: [WorkspaceEvent.Action] = []) {
         events.insert(WorkspaceEvent(date: Date(), node: node, level: level, title: title, detail: detail,
@@ -53581,6 +54925,16 @@ final class BudWorkspace {
                 }
             }
             if let w = window { alert.beginSheetModal(for: w, completionHandler: go) } else { go(alert.runModal()) }
+        case .showApp(let pid):
+            MacHealthMonitor.shared.show(pid)
+        case .quitApp(let pid, let name):
+            MacHealthMonitor.shared.quit(pid, name: name, from: window)
+        case .forceQuitApp(let pid, let name):
+            MacHealthMonitor.shared.forceQuit(pid, name: name, from: window)
+        case .muteApp(let key, let name):
+            MacHealthMonitor.shared.mute(key, name: name)
+        case .allowApp(let key, let name):
+            MacHealthMonitor.shared.allow(key, name: name)
         }
     }
 }
@@ -53646,6 +55000,9 @@ final class WorkspaceCanvasView: NSView {
 
     private let ws = BudWorkspace.shared
     private let card = WorkspaceLayout.cardSize
+    /// La sparkline compacte de « Santé du Mac », posée sur sa carte.
+    private let healthSpark = MacHealthSparklineView(frame: NSRect(x: 0, y: 0, width: 72, height: 18), style: .compact)
+    private var healthToken: UUID?
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { false }
@@ -53655,11 +55012,18 @@ final class WorkspaceCanvasView: NSView {
         wantsLayer = true
         tokens.append(ws.observe { [weak self] in self?.needsDisplay = true; self?.updateClock() })
         tokens.append(ws.observePulses { [weak self] l in self?.pulse(l) })
+        addSubview(healthSpark)
+        // La ligne de la carte (CPU, mémoire, app en tête) suit les relevés.
+        healthToken = MacHealthMonitor.shared.observe { [weak self] in
+            guard let s = self, s.window?.isVisible == true else { return }
+            s.needsDisplay = true
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
 
     deinit {
         tokens.forEach { BudWorkspace.shared.remove($0) }
+        if let t = healthToken { MacHealthMonitor.shared.remove(t) }
         timer?.invalidate()
     }
 
@@ -53808,6 +55172,21 @@ final class WorkspaceCanvasView: NSView {
         }
         for id in ids { drawCard(id) }
         ctx.restoreGState()
+        placeHealthSpark(ids)
+    }
+
+    /// La sparkline suit la carte : même zoom, même décalage.
+    private func placeHealthSpark(_ ids: [String]) {
+        guard ids.contains(machealthNode), ws.isEnabled(machealthNode) else { healthSpark.isHidden = true; return }
+        let r = healthSparkRect(machealthNode)
+        let f = NSRect(x: r.minX * zoom + pan.x, y: r.minY * zoom + pan.y, width: r.width * zoom, height: r.height * zoom)
+        healthSpark.isHidden = !bounds.intersects(f)
+        if healthSpark.frame != f { healthSpark.frame = f }
+    }
+
+    private func healthSparkRect(_ id: String) -> CGRect {
+        let r = rect(id)
+        return CGRect(x: r.maxX - 14 - 74, y: r.minY + 37, width: 74, height: 18)
     }
 
     private func drawGrid() {
@@ -53917,7 +55296,8 @@ final class WorkspaceCanvasView: NSView {
         NSAttributedString(string: ws.line(id), attributes: [
             .font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor(white: 1, alpha: 0.55 * a),
             .paragraphStyle: p])
-            .draw(with: NSRect(x: r.minX + 14, y: r.minY + 40, width: r.width - 28, height: 15),
+            .draw(with: NSRect(x: r.minX + 14, y: r.minY + 40,
+                               width: r.width - 28 - (id == machealthNode && on ? 82 : 0), height: 15),
                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
 
         // Interrupteur Actif / Veille.
@@ -54374,8 +55754,8 @@ enum WorkspaceProfile: String, CaseIterable {
     /// Les cartes actives ; toutes les autres passent en veille.
     var active: Set<String> {
         switch self {
-        case .work: return [workspaceMailNode, "security", "files"]
-        case .home: return ["weatherhome", workspaceMailNode]
+        case .work: return [workspaceMailNode, "security", "files", "machealth"]
+        case .home: return ["weatherhome", workspaceMailNode, "machealth"]
         case .eco: return ["security"]
         }
     }
@@ -54900,6 +56280,9 @@ final class WorkspaceDrawer: NSView {
     private let scroll = NSScrollView()
     private let list = FlippedView()
     private let ws = BudWorkspace.shared
+    /// Santé du Mac sélectionnée : la courbe et les 3 apps en tête, à gauche.
+    private let health = MacHealthPanelView(frame: NSRect(x: 0, y: 0, width: 470, height: 198))
+    private var showsHealth: Bool { open && filter == machealthNode }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -54924,6 +56307,8 @@ final class WorkspaceDrawer: NSView {
         scroll.scrollerStyle = .overlay
         scroll.documentView = list
         addSubview(scroll)
+        health.isHidden = true
+        addSubview(health)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -54946,7 +56331,11 @@ final class WorkspaceDrawer: NSView {
             x += c.frame.width + 6
         }
         scroll.isHidden = !open
-        scroll.frame = NSRect(x: 12, y: 8, width: b.width - 24, height: max(0, b.height - 52))
+        let side: CGFloat = showsHealth ? min(480, b.width * 0.42) : 0
+        if showsHealth && health.superview == nil { addSubview(health) }
+        health.isHidden = !showsHealth
+        health.frame = NSRect(x: 14, y: 8, width: max(0, side - 14), height: max(0, b.height - 52))
+        scroll.frame = NSRect(x: 12 + side, y: 8, width: b.width - 24 - side, height: max(0, b.height - 52))
         layoutRows()
     }
 
@@ -55033,6 +56422,11 @@ final class WorkspaceDrawer: NSView {
                 case .quarantine: label = "Indésirables"; icon = "xmark.bin"
                 case .openFolder: label = "Ouvrir le dossier"; icon = "folder"
                 case .review: label = "Valider…"; icon = "hand.raised.fill"
+                case .showApp: label = "Afficher l'app"; icon = "macwindow"
+                case .quitApp: label = "Quitter"; icon = "xmark.circle"
+                case .forceQuitApp: label = "Forcer à quitter…"; icon = "exclamationmark.octagon"
+                case .muteApp: label = "Ignorer 1 h"; icon = "bell.slash"
+                case .allowApp: label = "Toujours autoriser"; icon = "checkmark.shield"
                 }
                 let b = GlassButton(frame: NSRect(x: 0, y: 4, width: 100, height: 26), title: label, icon: icon, compact: true)
                 b.forceDark = true

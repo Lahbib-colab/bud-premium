@@ -464,6 +464,7 @@ enum BudAgentCatalog {
         m.register(SecurityAgent(mail: mail))
         m.register(WeatherHomeAgent(city: city, openHome: openHome))
         m.register(FileToolkitAgent.shared)
+        m.register(MacHealthAgent())
         // Prochains agents : m.register(MonNouvelAgent())
     }
 }

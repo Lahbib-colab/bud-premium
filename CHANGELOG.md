@@ -2,6 +2,33 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.50 — Santé du Mac : les apps trop gourmandes, en direct
+
+Un nouvel agent, **Santé du Mac**, dans le Flux et sur le canevas du Workspace.
+
+**Le relevé**
+- Toutes les 2 s, le temps processeur et l'empreinte mémoire (`ri_phys_footprint`, le chiffre « Mémoire » du Moniteur d'activité) de chaque processus, par `proc_pid_rusage(RUSAGE_INFO_V4)`. Les processus auxiliaires (Chrome Helper, WebContent…) sont rattachés à leur app par la filiation `proc_pidinfo` : une app = la somme de son arbre. Le processeur se compte comme dans le Moniteur d'activité (100 % = un cœur).
+- Le Mac entier : charge processeur par les compteurs du noyau, mémoire occupée, espace libre du disque de démarrage (seuil repris des réglages, vérifié chaque minute).
+- **Une alerte n'est confirmée qu'après 15 s d'affilée** au-dessus du seuil (processeur : 80 % gourmand, 180 % critique ; mémoire : 15 % de la RAM et au moins 2 Go, 30 % critique). Un seul relevé en dessous remet le compteur à zéro : un pic de compilation ou d'export ne déclenche rien.
+- **En veille, rien ne tourne** : carte Santé du Mac sur Veille, ou profil Éco / Silence — aucun minuteur, aucun relevé. Elle fait partie des profils Travail et Maison.
+
+**La courbe temps réel** (Core Animation)
+- 60 relevés (2 min) dans un tampon circulaire ; courbe lissée (Catmull-Rom bornée, jamais de dépassement sur un pic), remplissage en dégradé, **seuil en pointillés**. Trois chemins remplacés par relevé, sans redessin de la vue ; abonnement seulement tant que la courbe est à l'écran.
+- **Compacte** sur la carte du canevas ; **complète** dans le tiroir quand on sélectionne la carte : processeur et mémoire, app en tête, puis les **3 apps les plus gourmandes** avec icône, nom, CPU, RAM, jauge et boutons.
+- La courbe vire à l'ambre sur une alerte, au rouge sur une alerte critique.
+
+**Les actions, en un clic** (tiroir, panneau, inspecteur du Flux)
+- **Afficher l'app** (la met au premier plan), **Quitter** (poliment : l'app peut demander d'enregistrer), **Ignorer 1 h**, **Toujours autoriser**.
+- **Forcer à quitter** n'arrive jamais sans confirmation ; elle est proposée d'office si l'app ne s'est pas fermée en 4 s (« Afficher l'app » y est aussi, pour vérifier d'abord). Finder, Dock, Centre de contrôle et BUD lui-même ne sont jamais proposés.
+- Les exclusions sont enregistrées dans `machealth.json` (dossier de BUD, sur ce Mac) ; une sourdine expire seule au bout d'une heure. **Effacer les exclusions** dans l'inspecteur du Flux.
+
+**Réactions**
+- Point de la carte **ambre** (app gourmande) ou **rouge** (critique) ; BUD passe en **alerte** tant qu'une alerte tient, et se calme quand elle retombe.
+- **La sortie se câble** : une alerte part dans les câbles de la carte — Santé du Mac → Nettoyage & Rangement lance l'analyse du nettoyage sur une alerte disque, par exemple. Une fois par alerte et par 10 minutes au plus.
+- Le chat (« processeur », « mémoire », « RAM »…) ajoute processeur, mémoire, les 3 apps en tête et les alertes en cours.
+
+**Vérifié en CI** : tampon de 60, fenêtre de 15 s (creux, double suivi), sourdine et expiration, enregistrement, seuils, conversion des ticks Apple Silicon / Intel, courbe bornée au cadre.
+
 ## 26.49 — Le plein écran, c'est le canevas seul
 
 - Le **BUD Workspace** plein écran ne montre plus la boîte mail : plus de bascule Flux / Courrier, plus de panneau Courrier prêté. La fenêtre est réservée au canevas façon n8n (cartes, câbles, profils, tiroir des événements, BUD).

@@ -406,6 +406,9 @@ final class WorkspaceDrawer: NSView {
     private let scroll = NSScrollView()
     private let list = FlippedView()
     private let ws = BudWorkspace.shared
+    /// Santé du Mac sélectionnée : la courbe et les 3 apps en tête, à gauche.
+    private let health = MacHealthPanelView(frame: NSRect(x: 0, y: 0, width: 470, height: 198))
+    private var showsHealth: Bool { open && filter == machealthNode }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -430,6 +433,8 @@ final class WorkspaceDrawer: NSView {
         scroll.scrollerStyle = .overlay
         scroll.documentView = list
         addSubview(scroll)
+        health.isHidden = true
+        addSubview(health)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -452,7 +457,11 @@ final class WorkspaceDrawer: NSView {
             x += c.frame.width + 6
         }
         scroll.isHidden = !open
-        scroll.frame = NSRect(x: 12, y: 8, width: b.width - 24, height: max(0, b.height - 52))
+        let side: CGFloat = showsHealth ? min(480, b.width * 0.42) : 0
+        if showsHealth && health.superview == nil { addSubview(health) }
+        health.isHidden = !showsHealth
+        health.frame = NSRect(x: 14, y: 8, width: max(0, side - 14), height: max(0, b.height - 52))
+        scroll.frame = NSRect(x: 12 + side, y: 8, width: b.width - 24 - side, height: max(0, b.height - 52))
         layoutRows()
     }
 
@@ -539,6 +548,11 @@ final class WorkspaceDrawer: NSView {
                 case .quarantine: label = "Indésirables"; icon = "xmark.bin"
                 case .openFolder: label = "Ouvrir le dossier"; icon = "folder"
                 case .review: label = "Valider…"; icon = "hand.raised.fill"
+                case .showApp: label = "Afficher l'app"; icon = "macwindow"
+                case .quitApp: label = "Quitter"; icon = "xmark.circle"
+                case .forceQuitApp: label = "Forcer à quitter…"; icon = "exclamationmark.octagon"
+                case .muteApp: label = "Ignorer 1 h"; icon = "bell.slash"
+                case .allowApp: label = "Toujours autoriser"; icon = "checkmark.shield"
                 }
                 let b = GlassButton(frame: NSRect(x: 0, y: 4, width: 100, height: 26), title: label, icon: icon, compact: true)
                 b.forceDark = true

@@ -212,8 +212,8 @@ enum WorkspaceProfile: String, CaseIterable {
     /// Les cartes actives ; toutes les autres passent en veille.
     var active: Set<String> {
         switch self {
-        case .work: return [workspaceMailNode, "security", "files"]
-        case .home: return ["weatherhome", workspaceMailNode]
+        case .work: return [workspaceMailNode, "security", "files", "machealth"]
+        case .home: return ["weatherhome", workspaceMailNode, "machealth"]
         case .eco: return ["security"]
         }
     }

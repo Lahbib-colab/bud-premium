@@ -57,6 +57,9 @@ final class WorkspaceCanvasView: NSView {
 
     private let ws = BudWorkspace.shared
     private let card = WorkspaceLayout.cardSize
+    /// La sparkline compacte de « Santé du Mac », posée sur sa carte.
+    private let healthSpark = MacHealthSparklineView(frame: NSRect(x: 0, y: 0, width: 72, height: 18), style: .compact)
+    private var healthToken: UUID?
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { false }
@@ -66,11 +69,18 @@ final class WorkspaceCanvasView: NSView {
         wantsLayer = true
         tokens.append(ws.observe { [weak self] in self?.needsDisplay = true; self?.updateClock() })
         tokens.append(ws.observePulses { [weak self] l in self?.pulse(l) })
+        addSubview(healthSpark)
+        // La ligne de la carte (CPU, mémoire, app en tête) suit les relevés.
+        healthToken = MacHealthMonitor.shared.observe { [weak self] in
+            guard let s = self, s.window?.isVisible == true else { return }
+            s.needsDisplay = true
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
 
     deinit {
         tokens.forEach { BudWorkspace.shared.remove($0) }
+        if let t = healthToken { MacHealthMonitor.shared.remove(t) }
         timer?.invalidate()
     }
 
@@ -219,6 +229,21 @@ final class WorkspaceCanvasView: NSView {
         }
         for id in ids { drawCard(id) }
         ctx.restoreGState()
+        placeHealthSpark(ids)
+    }
+
+    /// La sparkline suit la carte : même zoom, même décalage.
+    private func placeHealthSpark(_ ids: [String]) {
+        guard ids.contains(machealthNode), ws.isEnabled(machealthNode) else { healthSpark.isHidden = true; return }
+        let r = healthSparkRect(machealthNode)
+        let f = NSRect(x: r.minX * zoom + pan.x, y: r.minY * zoom + pan.y, width: r.width * zoom, height: r.height * zoom)
+        healthSpark.isHidden = !bounds.intersects(f)
+        if healthSpark.frame != f { healthSpark.frame = f }
+    }
+
+    private func healthSparkRect(_ id: String) -> CGRect {
+        let r = rect(id)
+        return CGRect(x: r.maxX - 14 - 74, y: r.minY + 37, width: 74, height: 18)
     }
 
     private func drawGrid() {
@@ -328,7 +353,8 @@ final class WorkspaceCanvasView: NSView {
         NSAttributedString(string: ws.line(id), attributes: [
             .font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor(white: 1, alpha: 0.55 * a),
             .paragraphStyle: p])
-            .draw(with: NSRect(x: r.minX + 14, y: r.minY + 40, width: r.width - 28, height: 15),
+            .draw(with: NSRect(x: r.minX + 14, y: r.minY + 40,
+                               width: r.width - 28 - (id == machealthNode && on ? 82 : 0), height: 15),
                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
 
         // Interrupteur Actif / Veille.

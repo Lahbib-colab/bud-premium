@@ -31,6 +31,12 @@ struct WorkspaceEvent {
         case quarantine(MailMessage)
         case openFolder(URL)
         case review(String)          // un agent attend une validation
+        // Santé du Mac
+        case showApp(pid_t)
+        case quitApp(pid_t, String)
+        case forceQuitApp(pid_t, String)
+        case muteApp(String, String)     // clé de l'app, nom
+        case allowApp(String, String)
     }
     let id = UUID()
     let date: Date
@@ -90,6 +96,19 @@ final class BudWorkspace {
         MailIdle.shared.onNewMail = { MailSync.shared.syncNew() }
         MailIdle.shared.onChange = { MailSync.shared.sync(force: true) }
         applyMailBackground()
+        MacHealthMonitor.shared.setActive(isEnabled(machealthNode))
+        MacHealthMonitor.shared.observe { [weak self] in self?.healthTicked() }
+    }
+
+    /// La surveillance tourne toutes les 2 s : la carte se redessine (sa
+    /// ligne, son point) sans reconstruire le tiroir à chaque relevé.
+    private var lastHealth: (HealthLevel, Int) = (.ok, 0)
+    var onHealthTick: (() -> Void)?
+    private func healthTicked() {
+        let m = MacHealthMonitor.shared
+        let now = (m.level, m.alerts.count)
+        onHealthTick?()
+        if now != lastHealth { lastHealth = now; notify() }
     }
 
     // ═════════ Cartes ═════════
@@ -124,6 +143,7 @@ final class BudWorkspace {
                                                     : "Aucun compte Gmail relié"
             }
         }
+        if id == machealthNode { return MacHealthMonitor.shared.line }
         let st = BudAgentManager.shared.state(id)
         if !st.line.isEmpty { return st.line }
         return BudAgentManager.shared.agent(id)?.summary ?? ""
@@ -138,6 +158,13 @@ final class BudWorkspace {
             if case .failed = MailIdle.shared.state { failed = true }
             let danger = sync.cached.messages.contains { $0.unread && $0.threat.level != .clean }
             return WorkspaceStatus(enabled: on, running: running, needsAction: danger, alert: failed)
+        }
+        if id == machealthNode {
+            // Ambre : une app gourmande ; rouge : critique.
+            let m = MacHealthMonitor.shared
+            let running = BudAgentManager.shared.state(id).status == .running
+            return WorkspaceStatus(enabled: on, running: running, needsAction: m.level == .warning,
+                                   alert: m.level == .critical)
         }
         let st = BudAgentManager.shared.state(id).status
         let alert = st == .failure || (id == "security" && st == .warning)
@@ -178,6 +205,9 @@ final class BudWorkspace {
     private func sideEffects(_ id: String, _ on: Bool) {
         if id == workspaceMailNode {
             applyMailBackground()
+        } else if id == machealthNode {
+            MacHealthMonitor.shared.setActive(on)
+            if !on { BudAgentManager.shared.cancel(id) }
         } else if !on {
             BudAgentManager.shared.cancel(id)
         }
@@ -316,6 +346,21 @@ final class BudWorkspace {
         }
     }
 
+    /// Un événement venu d'ailleurs que d'un agent (la surveillance),
+    /// affiché tout de suite.
+    func record(_ node: String, _ level: WorkspaceEvent.Level, _ title: String, _ detail: String,
+                _ actions: [WorkspaceEvent.Action] = []) {
+        log(node, level, title, detail, actions)
+        notify()
+    }
+
+    /// Une carte a produit une sortie hors exécution (une alerte de la
+    /// surveillance) : elle part dans ses câbles.
+    func emit(from id: String) {
+        guard isEnabled(id) else { return }
+        propagate(from: id)
+    }
+
     func log(_ node: String, _ level: WorkspaceEvent.Level, _ title: String, _ detail: String,
              _ actions: [WorkspaceEvent.Action] = []) {
         events.insert(WorkspaceEvent(date: Date(), node: node, level: level, title: title, detail: detail,
@@ -354,6 +399,16 @@ final class BudWorkspace {
                 }
             }
             if let w = window { alert.beginSheetModal(for: w, completionHandler: go) } else { go(alert.runModal()) }
+        case .showApp(let pid):
+            MacHealthMonitor.shared.show(pid)
+        case .quitApp(let pid, let name):
+            MacHealthMonitor.shared.quit(pid, name: name, from: window)
+        case .forceQuitApp(let pid, let name):
+            MacHealthMonitor.shared.forceQuit(pid, name: name, from: window)
+        case .muteApp(let key, let name):
+            MacHealthMonitor.shared.mute(key, name: name)
+        case .allowApp(let key, let name):
+            MacHealthMonitor.shared.allow(key, name: name)
         }
     }
 }
