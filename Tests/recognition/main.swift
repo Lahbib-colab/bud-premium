@@ -44,7 +44,7 @@ check(AudDResponse.parse(json(#"{"status":"success","result":[]}"#)) == .noMatch
 // ── Erreurs ──
 check(AudDResponse.parse(json(#"{"status":"error","error":{"error_code":900,"error_message":"Recognition failed: authorization failed"}}"#))
       == .apiError(code: 900, message: "Recognition failed: authorization failed"), "erreur 900 lue (forme imbriquée)")
-check(AudDResponse.parse(json(#"{"status":"error","error_code":"#901","error_message":"limit reached"}"#))
+check(AudDResponse.parse(json(##"{"status":"error","error_code":"#901","error_message":"limit reached"}"##))
       == .apiError(code: 901, message: "limit reached"), "erreur 901 lue (forme à plat, code « #901 »)")
 if case .apiError(let c, _) = AudDResponse.parse(json("<html>502</html>")) {
     check(c == -1, "réponse non JSON : erreur explicite")
