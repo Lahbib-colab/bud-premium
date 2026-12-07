@@ -2,6 +2,33 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.46 — BUD danse au rythme, et selon le genre
+
+**Neuf façons de danser**, choisies d'après le genre du morceau dans Musique :
+
+| Style | Genres (exemples) | La danse | Visage |
+|---|---|---|---|
+| Pop | pop, variété, K-pop | pas chassé gauche-droite, petit plié sur chaque temps | enthousiaste |
+| Électro | dance, house, techno, électronique | il saute sur place, retombe écrasé sur le temps, quart de tour tous les deux temps | lunettes noires |
+| Hip-hop | rap, trap, hip-hop | hochement de tête sur le temps, déhanché lent sur quatre | taquin |
+| Rock | rock, métal, punk, alternatif | il secoue la tête, sec, d'un côté à l'autre à chaque temps | déterminé |
+| Latino | latino, reggaeton, salsa, afrobeats | les hanches : glissé d'un côté à l'autre, le haut en contrepoint, plié sur le contretemps | rire |
+| Reggae | reggae, dancehall, dub | le skank : il plie sur le contretemps, nonchalant | yeux fermés |
+| Jazz & soul | jazz, soul, R&B, blues, funk | balancement souple sur quatre temps, claquement sur le 2 et le 4 | clin d'œil |
+| Classique | classique, opéra, bande originale | il flotte, yeux fermés, comme un chef qui écoute | yeux fermés |
+| Chill | ambient, lo-fi, trip-hop, folk | il se berce | yeux fermés |
+
+Chaque style a aussi sa couleur de halo, qui bat sur les temps.
+
+**Au tempo du morceau.** Le tempo vient de la balise BPM du morceau quand elle existe (ramenée au besoin à la moitié ou au double, dans la plage du style), sinon du tempo typique du genre. Les temps sont calés sur la position de lecture : le premier temps tombe au début du morceau, et BUD se recale si l'écart dépasse 80 ms. Les barres de l'égaliseur, dans l'aile du notch, battent au même tempo.
+
+**Ce que BUD ne fait pas : écouter le son.** Une vraie détection des temps demanderait de capter l'audio du Mac (autorisation d'enregistrement, macOS 13 au moins). Un morceau sans balise BPM — c'est le cas de la plupart des titres d'Apple Music — se danse donc au tempo typique de son genre, pas au sien, et un morceau dont le premier temps ne tombe pas à 0:00 peut être légèrement décalé.
+
+- Musique : BUD lit maintenant le **genre** et la **balise BPM** du morceau (AppleScript), et le genre de la notification que Musique diffuse à chaque morceau.
+- Toute la danse est jouée par Core Animation : chaque mouvement (balancement, rebond, glissé, écrasement, halo) boucle sur son propre cycle, et tous partent du même premier temps.
+- « Réduire les animations » : pas de danse, seulement le visage et la couleur du style.
+- La CI vérifie 34 genres réels, le repli des tempos, et que chaque chorégraphie boucle sans à-coup.
+
 ## 26.45 — Un avatar vivant : BUD en Core Animation
 
 BUD garde son corps 3D (les 30 expressions), mais tout ce qui le fait vivre est refait en **Core Animation** (`BudAvatarModel.swift`, `BudAvatarView.swift`) : un arbre de calques où chaque mouvement a le sien — saut, inclinaison, ressort, respiration — pour que les animations se composent au lieu de s'écraser. Ce qui boucle est joué par le serveur de rendu : le processus de BUD ne redessine rien à chaque image.

@@ -49,6 +49,60 @@ do {
     check(m.nextExpiry(now: t0) != nil, "l'échéance est connue")
 }
 
+func loadImageForDance(_ name: String) -> CGImage? {
+    let u = dir.appendingPathComponent("budx-\(name).png")
+    guard let src = CGImageSourceCreateWithURL(u as CFURL, nil) else { return nil }
+    return CGImageSourceCreateImageAtIndex(src, 0, nil)
+}
+
+// ── La danse ──
+do {
+    let cases: [(String, BudDanceStyle)] = [
+        ("Pop", .pop), ("Variété française", .pop), ("K-Pop", .pop), ("", .pop),
+        ("Dance", .electro), ("Électronique", .electro), ("House", .electro), ("Dubstep", .electro),
+        ("Hip-Hop/Rap", .hiphop), ("Rap français", .hiphop), ("Trap", .hiphop),
+        ("Rock", .rock), ("Hard Rock", .rock), ("Metal", .rock), ("Alternative", .rock),
+        ("Latino", .latin), ("Reggaeton", .latin), ("Salsa y Tropical", .latin), ("Afrobeats", .latin),
+        ("Reggae", .reggae), ("Dancehall", .reggae), ("Dub", .reggae),
+        ("Jazz", .jazz), ("R&B/Soul", .jazz), ("Blues", .jazz), ("Funk", .jazz),
+        ("Classique", .classical), ("Classical", .classical), ("Bande originale", .classical), ("Opéra", .classical),
+        ("Ambient", .chill), ("Lo-Fi", .chill), ("Trip-Hop", .chill), ("Folk", .chill),
+    ]
+    var wrong: [String] = []
+    for (g, want) in cases where BudDanceStyle.from(genre: g) != want {
+        wrong.append("\(g) → \(BudDanceStyle.from(genre: g).rawValue) (attendu \(want.rawValue))")
+    }
+    check(wrong.isEmpty, "genres → styles de danse (\(cases.count) genres)\(wrong.isEmpty ? "" : " : " + wrong.joined(separator: " ; "))")
+
+    check(BudTempo.resolve(tag: 0, style: .hiphop).bpm == BudDanceStyle.hiphop.typicalBPM, "sans balise : le tempo du genre")
+    check(BudTempo.resolve(tag: 174, style: .hiphop).bpm == 87, "174 en hip-hop se danse à 87")
+    check(BudTempo.resolve(tag: 150, style: .reggae).bpm == 75, "150 en reggae se danse à 75")
+    check(BudTempo.resolve(tag: 64, style: .electro).bpm == 128, "64 en électro se danse à 128")
+    check(BudTempo.resolve(tag: 128, style: .electro).fromTag, "la balise est reconnue comme telle")
+
+    var bad: [String] = []
+    for st in BudDanceStyle.allCases {
+        if loadImageForDance(st.pose) == nil { bad.append("\(st.rawValue) : pose \(st.pose) absente") }
+        for c in st.moves {
+            if c.values.count < 2 { bad.append("\(st.rawValue) : canal vide") }
+            if abs((c.values.first ?? 0) - (c.values.last ?? 0)) > 0.0001 { bad.append("\(st.rawValue) : la boucle saute") }
+            if c.beats < 1 { bad.append("\(st.rawValue) : cycle nul") }
+            let maxAmp: CGFloat
+            switch c.kind {
+            case .sway: maxAmp = 0.15
+            case .bob, .slide: maxAmp = 0.09
+            case .squash: maxAmp = 1.1
+            case .halo: maxAmp = 1.0
+            }
+            if c.values.contains(where: { abs($0) > maxAmp }) { bad.append("\(st.rawValue) : amplitude excessive") }
+            if c.kind == .squash && c.values.contains(where: { $0 < 0.85 }) { bad.append("\(st.rawValue) : écrasement excessif") }
+        }
+        let d = st.moves.map { $0.duration(bpm: st.typicalBPM) }
+        if d.contains(where: { $0 <= 0 }) { bad.append("\(st.rawValue) : durée nulle") }
+    }
+    check(bad.isEmpty, "chorégraphies : boucles sans saut, amplitudes mesurées, poses présentes\(bad.isEmpty ? "" : " : " + bad.joined(separator: " ; "))")
+}
+
 // ── Les poses ──
 func loadImage(_ name: String) -> CGImage? {
     let u = dir.appendingPathComponent("budx-\(name).png")

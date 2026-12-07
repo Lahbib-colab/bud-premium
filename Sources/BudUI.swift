@@ -1155,11 +1155,25 @@ final class NotchChrome: NSView {
             eqClock += 1.0 / 30.0
             let f: [CGFloat] = [5.3, 7.1, 4.3, 8.7]
             let ph: [CGFloat] = [0, 1.7, 0.9, 2.4]
-            for i in eqLevels.indices {
-                var v = 0.5 + 0.34 * sin(eqClock * f[i] + ph[i])
-                        + 0.16 * sin(eqClock * f[(i + 2) % 4] * 0.37)
-                v += CGFloat.random(in: -0.06...0.06)
-                eqLevels[i] = max(0.12, min(1, eqLevels[i] * 0.45 + v * 0.55))
+            let ctl = BudAvatarController.shared
+            if let d = ctl.dance, !ctl.reduceMotion {
+                // Au tempo de la danse : chaque temps relance les barres,
+                // qui retombent avant le suivant.
+                let beat = (CACurrentMediaTime() - d.anchor) * d.bpm / 60
+                let frac = CGFloat(beat - floor(beat))
+                let env = exp(-frac * 3.2)
+                let weight: [CGFloat] = [0.95, 0.62, 1.0, 0.74]
+                for i in eqLevels.indices {
+                    let v = 0.16 + 0.74 * env * weight[i] + 0.10 * sin(eqClock * f[i] + ph[i])
+                    eqLevels[i] = max(0.12, min(1, eqLevels[i] * 0.3 + v * 0.7))
+                }
+            } else {
+                for i in eqLevels.indices {
+                    var v = 0.5 + 0.34 * sin(eqClock * f[i] + ph[i])
+                            + 0.16 * sin(eqClock * f[(i + 2) % 4] * 0.37)
+                    v += CGFloat.random(in: -0.06...0.06)
+                    eqLevels[i] = max(0.12, min(1, eqLevels[i] * 0.45 + v * 0.55))
+                }
             }
             marquee += 0.9
         }

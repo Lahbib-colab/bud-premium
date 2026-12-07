@@ -292,3 +292,236 @@ enum BudAvatarEyes {
         return p
     }
 }
+
+// ═══════════════════════════════════════════════════════════
+//  La danse
+//
+//  BUD danse selon le genre du morceau et à son tempo. Le genre
+//  vient de Musique (`genre` du morceau, ou de la notification
+//  qu'elle diffuse) ; le tempo, de la balise BPM du morceau
+//  quand elle existe, sinon du tempo typique du genre. Le temps
+//  fort est calé sur la position de lecture : le premier temps
+//  tombe au début du morceau.
+//
+//  Ce que BUD ne fait pas : écouter le son. Une vraie détection
+//  des temps demanderait de capter l'audio du Mac (autorisation
+//  d'enregistrement, macOS 13 au moins). Le tempo d'un morceau
+//  sans balise est donc celui de son genre, pas le sien.
+//
+//  Une chorégraphie est faite de canaux — balancement, rebond,
+//  glissé, écrasement, halo — chacun avec son cycle en temps et
+//  ses valeurs, réparties régulièrement sur le cycle. La valeur
+//  d'indice 0 tombe sur un temps fort ; la dernière égale la
+//  première, pour que la boucle ne saute pas.
+// ═══════════════════════════════════════════════════════════
+
+enum BudDanceStyle: String, CaseIterable {
+    case pop, electro, hiphop, rock, latin, reggae, jazz, classical, chill
+
+    /// Le genre de Musique → un style. Les mots les plus précis passent
+    /// d'abord : « dancehall » est du reggae avant d'être de la danse,
+    /// « trip-hop » est calme avant d'être du hip-hop.
+    static func from(genre: String) -> BudDanceStyle {
+        let g = genre.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "fr_FR"))
+            .lowercased()
+        guard !g.trimmingCharacters(in: .whitespaces).isEmpty else { return .pop }
+        let table: [(BudDanceStyle, [String])] = [
+            (.chill, ["trip-hop", "trip hop", "lo-fi", "lofi", "ambient", "ambiance", "chill", "relax", "meditation",
+                      "sleep", "easy listening", "acoustic", "acoustique", "folk", "new age"]),
+            (.reggae, ["reggae", "dancehall", "ska", "roots"]),
+            (.jazz, ["jazz", "soul", "blues", "funk", "r&b", "rnb", "r'n'b", "gospel", "swing", "motown", "bossa"]),
+            (.hiphop, ["hip-hop", "hip hop", "hiphop", "rap", "trap", "grime", "drill"]),
+            (.latin, ["latin", "latino", "salsa", "reggaeton", "bachata", "cumbia", "samba", "tango", "flamenco",
+                      "kizomba", "zouk", "afro", "merengue", "kompa", "compas", "rai", "brazil", "bresil", "mpb"]),
+            (.rock, ["rock", "metal", "punk", "grunge", "hardcore", "alternative", "alternatif", "emo"]),
+            (.electro, ["electro", "electronic", "electronique", "dance", "house", "techno", "edm", "trance",
+                        "dubstep", "drum", "dnb", "disco", "club", "garage", "hardstyle"]),
+            (.classical, ["classique", "classical", "opera", "baroque", "orchestr", "symphon", "soundtrack",
+                          "bande originale", "film", "piano", "instrumental", "chamber"]),
+        ]
+        // « reggaeton » est latino avant d'être du reggae ; « dub » seul est
+        // du reggae, « dubstep » de l'électro.
+        if g.contains("reggaeton") { return .latin }
+        if g.contains("dub") && !g.contains("dubstep") { return .reggae }
+        for (style, words) in table where words.contains(where: { g.contains($0) }) { return style }
+        return .pop
+    }
+
+    var label: String {
+        switch self {
+        case .pop: return "pop"
+        case .electro: return "électro"
+        case .hiphop: return "hip-hop"
+        case .rock: return "rock"
+        case .latin: return "latino"
+        case .reggae: return "reggae"
+        case .jazz: return "jazz & soul"
+        case .classical: return "classique"
+        case .chill: return "chill"
+        }
+    }
+
+    /// Le tempo typique du genre, quand le morceau n'en dit rien.
+    var typicalBPM: Double {
+        switch self {
+        case .pop: return 116
+        case .electro: return 124
+        case .hiphop: return 92
+        case .rock: return 132
+        case .latin: return 100
+        case .reggae: return 76
+        case .jazz: return 104
+        case .classical: return 72
+        case .chill: return 84
+        }
+    }
+
+    /// Plage où BUD danse confortablement : un tempo noté au double ou à
+    /// la moitié (fréquent dans les balises) y est ramené.
+    var comfortableBPM: ClosedRange<Double> {
+        switch self {
+        case .pop: return 88...140
+        case .electro: return 108...152
+        case .hiphop: return 72...112
+        case .rock: return 96...184
+        case .latin: return 84...132
+        case .reggae: return 60...100
+        case .jazz: return 76...144
+        case .classical: return 48...100
+        case .chill: return 60...104
+        }
+    }
+
+    var pose: String {
+        switch self {
+        case .pop: return "enthousiaste"
+        case .electro: return "cool"
+        case .hiphop: return "taquin"
+        case .rock: return "determine"
+        case .latin: return "rire"
+        case .reggae, .classical, .chill: return "joyeux"
+        case .jazz: return "clin-oeil"
+        }
+    }
+
+    /// Les yeux fermés de qui se laisse porter.
+    var eyesClosed: Bool { self == .reggae || self == .classical || self == .chill }
+
+    /// La couleur du halo.
+    var halo: (CGFloat, CGFloat, CGFloat) {
+        switch self {
+        case .pop: return (1.0, 0.45, 0.72)
+        case .electro: return (0.30, 0.86, 1.0)
+        case .hiphop: return (1.0, 0.78, 0.25)
+        case .rock: return (1.0, 0.36, 0.26)
+        case .latin: return (1.0, 0.56, 0.22)
+        case .reggae: return (0.42, 0.86, 0.36)
+        case .jazz: return (0.95, 0.68, 0.36)
+        case .classical: return (0.72, 0.66, 1.0)
+        case .chill: return (0.48, 0.74, 0.96)
+        }
+    }
+
+    /// La chorégraphie.
+    var moves: [BudDanceChannel] {
+        typealias C = BudDanceChannel
+        switch self {
+        case .pop:
+            // Pas chassé : un temps à gauche, un temps à droite, un petit
+            // plié sur chaque temps.
+            return [C(.sway, beats: 2, [-0.07, 0, 0.07, 0, -0.07]),
+                    C(.slide, beats: 2, [-0.03, 0, 0.03, 0, -0.03]),
+                    C(.bob, beats: 1, [-0.03, 0.008, -0.03]),
+                    C(.squash, beats: 1, [0.95, 1.02, 0.95]),
+                    C(.halo, beats: 1, [1, 0.55, 1])]
+        case .electro:
+            // Il saute sur place : en l'air entre deux temps, retombe
+            // écrasé sur le temps ; un quart de tour tous les deux temps.
+            return [C(.bob, beats: 1, [0, 0.075, 0], sharp: true),
+                    C(.squash, beats: 1, [0.88, 1.07, 0.88], sharp: true),
+                    C(.sway, beats: 4, [0, 0.06, 0, -0.06, 0]),
+                    C(.halo, beats: 1, [1, 0.3, 1], sharp: true)]
+        case .hiphop:
+            // Hochement de tête sur le temps, déhanché lent sur quatre.
+            return [C(.squash, beats: 1, [0.92, 0.97, 1.0, 0.97, 0.92]),
+                    C(.bob, beats: 1, [-0.03, -0.012, 0, -0.012, -0.03]),
+                    C(.sway, beats: 4, [-0.045, 0.045, -0.045]),
+                    C(.slide, beats: 4, [-0.02, 0.02, -0.02]),
+                    C(.halo, beats: 1, [1, 0.5, 1])]
+        case .rock:
+            // Il secoue la tête : d'un côté à l'autre, sec, à chaque temps.
+            return [C(.sway, beats: 2, [-0.12, 0.12, -0.12], sharp: true),
+                    C(.bob, beats: 1, [-0.035, 0.015, -0.035], sharp: true),
+                    C(.squash, beats: 1, [0.9, 1.04, 0.9], sharp: true),
+                    C(.halo, beats: 1, [1, 0.35, 1], sharp: true)]
+        case .latin:
+            // Les hanches : glissé d'un côté à l'autre, le haut du corps en
+            // contrepoint, un petit plié sur le contretemps.
+            return [C(.slide, beats: 2, [-0.045, 0.045, -0.045]),
+                    C(.sway, beats: 2, [0.05, -0.05, 0.05]),
+                    C(.bob, beats: 1, [0, -0.02, 0, -0.02, 0]),
+                    C(.halo, beats: 1, [1, 0.6, 1])]
+        case .reggae:
+            // Le skank : on plie sur le contretemps, nonchalant.
+            return [C(.bob, beats: 1, [0.01, -0.03, 0.01]),
+                    C(.squash, beats: 1, [1.0, 0.95, 1.0]),
+                    C(.sway, beats: 4, [-0.05, 0.05, -0.05]),
+                    C(.halo, beats: 2, [1, 0.6, 1])]
+        case .jazz:
+            // Balancement souple sur quatre temps, claquement sur le 2 et le 4.
+            return [C(.sway, beats: 4, [-0.06, 0.06, -0.06]),
+                    C(.slide, beats: 4, [-0.02, 0.02, -0.02]),
+                    C(.squash, beats: 2, [1.0, 1.0, 0.95, 1.0, 1.0]),
+                    C(.halo, beats: 2, [0.7, 0.7, 1, 0.7, 0.7])]
+        case .classical:
+            // Il flotte, yeux fermés, comme un chef qui écoute.
+            return [C(.bob, beats: 4, [0, 0.03, 0]),
+                    C(.sway, beats: 8, [-0.04, 0.04, -0.04]),
+                    C(.halo, beats: 4, [0.75, 1, 0.75])]
+        case .chill:
+            // Il se berce.
+            return [C(.sway, beats: 4, [-0.035, 0.035, -0.035]),
+                    C(.bob, beats: 2, [0, -0.012, 0]),
+                    C(.halo, beats: 4, [0.7, 1, 0.7])]
+        }
+    }
+}
+
+/// Un canal de chorégraphie : sur `beats` temps, des valeurs réparties
+/// régulièrement (la première sur le temps fort, la dernière égale à la
+/// première). Balancement en radians ; rebond et glissé en fraction de la
+/// taille de BUD ; écrasement en échelle verticale ; halo en opacité.
+struct BudDanceChannel {
+    enum Kind { case sway, bob, slide, squash, halo }
+    let kind: Kind
+    let beats: Int
+    let values: [CGFloat]
+    /// Mouvement sec (frappe sur le temps) plutôt que souple.
+    let sharp: Bool
+
+    init(_ kind: Kind, beats: Int, _ values: [CGFloat], sharp: Bool = false) {
+        self.kind = kind
+        self.beats = beats
+        self.values = values
+        self.sharp = sharp
+    }
+
+    /// Durée du cycle à ce tempo.
+    func duration(bpm: Double) -> Double { Double(beats) * 60 / bpm }
+}
+
+enum BudTempo {
+    /// Le tempo de danse : la balise BPM du morceau si elle est plausible,
+    /// ramenée dans la plage du style (moitié, double) ; sinon le tempo
+    /// typique du genre.
+    static func resolve(tag: Int, style: BudDanceStyle) -> (bpm: Double, fromTag: Bool) {
+        guard tag >= 30 && tag <= 300 else { return (style.typicalBPM, false) }
+        var b = Double(tag)
+        let r = style.comfortableBPM
+        while b > r.upperBound { b /= 2 }
+        while b < r.lowerBound { b *= 2 }
+        // Une plage trop étroite pour ce tempo : on garde le plus proche.
+        if !r.contains(b) { b = min(max(b, r.lowerBound), r.upperBound) }
+        return (b, true)
+    }
+}

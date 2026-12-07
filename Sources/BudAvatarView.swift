@@ -57,9 +57,16 @@ final class BudAvatarController {
         }
     }
 
-    var state: BudAvatarState { machine.current().state }
-    var pose: String { machine.current().pose }
-    var current: (state: BudAvatarState, pose: String) { machine.current() }
+    var state: BudAvatarState { current.state }
+    var pose: String { current.pose }
+    /// L'état et la pose ; en musique, la pose du style dansé.
+    var current: (state: BudAvatarState, pose: String) {
+        let c = machine.current()
+        if c.state == .music, c.pose == BudAvatarState.music.pose, let d = dance {
+            return (c.state, d.style.pose)
+        }
+        return c
+    }
 
     @discardableResult
     func observe(_ f: @escaping (BudAvatarController) -> Void) -> UUID {
@@ -86,6 +93,57 @@ final class BudAvatarController {
         guard machine.music != on else { return }
         machine.music = on
         changed()
+    }
+
+    /// La danse en cours : style, tempo, et l'instant du premier temps
+    /// (temps média Core Animation), calé sur la position de lecture.
+    struct Dance: Equatable {
+        var style: BudDanceStyle
+        var bpm: Double
+        var fromTag: Bool
+        var anchor: CFTimeInterval
+        var track: String
+    }
+    private(set) var dance: Dance?
+    /// Change à chaque nouvelle danse : les avatars la rejouent.
+    private(set) var danceVersion = 0
+
+    /// Ce que joue Musique : BUD en tire le style et le tempo, et cale ses
+    /// temps sur la position de lecture (le premier temps au début du
+    /// morceau). Appelé à chaque relevé : on ne recale que si le morceau,
+    /// le style ou le tempo changent, ou si l'écart dépasse 80 ms.
+    func setMusic(_ on: Bool, genre: String, bpmTag: Int, position: Double?, track: String) {
+        let style = BudDanceStyle.from(genre: genre)
+        let tempo = BudTempo.resolve(tag: bpmTag, style: style)
+        let now = CACurrentMediaTime()
+        // La lecture de la position arrive un peu après coup.
+        let latency = 0.08
+        var anchor: CFTimeInterval
+        if let p = position {
+            anchor = now - (p + latency)
+        } else if let d = dance, d.track == track {
+            anchor = d.anchor
+        } else {
+            anchor = now
+        }
+        var fresh = true
+        if let d = dance, d.track == track, d.style == style, abs(d.bpm - tempo.bpm) < 0.5 {
+            let period = 60 / tempo.bpm
+            var drift = (anchor - d.anchor).truncatingRemainder(dividingBy: period)
+            if drift > period / 2 { drift -= period }
+            if drift < -period / 2 { drift += period }
+            if abs(drift) < 0.08 { anchor = d.anchor; fresh = false }
+        }
+        if on && fresh {
+            dance = Dance(style: style, bpm: tempo.bpm, fromTag: tempo.fromTag, anchor: anchor, track: track)
+            danceVersion += 1
+        }
+        if machine.music != on {
+            machine.music = on
+            changed()
+        } else if on && fresh {
+            notify()
+        }
     }
 
     func setSleep(_ on: Bool) {
@@ -369,6 +427,7 @@ final class BudAvatarView: NSView {
 
     private var shownState: BudAvatarState?
     private var shownPose = ""
+    private var shownDance = -1
     private var shownPixels: CGFloat = 0
     private var hovering = false
     private var gaze = CGPoint.zero
@@ -566,8 +625,13 @@ final class BudAvatarView: NSView {
 
     private func refresh(animated: Bool) {
         let (s, pose) = effective
-        setAccessibilityLabel("BUD, \(s.label)")
-        if s == shownState && pose == shownPose {
+        if s == .music, let d = controller.dance {
+            setAccessibilityLabel("BUD, danse sur du \(d.style.label)")
+        } else {
+            setAccessibilityLabel("BUD, \(s.label)")
+        }
+        let danceChanged = s == .music && controller.danceVersion != shownDance
+        if s == shownState && pose == shownPose && !danceChanged {
             if s == .dragTarget { trackCursor() }
             return
         }
@@ -623,7 +687,7 @@ final class BudAvatarView: NSView {
         applyScale()
         if let s = shownState {
             rigs.forEach {
-                $0.setLid(s.lidRest, animated: false)
+                $0.setLid(lidRest(s), animated: false)
                 $0.setPupil(s.pupil, open: s.eyeOpen)
                 $0.setGaze(gaze)
             }
@@ -634,8 +698,10 @@ final class BudAvatarView: NSView {
     /// sont propres. Chaque état retire celles du précédent.
     private func apply(_ s: BudAvatarState, from old: BudAvatarState?, animated: Bool) {
         let motion = animated && !reduce
-        for (l, keys) in [(jump, ["shake", "jump", "bob"]), (tilt, ["sway", "nod"]),
-                          (breath, ["breath"]), (halo, ["pulse"])] as [(CALayer, [String])] {
+        for (l, keys) in [(jump, ["shake", "jump", "bob", "dance-bob", "dance-slide"]),
+                          (tilt, ["sway", "nod", "dance-sway"]),
+                          (breath, ["breath", "dance-squashY", "dance-squashX"]),
+                          (halo, ["pulse", "dance-halo"])] as [(CALayer, [String])] {
             keys.forEach { l.removeAnimation(forKey: $0) }
         }
         rigs.forEach { $0.pupil.removeAnimation(forKey: "think"); $0.glints.removeAnimation(forKey: "think") }
@@ -653,12 +719,13 @@ final class BudAvatarView: NSView {
         // ensuite sa légère inclinaison).
         tilt.setValue(s == .curious ? 0.09 : 0, forKeyPath: "transform.rotation.z")
         CATransaction.commit()
-        rigs.forEach { $0.setLid(s.lidRest, animated: animated) }
+        rigs.forEach { $0.setLid(lidRest(s), animated: animated) }
 
         // Le halo.
         CATransaction.begin()
         CATransaction.setAnimationDuration(animated ? 0.4 : 0)
-        if let h = s.halo {
+        let danceHalo = s == .music ? controller.dance.map { $0.style.halo } : nil
+        if let h = danceHalo ?? s.halo {
             let c = NSColor(srgbRed: h.0, green: h.1, blue: h.2, alpha: 1)
             let edge = s == .alert ? NSColor(srgbRed: 1, green: 0.27, blue: 0.23, alpha: 1) : c
             halo.colors = [c.withAlphaComponent(0.55).cgColor, edge.withAlphaComponent(0.2).cgColor,
@@ -672,7 +739,9 @@ final class BudAvatarView: NSView {
 
         // Respiration : continue, plus lente la nuit. Désynchronisée
         // d'un avatar à l'autre, pour ne pas respirer en chœur.
-        if !reduce {
+        let dancing = s == .music && controller.dance != nil
+        if dancing { shownDance = controller.danceVersion }
+        if !reduce && !dancing {
             let (period, amp) = s.breath
             let y = CABasicAnimation(keyPath: "transform.scale.y")
             y.fromValue = 1 - amp
@@ -733,12 +802,16 @@ final class BudAvatarView: NSView {
             if motion { hop(height: 0.20) }
         case .music:
             if !reduce {
-                // Un pas à deux temps, environ 120 battements par minute.
-                tilt.add(loop("transform.rotation.z", [-0.07, 0.07], 0.5), forKey: "sway")
-                let bob = loop("position.y", [0, min(bounds.width, bounds.height) * 0.025], 0.25)
-                bob.isAdditive = true
-                jump.add(bob, forKey: "bob")
-                pulseHalo(period: 1.0, low: 0.4)
+                if let d = controller.dance {
+                    startDance(d)
+                } else {
+                    // Sans rien savoir du morceau : un pas à deux temps.
+                    tilt.add(loop("transform.rotation.z", [-0.07, 0.07], 0.5), forKey: "sway")
+                    let bob = loop("position.y", [0, min(bounds.width, bounds.height) * 0.025], 0.25)
+                    bob.isAdditive = true
+                    jump.add(bob, forKey: "bob")
+                    pulseHalo(period: 1.0, low: 0.4)
+                }
             }
         case .dragTarget:
             if !reduce { pulseHalo(period: 0.55, low: 0.55, grow: true) }
@@ -746,6 +819,57 @@ final class BudAvatarView: NSView {
             break
         }
         scheduleBlink()
+    }
+
+    /// Les paupières au repos ; en musique, fermées pour qui se laisse
+    /// porter (reggae, classique, chill).
+    private func lidRest(_ s: BudAvatarState) -> CGFloat {
+        if s == .music, let d = controller.dance, d.style.eyesClosed { return 1 }
+        return s.lidRest
+    }
+
+    /// La chorégraphie du style, au tempo du morceau. Chaque canal boucle
+    /// sur son propre cycle ; tous partent de l'instant du premier temps,
+    /// si bien qu'ils retombent ensemble sur les temps forts.
+    private func startDance(_ d: BudAvatarController.Dance) {
+        let S = min(bounds.width, bounds.height)
+        for c in d.style.moves {
+            let n = c.values.count
+            guard n >= 2 else { continue }
+            let times = (0..<n).map { NSNumber(value: Double($0) / Double(n - 1)) }
+            func make(_ key: String, _ values: [Any], additive: Bool, on layer: CALayer) -> CAKeyframeAnimation {
+                let a = CAKeyframeAnimation(keyPath: key)
+                a.values = values
+                a.keyTimes = times
+                a.duration = c.duration(bpm: d.bpm)
+                a.repeatCount = .infinity
+                a.isAdditive = additive
+                if c.sharp {
+                    // Frappé : on part vite du temps, on y retombe net.
+                    a.calculationMode = .linear
+                    a.timingFunctions = (0..<(n - 1)).map { _ in CAMediaTimingFunction(controlPoints: 0.2, 0.7, 0.4, 1) }
+                } else {
+                    a.calculationMode = .cubic
+                }
+                a.beginTime = layer.convertTime(d.anchor, from: nil)
+                return a
+            }
+            switch c.kind {
+            case .sway:
+                tilt.add(make("transform.rotation.z", c.values, additive: true, on: tilt), forKey: "dance-sway")
+            case .bob:
+                jump.add(make("position.y", c.values.map { $0 * S }, additive: true, on: jump), forKey: "dance-bob")
+            case .slide:
+                jump.add(make("position.x", c.values.map { $0 * S }, additive: true, on: jump), forKey: "dance-slide")
+            case .squash:
+                // Volume conservé : plus tassé, plus large.
+                breath.add(make("transform.scale.y", c.values, additive: false, on: breath), forKey: "dance-squashY")
+                breath.add(make("transform.scale.x", c.values.map { 1 + (1 - $0) * 0.6 }, additive: false, on: breath),
+                           forKey: "dance-squashX")
+            case .halo:
+                halo.add(make("opacity", c.values.map { Float($0) }, additive: false, on: halo), forKey: "dance-halo")
+            }
+        }
     }
 
     private func loop(_ key: String, _ values: [CGFloat], _ half: CFTimeInterval) -> CABasicAnimation {

@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.45 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.46 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -1655,6 +1655,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         n.title = a.title
         n.artist = a.artist
         n.album = a.album
+        n.genre = a.genre
         n.playing = a.playing
         n.duration = a.duration
         n.trackKey = a.trackKey
@@ -1669,10 +1670,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             nowPlayingTitle = line
             chrome.nowPlaying = line
         }
+        // BUD danse : le style vient du genre, le tempo de la balise BPM
+        // (sinon du genre), les temps de la position de lecture.
+        BudAvatarController.shared.setMusic(n.playing, genre: n.genre, bpmTag: n.bpm,
+                                            position: n.playing && n.positionKnown ? n.position : nil,
+                                            track: n.trackKey)
         if chrome.musicPlaying != n.playing {
             chrome.musicPlaying = n.playing
             avatar?.musicPlaying = n.playing
-            BudAvatarController.shared.setMusic(n.playing)
             chrome.needsDisplay = true
         }
 
@@ -7655,6 +7660,239 @@ enum BudAvatarEyes {
         return p
     }
 }
+
+// ═══════════════════════════════════════════════════════════
+//  La danse
+//
+//  BUD danse selon le genre du morceau et à son tempo. Le genre
+//  vient de Musique (`genre` du morceau, ou de la notification
+//  qu'elle diffuse) ; le tempo, de la balise BPM du morceau
+//  quand elle existe, sinon du tempo typique du genre. Le temps
+//  fort est calé sur la position de lecture : le premier temps
+//  tombe au début du morceau.
+//
+//  Ce que BUD ne fait pas : écouter le son. Une vraie détection
+//  des temps demanderait de capter l'audio du Mac (autorisation
+//  d'enregistrement, macOS 13 au moins). Le tempo d'un morceau
+//  sans balise est donc celui de son genre, pas le sien.
+//
+//  Une chorégraphie est faite de canaux — balancement, rebond,
+//  glissé, écrasement, halo — chacun avec son cycle en temps et
+//  ses valeurs, réparties régulièrement sur le cycle. La valeur
+//  d'indice 0 tombe sur un temps fort ; la dernière égale la
+//  première, pour que la boucle ne saute pas.
+// ═══════════════════════════════════════════════════════════
+
+enum BudDanceStyle: String, CaseIterable {
+    case pop, electro, hiphop, rock, latin, reggae, jazz, classical, chill
+
+    /// Le genre de Musique → un style. Les mots les plus précis passent
+    /// d'abord : « dancehall » est du reggae avant d'être de la danse,
+    /// « trip-hop » est calme avant d'être du hip-hop.
+    static func from(genre: String) -> BudDanceStyle {
+        let g = genre.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "fr_FR"))
+            .lowercased()
+        guard !g.trimmingCharacters(in: .whitespaces).isEmpty else { return .pop }
+        let table: [(BudDanceStyle, [String])] = [
+            (.chill, ["trip-hop", "trip hop", "lo-fi", "lofi", "ambient", "ambiance", "chill", "relax", "meditation",
+                      "sleep", "easy listening", "acoustic", "acoustique", "folk", "new age"]),
+            (.reggae, ["reggae", "dancehall", "ska", "roots"]),
+            (.jazz, ["jazz", "soul", "blues", "funk", "r&b", "rnb", "r'n'b", "gospel", "swing", "motown", "bossa"]),
+            (.hiphop, ["hip-hop", "hip hop", "hiphop", "rap", "trap", "grime", "drill"]),
+            (.latin, ["latin", "latino", "salsa", "reggaeton", "bachata", "cumbia", "samba", "tango", "flamenco",
+                      "kizomba", "zouk", "afro", "merengue", "kompa", "compas", "rai", "brazil", "bresil", "mpb"]),
+            (.rock, ["rock", "metal", "punk", "grunge", "hardcore", "alternative", "alternatif", "emo"]),
+            (.electro, ["electro", "electronic", "electronique", "dance", "house", "techno", "edm", "trance",
+                        "dubstep", "drum", "dnb", "disco", "club", "garage", "hardstyle"]),
+            (.classical, ["classique", "classical", "opera", "baroque", "orchestr", "symphon", "soundtrack",
+                          "bande originale", "film", "piano", "instrumental", "chamber"]),
+        ]
+        // « reggaeton » est latino avant d'être du reggae ; « dub » seul est
+        // du reggae, « dubstep » de l'électro.
+        if g.contains("reggaeton") { return .latin }
+        if g.contains("dub") && !g.contains("dubstep") { return .reggae }
+        for (style, words) in table where words.contains(where: { g.contains($0) }) { return style }
+        return .pop
+    }
+
+    var label: String {
+        switch self {
+        case .pop: return "pop"
+        case .electro: return "électro"
+        case .hiphop: return "hip-hop"
+        case .rock: return "rock"
+        case .latin: return "latino"
+        case .reggae: return "reggae"
+        case .jazz: return "jazz & soul"
+        case .classical: return "classique"
+        case .chill: return "chill"
+        }
+    }
+
+    /// Le tempo typique du genre, quand le morceau n'en dit rien.
+    var typicalBPM: Double {
+        switch self {
+        case .pop: return 116
+        case .electro: return 124
+        case .hiphop: return 92
+        case .rock: return 132
+        case .latin: return 100
+        case .reggae: return 76
+        case .jazz: return 104
+        case .classical: return 72
+        case .chill: return 84
+        }
+    }
+
+    /// Plage où BUD danse confortablement : un tempo noté au double ou à
+    /// la moitié (fréquent dans les balises) y est ramené.
+    var comfortableBPM: ClosedRange<Double> {
+        switch self {
+        case .pop: return 88...140
+        case .electro: return 108...152
+        case .hiphop: return 72...112
+        case .rock: return 96...184
+        case .latin: return 84...132
+        case .reggae: return 60...100
+        case .jazz: return 76...144
+        case .classical: return 48...100
+        case .chill: return 60...104
+        }
+    }
+
+    var pose: String {
+        switch self {
+        case .pop: return "enthousiaste"
+        case .electro: return "cool"
+        case .hiphop: return "taquin"
+        case .rock: return "determine"
+        case .latin: return "rire"
+        case .reggae, .classical, .chill: return "joyeux"
+        case .jazz: return "clin-oeil"
+        }
+    }
+
+    /// Les yeux fermés de qui se laisse porter.
+    var eyesClosed: Bool { self == .reggae || self == .classical || self == .chill }
+
+    /// La couleur du halo.
+    var halo: (CGFloat, CGFloat, CGFloat) {
+        switch self {
+        case .pop: return (1.0, 0.45, 0.72)
+        case .electro: return (0.30, 0.86, 1.0)
+        case .hiphop: return (1.0, 0.78, 0.25)
+        case .rock: return (1.0, 0.36, 0.26)
+        case .latin: return (1.0, 0.56, 0.22)
+        case .reggae: return (0.42, 0.86, 0.36)
+        case .jazz: return (0.95, 0.68, 0.36)
+        case .classical: return (0.72, 0.66, 1.0)
+        case .chill: return (0.48, 0.74, 0.96)
+        }
+    }
+
+    /// La chorégraphie.
+    var moves: [BudDanceChannel] {
+        typealias C = BudDanceChannel
+        switch self {
+        case .pop:
+            // Pas chassé : un temps à gauche, un temps à droite, un petit
+            // plié sur chaque temps.
+            return [C(.sway, beats: 2, [-0.07, 0, 0.07, 0, -0.07]),
+                    C(.slide, beats: 2, [-0.03, 0, 0.03, 0, -0.03]),
+                    C(.bob, beats: 1, [-0.03, 0.008, -0.03]),
+                    C(.squash, beats: 1, [0.95, 1.02, 0.95]),
+                    C(.halo, beats: 1, [1, 0.55, 1])]
+        case .electro:
+            // Il saute sur place : en l'air entre deux temps, retombe
+            // écrasé sur le temps ; un quart de tour tous les deux temps.
+            return [C(.bob, beats: 1, [0, 0.075, 0], sharp: true),
+                    C(.squash, beats: 1, [0.88, 1.07, 0.88], sharp: true),
+                    C(.sway, beats: 4, [0, 0.06, 0, -0.06, 0]),
+                    C(.halo, beats: 1, [1, 0.3, 1], sharp: true)]
+        case .hiphop:
+            // Hochement de tête sur le temps, déhanché lent sur quatre.
+            return [C(.squash, beats: 1, [0.92, 0.97, 1.0, 0.97, 0.92]),
+                    C(.bob, beats: 1, [-0.03, -0.012, 0, -0.012, -0.03]),
+                    C(.sway, beats: 4, [-0.045, 0.045, -0.045]),
+                    C(.slide, beats: 4, [-0.02, 0.02, -0.02]),
+                    C(.halo, beats: 1, [1, 0.5, 1])]
+        case .rock:
+            // Il secoue la tête : d'un côté à l'autre, sec, à chaque temps.
+            return [C(.sway, beats: 2, [-0.12, 0.12, -0.12], sharp: true),
+                    C(.bob, beats: 1, [-0.035, 0.015, -0.035], sharp: true),
+                    C(.squash, beats: 1, [0.9, 1.04, 0.9], sharp: true),
+                    C(.halo, beats: 1, [1, 0.35, 1], sharp: true)]
+        case .latin:
+            // Les hanches : glissé d'un côté à l'autre, le haut du corps en
+            // contrepoint, un petit plié sur le contretemps.
+            return [C(.slide, beats: 2, [-0.045, 0.045, -0.045]),
+                    C(.sway, beats: 2, [0.05, -0.05, 0.05]),
+                    C(.bob, beats: 1, [0, -0.02, 0, -0.02, 0]),
+                    C(.halo, beats: 1, [1, 0.6, 1])]
+        case .reggae:
+            // Le skank : on plie sur le contretemps, nonchalant.
+            return [C(.bob, beats: 1, [0.01, -0.03, 0.01]),
+                    C(.squash, beats: 1, [1.0, 0.95, 1.0]),
+                    C(.sway, beats: 4, [-0.05, 0.05, -0.05]),
+                    C(.halo, beats: 2, [1, 0.6, 1])]
+        case .jazz:
+            // Balancement souple sur quatre temps, claquement sur le 2 et le 4.
+            return [C(.sway, beats: 4, [-0.06, 0.06, -0.06]),
+                    C(.slide, beats: 4, [-0.02, 0.02, -0.02]),
+                    C(.squash, beats: 2, [1.0, 1.0, 0.95, 1.0, 1.0]),
+                    C(.halo, beats: 2, [0.7, 0.7, 1, 0.7, 0.7])]
+        case .classical:
+            // Il flotte, yeux fermés, comme un chef qui écoute.
+            return [C(.bob, beats: 4, [0, 0.03, 0]),
+                    C(.sway, beats: 8, [-0.04, 0.04, -0.04]),
+                    C(.halo, beats: 4, [0.75, 1, 0.75])]
+        case .chill:
+            // Il se berce.
+            return [C(.sway, beats: 4, [-0.035, 0.035, -0.035]),
+                    C(.bob, beats: 2, [0, -0.012, 0]),
+                    C(.halo, beats: 4, [0.7, 1, 0.7])]
+        }
+    }
+}
+
+/// Un canal de chorégraphie : sur `beats` temps, des valeurs réparties
+/// régulièrement (la première sur le temps fort, la dernière égale à la
+/// première). Balancement en radians ; rebond et glissé en fraction de la
+/// taille de BUD ; écrasement en échelle verticale ; halo en opacité.
+struct BudDanceChannel {
+    enum Kind { case sway, bob, slide, squash, halo }
+    let kind: Kind
+    let beats: Int
+    let values: [CGFloat]
+    /// Mouvement sec (frappe sur le temps) plutôt que souple.
+    let sharp: Bool
+
+    init(_ kind: Kind, beats: Int, _ values: [CGFloat], sharp: Bool = false) {
+        self.kind = kind
+        self.beats = beats
+        self.values = values
+        self.sharp = sharp
+    }
+
+    /// Durée du cycle à ce tempo.
+    func duration(bpm: Double) -> Double { Double(beats) * 60 / bpm }
+}
+
+enum BudTempo {
+    /// Le tempo de danse : la balise BPM du morceau si elle est plausible,
+    /// ramenée dans la plage du style (moitié, double) ; sinon le tempo
+    /// typique du genre.
+    static func resolve(tag: Int, style: BudDanceStyle) -> (bpm: Double, fromTag: Bool) {
+        guard tag >= 30 && tag <= 300 else { return (style.typicalBPM, false) }
+        var b = Double(tag)
+        let r = style.comfortableBPM
+        while b > r.upperBound { b /= 2 }
+        while b < r.lowerBound { b *= 2 }
+        // Une plage trop étroite pour ce tempo : on garde le plus proche.
+        if !r.contains(b) { b = min(max(b, r.lowerBound), r.upperBound) }
+        return (b, true)
+    }
+}
 EOF_BUDAVATARMODEL_SWIFT
 
 cat << 'EOF_BUDAVATARVIEW_SWIFT' > "$SRC_DIR/BudAvatarView.swift"
@@ -7717,9 +7955,16 @@ final class BudAvatarController {
         }
     }
 
-    var state: BudAvatarState { machine.current().state }
-    var pose: String { machine.current().pose }
-    var current: (state: BudAvatarState, pose: String) { machine.current() }
+    var state: BudAvatarState { current.state }
+    var pose: String { current.pose }
+    /// L'état et la pose ; en musique, la pose du style dansé.
+    var current: (state: BudAvatarState, pose: String) {
+        let c = machine.current()
+        if c.state == .music, c.pose == BudAvatarState.music.pose, let d = dance {
+            return (c.state, d.style.pose)
+        }
+        return c
+    }
 
     @discardableResult
     func observe(_ f: @escaping (BudAvatarController) -> Void) -> UUID {
@@ -7746,6 +7991,57 @@ final class BudAvatarController {
         guard machine.music != on else { return }
         machine.music = on
         changed()
+    }
+
+    /// La danse en cours : style, tempo, et l'instant du premier temps
+    /// (temps média Core Animation), calé sur la position de lecture.
+    struct Dance: Equatable {
+        var style: BudDanceStyle
+        var bpm: Double
+        var fromTag: Bool
+        var anchor: CFTimeInterval
+        var track: String
+    }
+    private(set) var dance: Dance?
+    /// Change à chaque nouvelle danse : les avatars la rejouent.
+    private(set) var danceVersion = 0
+
+    /// Ce que joue Musique : BUD en tire le style et le tempo, et cale ses
+    /// temps sur la position de lecture (le premier temps au début du
+    /// morceau). Appelé à chaque relevé : on ne recale que si le morceau,
+    /// le style ou le tempo changent, ou si l'écart dépasse 80 ms.
+    func setMusic(_ on: Bool, genre: String, bpmTag: Int, position: Double?, track: String) {
+        let style = BudDanceStyle.from(genre: genre)
+        let tempo = BudTempo.resolve(tag: bpmTag, style: style)
+        let now = CACurrentMediaTime()
+        // La lecture de la position arrive un peu après coup.
+        let latency = 0.08
+        var anchor: CFTimeInterval
+        if let p = position {
+            anchor = now - (p + latency)
+        } else if let d = dance, d.track == track {
+            anchor = d.anchor
+        } else {
+            anchor = now
+        }
+        var fresh = true
+        if let d = dance, d.track == track, d.style == style, abs(d.bpm - tempo.bpm) < 0.5 {
+            let period = 60 / tempo.bpm
+            var drift = (anchor - d.anchor).truncatingRemainder(dividingBy: period)
+            if drift > period / 2 { drift -= period }
+            if drift < -period / 2 { drift += period }
+            if abs(drift) < 0.08 { anchor = d.anchor; fresh = false }
+        }
+        if on && fresh {
+            dance = Dance(style: style, bpm: tempo.bpm, fromTag: tempo.fromTag, anchor: anchor, track: track)
+            danceVersion += 1
+        }
+        if machine.music != on {
+            machine.music = on
+            changed()
+        } else if on && fresh {
+            notify()
+        }
     }
 
     func setSleep(_ on: Bool) {
@@ -8029,6 +8325,7 @@ final class BudAvatarView: NSView {
 
     private var shownState: BudAvatarState?
     private var shownPose = ""
+    private var shownDance = -1
     private var shownPixels: CGFloat = 0
     private var hovering = false
     private var gaze = CGPoint.zero
@@ -8226,8 +8523,13 @@ final class BudAvatarView: NSView {
 
     private func refresh(animated: Bool) {
         let (s, pose) = effective
-        setAccessibilityLabel("BUD, \(s.label)")
-        if s == shownState && pose == shownPose {
+        if s == .music, let d = controller.dance {
+            setAccessibilityLabel("BUD, danse sur du \(d.style.label)")
+        } else {
+            setAccessibilityLabel("BUD, \(s.label)")
+        }
+        let danceChanged = s == .music && controller.danceVersion != shownDance
+        if s == shownState && pose == shownPose && !danceChanged {
             if s == .dragTarget { trackCursor() }
             return
         }
@@ -8283,7 +8585,7 @@ final class BudAvatarView: NSView {
         applyScale()
         if let s = shownState {
             rigs.forEach {
-                $0.setLid(s.lidRest, animated: false)
+                $0.setLid(lidRest(s), animated: false)
                 $0.setPupil(s.pupil, open: s.eyeOpen)
                 $0.setGaze(gaze)
             }
@@ -8294,8 +8596,10 @@ final class BudAvatarView: NSView {
     /// sont propres. Chaque état retire celles du précédent.
     private func apply(_ s: BudAvatarState, from old: BudAvatarState?, animated: Bool) {
         let motion = animated && !reduce
-        for (l, keys) in [(jump, ["shake", "jump", "bob"]), (tilt, ["sway", "nod"]),
-                          (breath, ["breath"]), (halo, ["pulse"])] as [(CALayer, [String])] {
+        for (l, keys) in [(jump, ["shake", "jump", "bob", "dance-bob", "dance-slide"]),
+                          (tilt, ["sway", "nod", "dance-sway"]),
+                          (breath, ["breath", "dance-squashY", "dance-squashX"]),
+                          (halo, ["pulse", "dance-halo"])] as [(CALayer, [String])] {
             keys.forEach { l.removeAnimation(forKey: $0) }
         }
         rigs.forEach { $0.pupil.removeAnimation(forKey: "think"); $0.glints.removeAnimation(forKey: "think") }
@@ -8313,12 +8617,13 @@ final class BudAvatarView: NSView {
         // ensuite sa légère inclinaison).
         tilt.setValue(s == .curious ? 0.09 : 0, forKeyPath: "transform.rotation.z")
         CATransaction.commit()
-        rigs.forEach { $0.setLid(s.lidRest, animated: animated) }
+        rigs.forEach { $0.setLid(lidRest(s), animated: animated) }
 
         // Le halo.
         CATransaction.begin()
         CATransaction.setAnimationDuration(animated ? 0.4 : 0)
-        if let h = s.halo {
+        let danceHalo = s == .music ? controller.dance.map { $0.style.halo } : nil
+        if let h = danceHalo ?? s.halo {
             let c = NSColor(srgbRed: h.0, green: h.1, blue: h.2, alpha: 1)
             let edge = s == .alert ? NSColor(srgbRed: 1, green: 0.27, blue: 0.23, alpha: 1) : c
             halo.colors = [c.withAlphaComponent(0.55).cgColor, edge.withAlphaComponent(0.2).cgColor,
@@ -8332,7 +8637,9 @@ final class BudAvatarView: NSView {
 
         // Respiration : continue, plus lente la nuit. Désynchronisée
         // d'un avatar à l'autre, pour ne pas respirer en chœur.
-        if !reduce {
+        let dancing = s == .music && controller.dance != nil
+        if dancing { shownDance = controller.danceVersion }
+        if !reduce && !dancing {
             let (period, amp) = s.breath
             let y = CABasicAnimation(keyPath: "transform.scale.y")
             y.fromValue = 1 - amp
@@ -8393,12 +8700,16 @@ final class BudAvatarView: NSView {
             if motion { hop(height: 0.20) }
         case .music:
             if !reduce {
-                // Un pas à deux temps, environ 120 battements par minute.
-                tilt.add(loop("transform.rotation.z", [-0.07, 0.07], 0.5), forKey: "sway")
-                let bob = loop("position.y", [0, min(bounds.width, bounds.height) * 0.025], 0.25)
-                bob.isAdditive = true
-                jump.add(bob, forKey: "bob")
-                pulseHalo(period: 1.0, low: 0.4)
+                if let d = controller.dance {
+                    startDance(d)
+                } else {
+                    // Sans rien savoir du morceau : un pas à deux temps.
+                    tilt.add(loop("transform.rotation.z", [-0.07, 0.07], 0.5), forKey: "sway")
+                    let bob = loop("position.y", [0, min(bounds.width, bounds.height) * 0.025], 0.25)
+                    bob.isAdditive = true
+                    jump.add(bob, forKey: "bob")
+                    pulseHalo(period: 1.0, low: 0.4)
+                }
             }
         case .dragTarget:
             if !reduce { pulseHalo(period: 0.55, low: 0.55, grow: true) }
@@ -8406,6 +8717,57 @@ final class BudAvatarView: NSView {
             break
         }
         scheduleBlink()
+    }
+
+    /// Les paupières au repos ; en musique, fermées pour qui se laisse
+    /// porter (reggae, classique, chill).
+    private func lidRest(_ s: BudAvatarState) -> CGFloat {
+        if s == .music, let d = controller.dance, d.style.eyesClosed { return 1 }
+        return s.lidRest
+    }
+
+    /// La chorégraphie du style, au tempo du morceau. Chaque canal boucle
+    /// sur son propre cycle ; tous partent de l'instant du premier temps,
+    /// si bien qu'ils retombent ensemble sur les temps forts.
+    private func startDance(_ d: BudAvatarController.Dance) {
+        let S = min(bounds.width, bounds.height)
+        for c in d.style.moves {
+            let n = c.values.count
+            guard n >= 2 else { continue }
+            let times = (0..<n).map { NSNumber(value: Double($0) / Double(n - 1)) }
+            func make(_ key: String, _ values: [Any], additive: Bool, on layer: CALayer) -> CAKeyframeAnimation {
+                let a = CAKeyframeAnimation(keyPath: key)
+                a.values = values
+                a.keyTimes = times
+                a.duration = c.duration(bpm: d.bpm)
+                a.repeatCount = .infinity
+                a.isAdditive = additive
+                if c.sharp {
+                    // Frappé : on part vite du temps, on y retombe net.
+                    a.calculationMode = .linear
+                    a.timingFunctions = (0..<(n - 1)).map { _ in CAMediaTimingFunction(controlPoints: 0.2, 0.7, 0.4, 1) }
+                } else {
+                    a.calculationMode = .cubic
+                }
+                a.beginTime = layer.convertTime(d.anchor, from: nil)
+                return a
+            }
+            switch c.kind {
+            case .sway:
+                tilt.add(make("transform.rotation.z", c.values, additive: true, on: tilt), forKey: "dance-sway")
+            case .bob:
+                jump.add(make("position.y", c.values.map { $0 * S }, additive: true, on: jump), forKey: "dance-bob")
+            case .slide:
+                jump.add(make("position.x", c.values.map { $0 * S }, additive: true, on: jump), forKey: "dance-slide")
+            case .squash:
+                // Volume conservé : plus tassé, plus large.
+                breath.add(make("transform.scale.y", c.values, additive: false, on: breath), forKey: "dance-squashY")
+                breath.add(make("transform.scale.x", c.values.map { 1 + (1 - $0) * 0.6 }, additive: false, on: breath),
+                           forKey: "dance-squashX")
+            case .halo:
+                halo.add(make("opacity", c.values.map { Float($0) }, additive: false, on: halo), forKey: "dance-halo")
+            }
+        }
     }
 
     private func loop(_ key: String, _ values: [CGFloat], _ half: CFTimeInterval) -> CABasicAnimation {
@@ -12952,7 +13314,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.45"
+let budVersion = "26.46"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -33664,6 +34026,12 @@ struct NowPlaying {
     var title = ""
     var artist = ""
     var album = ""
+    /// Le genre du morceau (« Pop », « Hip-Hop/Rap »…), pour le style de
+    /// danse de BUD ; vide s'il n'est pas connu.
+    var genre = ""
+    /// La balise BPM du morceau ; 0 quand elle n'est pas renseignée (le
+    /// cas de la plupart des morceaux d'Apple Music).
+    var bpm = 0
     var position: Double = 0
     var duration: Double = 0
     var volume: Int = 50
@@ -33728,8 +34096,10 @@ struct NowPlaying {
         if scriptSpoke {
             if duration <= 0 { duration = a.duration }
             if album.isEmpty { album = a.album }
+            if genre.isEmpty { genre = a.genre }
             return
         }
+        genre = a.genre
         source = .feed
         title = a.title
         artist = a.artist
@@ -33885,6 +34255,8 @@ enum MusicBridge {
         set budShuffle to "unknown"
         set budRepeat to "unknown"
         set budIdent to ""
+        set budGenre to ""
+        set budBPM to 0
         try
             set budState to (player state as text)
         end try
@@ -33910,11 +34282,17 @@ enum MusicBridge {
             try
                 set budIdent to (persistent ID of budItem as text)
             end try
+            try
+                set budGenre to (genre of budItem as text)
+            end try
+            try
+                set budBPM to (bpm of budItem as integer)
+            end try
         end try
         set budOut to budState & "|~|" & budName & "|~|" & budArtist & "|~|" & budAlbum
         set budOut to budOut & "|~|" & (budPos as text) & "|~|" & (budDur as text)
         set budOut to budOut & "|~|" & (budVol as text) & "|~|" & budShuffle & "|~|" & budRepeat
-        set budOut to budOut & "|~|" & budIdent
+        set budOut to budOut & "|~|" & budIdent & "|~|" & budGenre & "|~|" & (budBPM as text)
         return budOut
     end tell
     """
@@ -33978,6 +34356,10 @@ enum MusicBridge {
                 n.modesKnown = sh != "unknown" && rp != "unknown"
                 n.shuffle = sh.contains("true")
                 n.repeatMode = n.modesKnown ? rp : "off"
+                if p.count >= 12 {
+                    n.genre = clean(p[10])
+                    n.bpm = max(0, Int(num(p[11])))
+                }
                 let ident = clean(p[9])
                 n.trackKey = ident.isEmpty
                     ? (n.title.isEmpty ? "" : "\(n.title)|\(n.artist)|\(n.album)")
@@ -35106,6 +35488,8 @@ struct MusicAnnounce {
     var title = ""
     var artist = ""
     var album = ""
+    /// Le genre, que Musique met dans sa notification.
+    var genre = ""
     var playing = false
     /// Musique a dit « arrêté » : différent de « on ne sait pas ».
     var stopped = false
@@ -35164,6 +35548,7 @@ enum MusicFeed {
         a.title = text(info["Name"])
         a.artist = text(info["Artist"])
         a.album = text(info["Album"])
+        a.genre = text(info["Genre"])
 
         let state = text(info["Player State"]).lowercased()
         a.playing = state == "playing"
@@ -46237,11 +46622,25 @@ final class NotchChrome: NSView {
             eqClock += 1.0 / 30.0
             let f: [CGFloat] = [5.3, 7.1, 4.3, 8.7]
             let ph: [CGFloat] = [0, 1.7, 0.9, 2.4]
-            for i in eqLevels.indices {
-                var v = 0.5 + 0.34 * sin(eqClock * f[i] + ph[i])
-                        + 0.16 * sin(eqClock * f[(i + 2) % 4] * 0.37)
-                v += CGFloat.random(in: -0.06...0.06)
-                eqLevels[i] = max(0.12, min(1, eqLevels[i] * 0.45 + v * 0.55))
+            let ctl = BudAvatarController.shared
+            if let d = ctl.dance, !ctl.reduceMotion {
+                // Au tempo de la danse : chaque temps relance les barres,
+                // qui retombent avant le suivant.
+                let beat = (CACurrentMediaTime() - d.anchor) * d.bpm / 60
+                let frac = CGFloat(beat - floor(beat))
+                let env = exp(-frac * 3.2)
+                let weight: [CGFloat] = [0.95, 0.62, 1.0, 0.74]
+                for i in eqLevels.indices {
+                    let v = 0.16 + 0.74 * env * weight[i] + 0.10 * sin(eqClock * f[i] + ph[i])
+                    eqLevels[i] = max(0.12, min(1, eqLevels[i] * 0.3 + v * 0.7))
+                }
+            } else {
+                for i in eqLevels.indices {
+                    var v = 0.5 + 0.34 * sin(eqClock * f[i] + ph[i])
+                            + 0.16 * sin(eqClock * f[(i + 2) % 4] * 0.37)
+                    v += CGFloat.random(in: -0.06...0.06)
+                    eqLevels[i] = max(0.12, min(1, eqLevels[i] * 0.45 + v * 0.55))
+                }
             }
             marquee += 0.9
         }

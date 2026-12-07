@@ -21,6 +21,12 @@ struct NowPlaying {
     var title = ""
     var artist = ""
     var album = ""
+    /// Le genre du morceau (« Pop », « Hip-Hop/Rap »…), pour le style de
+    /// danse de BUD ; vide s'il n'est pas connu.
+    var genre = ""
+    /// La balise BPM du morceau ; 0 quand elle n'est pas renseignée (le
+    /// cas de la plupart des morceaux d'Apple Music).
+    var bpm = 0
     var position: Double = 0
     var duration: Double = 0
     var volume: Int = 50
@@ -85,8 +91,10 @@ struct NowPlaying {
         if scriptSpoke {
             if duration <= 0 { duration = a.duration }
             if album.isEmpty { album = a.album }
+            if genre.isEmpty { genre = a.genre }
             return
         }
+        genre = a.genre
         source = .feed
         title = a.title
         artist = a.artist
@@ -242,6 +250,8 @@ enum MusicBridge {
         set budShuffle to "unknown"
         set budRepeat to "unknown"
         set budIdent to ""
+        set budGenre to ""
+        set budBPM to 0
         try
             set budState to (player state as text)
         end try
@@ -267,11 +277,17 @@ enum MusicBridge {
             try
                 set budIdent to (persistent ID of budItem as text)
             end try
+            try
+                set budGenre to (genre of budItem as text)
+            end try
+            try
+                set budBPM to (bpm of budItem as integer)
+            end try
         end try
         set budOut to budState & "|~|" & budName & "|~|" & budArtist & "|~|" & budAlbum
         set budOut to budOut & "|~|" & (budPos as text) & "|~|" & (budDur as text)
         set budOut to budOut & "|~|" & (budVol as text) & "|~|" & budShuffle & "|~|" & budRepeat
-        set budOut to budOut & "|~|" & budIdent
+        set budOut to budOut & "|~|" & budIdent & "|~|" & budGenre & "|~|" & (budBPM as text)
         return budOut
     end tell
     """
@@ -335,6 +351,10 @@ enum MusicBridge {
                 n.modesKnown = sh != "unknown" && rp != "unknown"
                 n.shuffle = sh.contains("true")
                 n.repeatMode = n.modesKnown ? rp : "off"
+                if p.count >= 12 {
+                    n.genre = clean(p[10])
+                    n.bpm = max(0, Int(num(p[11])))
+                }
                 let ident = clean(p[9])
                 n.trackKey = ident.isEmpty
                     ? (n.title.isEmpty ? "" : "\(n.title)|\(n.artist)|\(n.album)")

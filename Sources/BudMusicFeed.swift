@@ -34,6 +34,8 @@ struct MusicAnnounce {
     var title = ""
     var artist = ""
     var album = ""
+    /// Le genre, que Musique met dans sa notification.
+    var genre = ""
     var playing = false
     /// Musique a dit « arrêté » : différent de « on ne sait pas ».
     var stopped = false
@@ -92,6 +94,7 @@ enum MusicFeed {
         a.title = text(info["Name"])
         a.artist = text(info["Artist"])
         a.album = text(info["Album"])
+        a.genre = text(info["Genre"])
 
         let state = text(info["Player State"]).lowercased()
         a.playing = state == "playing"

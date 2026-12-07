@@ -997,6 +997,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         n.title = a.title
         n.artist = a.artist
         n.album = a.album
+        n.genre = a.genre
         n.playing = a.playing
         n.duration = a.duration
         n.trackKey = a.trackKey
@@ -1011,10 +1012,14 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             nowPlayingTitle = line
             chrome.nowPlaying = line
         }
+        // BUD danse : le style vient du genre, le tempo de la balise BPM
+        // (sinon du genre), les temps de la position de lecture.
+        BudAvatarController.shared.setMusic(n.playing, genre: n.genre, bpmTag: n.bpm,
+                                            position: n.playing && n.positionKnown ? n.position : nil,
+                                            track: n.trackKey)
         if chrome.musicPlaying != n.playing {
             chrome.musicPlaying = n.playing
             avatar?.musicPlaying = n.playing
-            BudAvatarController.shared.setMusic(n.playing)
             chrome.needsDisplay = true
         }
 
