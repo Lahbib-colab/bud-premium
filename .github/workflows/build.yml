@@ -204,7 +204,12 @@ jobs:
   release:
     name: Publier la version
     needs: compile
-    if: github.event_name != 'pull_request'
+    # Une compilation en échec bloque la publication. Une branche de la
+    # matrice annulée faute de machine (« The job was not acquired by
+    # Runner… capacity constraints », fréquent sur macos-15) ne la bloque
+    # pas : le job de publication recompile tout de toute façon. Une
+    # exécution annulée à la main ne publie rien (!cancelled()).
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.compile.result != 'failure' }}
     runs-on: macos-latest   # macos-15 manque souvent de machines disponibles
     timeout-minutes: 40
     permissions:
