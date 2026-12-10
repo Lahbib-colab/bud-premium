@@ -86,4 +86,25 @@ do {
     check(false, "enregistrement : \(error)")
 }
 
+// ── IMAP : déplacement vers les indésirables ──
+let spam = IMAPReply.listEntry(#"* LIST (\HasNoChildren \Junk) "/" "[Gmail]/Spam""#)
+check(spam?.name == "[Gmail]/Spam" && spam.map { IMAPReply.has($0, role: "\\Junk") } == true, "LIST : dossier \\Junk trouvé")
+let bin = IMAPReply.listEntry(#"* LIST (\HasNoChildren \Trash) "/" "[Gmail]/Corbeille""#)
+check(bin?.name == "[Gmail]/Corbeille" && bin.map { IMAPReply.has($0, role: "\\trash") } == true, "LIST : corbeille en français, rôle sans casse")
+check(IMAPReply.listEntry(#"* LIST (\HasNoChildren) "/" "INBOX""#).map { IMAPReply.has($0, role: "\\Junk") } == false, "LIST : INBOX n'est pas \\Junk")
+let lit = IMAPReply.listEntry(#"* LIST (\Junk) "/" {14}"#)
+check(lit?.literal == 14 && lit?.name == nil, "LIST : nom en littéral annoncé")
+check(IMAPReply.listEntry(#"* LIST (\Junk) NIL Junk"#)?.name == "Junk", "LIST : délimiteur NIL, nom nu")
+check(IMAPReply.listEntry(#"* LIST (\Junk) "/" "Dossier \"cité\"""#)?.name == #"Dossier "cité""#, "LIST : guillemets échappés")
+check(IMAPReply.listEntry("* SEARCH 1 2") == nil, "une autre réponse n'est pas un LIST")
+check(IMAPReply.searchUIDs("* SEARCH 12 15 18") == ["12", "15", "18"], "SEARCH : trois UID")
+check(IMAPReply.searchUIDs("* SEARCH") == [], "SEARCH : aucun message")
+check(IMAPReply.tagged("q5 NO [TRYCREATE] Folder doesn't exist (Failure)", tag: "q5") == .no, "statut NO")
+check(IMAPReply.tagged("q15 OK done", tag: "q1") == nil, "q15 n'est pas la réponse de q1")
+check(IMAPReply.reason("q5 NO [TRYCREATE] Folder doesn't exist (Failure)", tag: "q5") == "[TRYCREATE] Folder doesn't exist",
+      "motif rendu tel quel, sans étiquette")
+check(IMAPReply.missingFolder("q5 NO [TRYCREATE] Folder doesn't exist"), "TRYCREATE : dossier absent")
+check(!IMAPReply.missingFolder("q5 NO [OVERQUOTA] Account exceeded command or bandwidth limits"), "quota : pas un dossier absent")
+check(IMAPReply.code("q4 BAD [CLIENTBUG] Invalid arguments") == "CLIENTBUG", "code entre crochets")
+
 exit(failed ? 1 : 0)

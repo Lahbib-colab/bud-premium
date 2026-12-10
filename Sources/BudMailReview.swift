@@ -303,7 +303,7 @@ final class MailReviewSheet: NSView {
                 s.finish(m, "✕ Échec : \(e)", ok: false)
             } else {
                 MailTrust.shared.block(address: address, domain: domain)
-                s.finish(m, "✓ \(who) bloqué : \(uids.count) message\(uids.count > 1 ? "s" : "") déplacé\(uids.count > 1 ? "s" : "") dans les indésirables.", ok: true)
+                s.finish(m, "✓ \(who) bloqué : \(uids.count) message\(uids.count > 1 ? "s" : "") déplacé\(uids.count > 1 ? "s" : "") dans les indésirables ; ses prochains messages y iront aussi.", ok: true)
                 s.onRemoved?(Set(uids))
                 s.onTrustChanged?()
             }

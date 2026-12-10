@@ -165,7 +165,7 @@ jobs:
       - name: Test du Workspace (grille, câbles, profils, IMAP IDLE)
         if: matrix.os == 'macos-latest'
         run: |
-          xcrun swiftc -O Sources/BudWorkspaceModel.swift Tests/workspace/main.swift -o "$RUNNER_TEMP/wstest"
+          xcrun swiftc -O Sources/BudWorkspaceModel.swift Sources/BudIMAPMove.swift Tests/workspace/main.swift -o "$RUNNER_TEMP/wstest"
           "$RUNNER_TEMP/wstest"
 
       - name: Test de Santé du Mac (tampon de 60, fenêtre de 15 s, sourdine, courbe)

@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.50 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.51 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -13416,7 +13416,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.50"
+let budVersion = "26.51"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -21643,22 +21643,40 @@ enum GmailClient {
     }
 
     static func quarantine(user: String, auth: GmailAuthMode, uids: [String]) -> String? {
-        move(user: user, auth: auth, uids: uids, role: "\\Junk", fallback: "[Gmail]/Spam")
+        move(user: user, auth: auth, uids: uids, role: "\\Junk", label: "\\Spam",
+             folderName: "Spam", fallback: "[Gmail]/Spam")
     }
 
     /// Déplace des messages vers la corbeille du compte. Un courriel n'est
     /// jamais effacé : il va dans la corbeille, où le serveur le gardera le
     /// temps qu'il voudra, et d'où l'utilisateur peut le reprendre.
     static func trash(user: String, auth: GmailAuthMode, uids: [String]) -> String? {
-        move(user: user, auth: auth, uids: uids, role: "\\Trash", fallback: "[Gmail]/Trash")
+        move(user: user, auth: auth, uids: uids, role: "\\Trash", label: "\\Trash",
+             folderName: "Corbeille", fallback: "[Gmail]/Trash")
     }
 
-    /// Le déplacement, commun aux deux. Le dossier est demandé au serveur
-    /// par son rôle : son nom est localisé, et le deviner marcherait chez
-    /// Gmail en anglais et nulle part ailleurs.
+    /// Le déplacement, commun aux deux.
+    ///
+    /// 1. Le dossier est demandé au serveur par son rôle (`\Junk`,
+    ///    `\Trash`) : son nom est localisé (« [Gmail]/Corbeille » en
+    ///    français), et le deviner ne marche qu'en anglais.
+    /// 2. On ne garde que les messages encore dans la boîte : un message
+    ///    déjà classé ailleurs (par le filtre de Gmail, sur le téléphone)
+    ///    n'est pas un échec.
+    /// 3. `UID MOVE`, sinon `UID COPY` + `UID EXPUNGE` de ces seuls
+    ///    messages (un `EXPUNGE` nu purgerait tout ce qui est marqué
+    ///    supprimé dans la boîte, pas seulement les nôtres).
+    /// 4. Chez Gmail, si le dossier est masqué dans IMAP (Paramètres ›
+    ///    Libellés › « Afficher dans IMAP » décoché) ou refuse la copie :
+    ///    le libellé système (`X-GM-LABELS \Spam` / `\Trash`), qui
+    ///    classe le message comme le ferait le bouton de Gmail.
+    /// 5. Vérification : une nouvelle recherche dans la boîte. Seul ce
+    ///    qui en est vraiment sorti compte comme déplacé ; sinon BUD rend
+    ///    la réponse exacte du serveur.
     private static func move(user: String, auth: GmailAuthMode, uids: [String],
-                             role: String, fallback: String) -> String? {
-        guard !uids.isEmpty else { return nil }
+                             role: String, label: String, folderName: String, fallback: String) -> String? {
+        let wanted = uids.filter { Int($0) != nil }
+        guard !wanted.isEmpty else { return uids.isEmpty ? nil : "Identifiants de message illisibles." }
         guard let s = TLSLineSocket(host: imapHost, port: 993) else { return "IMAP injoignable." }
         defer { s.close() }
         _ = s.readLine()
@@ -21675,45 +21693,89 @@ enum GmailClient {
         }
         guard logged else { return "Identifiants refusés." }
 
-        var junk = ""
-        s.write("q2 LIST (SPECIAL-USE) \"\" \"*\"")
-        while let l = s.readLine() {
-            if l.hasPrefix("q2 ") { break }
-            if l.contains(role), let last = l.range(of: "\"", options: .backwards) {
-                let head = l[l.startIndex..<last.lowerBound]
-                if let open = head.range(of: "\"", options: .backwards) {
-                    junk = String(head[open.upperBound...])
+        /// Envoie une commande, rend son statut et sa dernière ligne.
+        var n = 1
+        func command(_ text: String, untagged: ((String) -> Void)? = nil) -> (IMAPReply.Status?, String) {
+            n += 1
+            let tag = "q\(n)"
+            s.write("\(tag) \(text)")
+            while let l = s.readLine(timeout: 40) {
+                if let st = IMAPReply.tagged(l, tag: tag) { return (st, IMAPReply.reason(l, tag: tag)) }
+                untagged?(l)
+            }
+            return (nil, "pas de réponse du serveur")
+        }
+
+        // 1. Le dossier, par son rôle.
+        func findFolder(_ cmd: String) -> String? {
+            var found: String?
+            var pendingLiteral = false
+            _ = command(cmd) { l in
+                if pendingLiteral { if found == nil { found = l }; pendingLiteral = false; return }
+                guard let e = IMAPReply.listEntry(l), IMAPReply.has(e, role: role) else { return }
+                if let name = e.name { if found == nil { found = name } } else if e.literal != nil { pendingLiteral = true }
+            }
+            return found
+        }
+        let folder = findFolder("LIST (SPECIAL-USE) \"\" \"*\"") ?? findFolder("LIST \"\" \"*\"")
+
+        let sel = command("SELECT INBOX")
+        guard sel.0 == .ok else { s.write("q99 LOGOUT"); return "Gmail n'a pas ouvert la boîte de réception (\(sel.1))." }
+
+        // 2. Ce qui est encore dans la boîte.
+        func present(_ set: [String]) -> [String]? {
+            var hits: [String] = []
+            let r = command("UID SEARCH UID \(set.joined(separator: ","))") { l in
+                if let u = IMAPReply.searchUIDs(l) { hits += u }
+            }
+            return r.0 == .ok ? hits.filter { set.contains($0) } : nil
+        }
+        var left = present(wanted) ?? wanted
+        guard !left.isEmpty else { s.write("q99 LOGOUT"); return nil }
+
+        var notes: [String] = []
+        var folderMissing = folder == nil
+        // 3. Déplacement dans le dossier.
+        let target = folder ?? fallback
+        let quoted = "\"" + target.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        if folder != nil {
+            let mv = command("UID MOVE \(left.joined(separator: ",")) \(quoted)")
+            if mv.0 != .ok {
+                let cp = command("UID COPY \(left.joined(separator: ",")) \(quoted)")
+                if cp.0 == .ok {
+                    let set = left.joined(separator: ",")
+                    _ = command("UID STORE \(set) +FLAGS.SILENT (\\Deleted)")
+                    _ = command("UID EXPUNGE \(set)")
+                } else {
+                    notes.append("« \(target) » : \(mv.1)" + (cp.1 != mv.1 ? " / \(cp.1)" : ""))
+                    if IMAPReply.missingFolder(mv.1) || IMAPReply.missingFolder(cp.1) { folderMissing = true }
                 }
             }
+            left = present(left) ?? left
         }
-        if junk.isEmpty { junk = fallback }
 
-        s.write("q3 SELECT INBOX")
-        while let l = s.readLine() { if l.hasPrefix("q3 ") { break } }
-
-        let set = uids.joined(separator: ",")
-        var moved = false
-        s.write("q4 UID MOVE \(set) \"\(junk)\"")
-        while let l = s.readLine() {
-            if l.hasPrefix("q4 OK") { moved = true; break }
-            if l.hasPrefix("q4 NO") || l.hasPrefix("q4 BAD") { break }
-        }
-        if !moved {
-            // Serveur sans UID MOVE : copie, marquage, purge.
-            s.write("q5 UID COPY \(set) \"\(junk)\"")
-            var copied = false
-            while let l = s.readLine() {
-                if l.hasPrefix("q5 OK") { copied = true; break }
-                if l.hasPrefix("q5 NO") || l.hasPrefix("q5 BAD") { break }
+        // 4. Gmail : le libellé système, si le dossier manque ou refuse.
+        if !left.isEmpty {
+            let set = left.joined(separator: ",")
+            let lb = command("UID STORE \(set) +X-GM-LABELS (\(label))")
+            if lb.0 == .ok {
+                // Pas de retrait forcé du libellé « Boîte de réception » :
+                // si Gmail n'a pas classé le message, il ne doit pas
+                // disparaître dans les archives à la place. On le dit.
+                left = present(left) ?? left
+            } else {
+                notes.append("libellé \(label) : \(lb.1)")
             }
-            guard copied else { s.write("q9 LOGOUT"); return "Le dossier « \(junk) » a refusé la copie." }
-            s.write("q6 UID STORE \(set) +FLAGS (\\Deleted)")
-            while let l = s.readLine() { if l.hasPrefix("q6 ") { break } }
-            s.write("q7 EXPUNGE")
-            while let l = s.readLine() { if l.hasPrefix("q7 ") { break } }
         }
-        s.write("q9 LOGOUT")
-        return nil
+        s.write("q99 LOGOUT")
+
+        guard !left.isEmpty else { return nil }
+        let count = left.count == wanted.count ? "Aucun message déplacé" : "\(left.count) message\(left.count > 1 ? "s" : "") sur \(wanted.count) toujours dans la boîte"
+        var msg = "\(count). Réponse de Gmail : " + (notes.isEmpty ? "acceptée, mais les messages sont restés dans la boîte" : notes.joined(separator: " ; "))
+        if folderMissing {
+            msg += ". Le dossier « \(folderName) » n'est pas visible en IMAP : dans Gmail › Paramètres › Libellés, cochez « Afficher dans IMAP » pour \(folderName)"
+        }
+        return msg
     }
 
     private static func b64(_ s: String) -> String { Data(s.utf8).base64EncodedString() }
@@ -27321,6 +27383,110 @@ final class HouseVolumeView: NSView {
     }
 }
 EOF_BUDHOUSED_SWIFT
+
+cat << 'EOF_BUDIMAPMOVE_SWIFT' > "$SRC_DIR/BudIMAPMove.swift"
+import Foundation
+
+// ═══════════════════════════════════════════════════════════
+//  IMAP — lecture des réponses pour déplacer un message
+//
+//  Le déplacement vers les indésirables (ou la corbeille) dépend de
+//  trois réponses du serveur : la liste des dossiers (où est le
+//  dossier « \Junk » ?), le résultat d'une recherche par UID (le
+//  message est-il encore dans la boîte ?), et le motif d'un refus,
+//  à montrer tel quel plutôt qu'un message inventé.
+//
+//  Fichier sans dépendance, testé en CI (Tests/workspace).
+// ═══════════════════════════════════════════════════════════
+
+enum IMAPReply {
+    /// Une ligne `* LIST (\HasNoChildren \Junk) "/" "[Gmail]/Spam"`.
+    /// `literal` : le nom arrive sur la ligne suivante (`{12}`), cas des
+    /// noms non ASCII chez certains serveurs.
+    struct ListEntry: Equatable {
+        var attributes: [String]
+        var name: String?
+        var literal: Int?
+    }
+
+    static func listEntry(_ line: String) -> ListEntry? {
+        let up = line.uppercased()
+        guard up.hasPrefix("* LIST ") || up.hasPrefix("* XLIST ") else { return nil }
+        guard let open = line.firstIndex(of: "("), let close = line[open...].firstIndex(of: ")") else { return nil }
+        let attrs = line[line.index(after: open)..<close].split(separator: " ").map(String.init)
+        var rest = line[line.index(after: close)...].trimmingCharacters(in: .whitespaces)
+        // Le délimiteur : "/" ou NIL.
+        if rest.hasPrefix("\"") {
+            let afterQuote = rest.index(after: rest.startIndex)
+            if let end = rest[afterQuote...].firstIndex(of: "\"") {
+                rest = String(rest[rest.index(after: end)...]).trimmingCharacters(in: .whitespaces)
+            }
+        } else if rest.uppercased().hasPrefix("NIL") {
+            rest = String(rest.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+        }
+        if rest.hasPrefix("{"), rest.hasSuffix("}"), let n = Int(rest.dropFirst().dropLast()) {
+            return ListEntry(attributes: attrs, name: nil, literal: n)
+        }
+        if rest.hasPrefix("\""), rest.hasSuffix("\""), rest.count >= 2 {
+            var name = String(rest.dropFirst().dropLast())
+            name = name.replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
+            return ListEntry(attributes: attrs, name: name, literal: nil)
+        }
+        return ListEntry(attributes: attrs, name: rest.isEmpty ? nil : rest, literal: nil)
+    }
+
+    /// Vrai si l'entrée porte le rôle demandé (`\Junk`, `\Trash`), sans
+    /// tenir compte de la casse.
+    static func has(_ e: ListEntry, role: String) -> Bool {
+        e.attributes.contains { $0.caseInsensitiveCompare(role) == .orderedSame }
+    }
+
+    /// Les numéros d'une ligne `* SEARCH 12 15 18`.
+    static func searchUIDs(_ line: String) -> [String]? {
+        guard line.uppercased().hasPrefix("* SEARCH") else { return nil }
+        return line.split(separator: " ").dropFirst(2).map(String.init).filter { Int($0) != nil }
+    }
+
+    /// Le statut d'une réponse étiquetée : `q4 OK …`, `q4 NO …`, `q4 BAD …`.
+    enum Status: Equatable { case ok, no, bad }
+
+    static func tagged(_ line: String, tag: String) -> Status? {
+        guard line.hasPrefix(tag + " ") else { return nil }
+        let rest = line.dropFirst(tag.count + 1).uppercased()
+        if rest.hasPrefix("OK") { return .ok }
+        if rest.hasPrefix("NO") { return .no }
+        if rest.hasPrefix("BAD") { return .bad }
+        return nil
+    }
+
+    /// Le motif donné par le serveur, sans l'étiquette ni le statut :
+    /// « q5 NO [TRYCREATE] Folder doesn't exist (Failure) » →
+    /// « [TRYCREATE] Folder doesn't exist ».
+    static func reason(_ line: String, tag: String) -> String {
+        var r = Substring(line)
+        if r.hasPrefix(tag + " ") { r = r.dropFirst(tag.count + 1) }
+        for s in ["OK ", "NO ", "BAD "] where r.uppercased().hasPrefix(s) { r = r.dropFirst(s.count); break }
+        var out = r.trimmingCharacters(in: .whitespaces)
+        for suffix in [" (Failure)", " (Success)"] where out.hasSuffix(suffix) { out = String(out.dropLast(suffix.count)) }
+        return out.isEmpty ? "sans motif" : out
+    }
+
+    /// Le code entre crochets, s'il y en a un : TRYCREATE, NONEXISTENT…
+    static func code(_ line: String) -> String? {
+        guard let o = line.firstIndex(of: "["), let c = line[o...].firstIndex(of: "]") else { return nil }
+        let inside = line[line.index(after: o)..<c]
+        return inside.split(separator: " ").first.map { String($0).uppercased() }
+    }
+
+    /// Un dossier introuvable côté serveur.
+    static func missingFolder(_ line: String) -> Bool {
+        if let c = code(line), c == "TRYCREATE" || c == "NONEXISTENT" { return true }
+        let l = line.lowercased()
+        return l.contains("doesn't exist") || l.contains("does not exist") || l.contains("unknown mailbox")
+            || l.contains("no such mailbox") || l.contains("folder not found")
+    }
+}
+EOF_BUDIMAPMOVE_SWIFT
 
 cat << 'EOF_BUDINTENTS_SWIFT' > "$SRC_DIR/BudIntents.swift"
 import Cocoa
@@ -34027,7 +34193,7 @@ final class MailReviewSheet: NSView {
                 s.finish(m, "✕ Échec : \(e)", ok: false)
             } else {
                 MailTrust.shared.block(address: address, domain: domain)
-                s.finish(m, "✓ \(who) bloqué : \(uids.count) message\(uids.count > 1 ? "s" : "") déplacé\(uids.count > 1 ? "s" : "") dans les indésirables.", ok: true)
+                s.finish(m, "✓ \(who) bloqué : \(uids.count) message\(uids.count > 1 ? "s" : "") déplacé\(uids.count > 1 ? "s" : "") dans les indésirables ; ses prochains messages y iront aussi.", ok: true)
                 s.onRemoved?(Set(uids))
                 s.onTrustChanged?()
             }
@@ -34280,10 +34446,43 @@ final class MailSync {
     /// Les derniers arrivés, pour le Workspace et Cybersécurité.
     private(set) var lastFresh: [MailMessage] = []
 
-    private func announce(fresh: [MailMessage]) {
+    private func announce(fresh incoming: [MailMessage]) {
+        // Un expéditeur que vous avez bloqué : ses nouveaux messages
+        // partent dans les indésirables du compte dès leur arrivée, comme
+        // le ferait le blocage de Gmail. C'est votre décision, prise une
+        // fois ; elle s'applique ici, et chaque déplacement est noté.
+        let blocked = incoming.filter { m in
+            !m.uid.isEmpty && MailTrust.shared.isBlocked(address: m.address, domain: MailGuard.domain(of: m.address.lowercased()))
+        }
+        let fresh = incoming.filter { m in !blocked.contains { $0.uid == m.uid } }
+        if !blocked.isEmpty { moveBlocked(blocked) }
         lastFresh = fresh
         NotificationCenter.default.post(name: .budMailSynced, object: nil,
                                         userInfo: ["fresh": fresh.count])
+    }
+
+    private func moveBlocked(_ list: [MailMessage]) {
+        let uids = list.map { $0.uid }
+        let who = Array(Set(list.map { $0.address.lowercased() })).sorted().joined(separator: ", ")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let err = MailRouter.quarantine(uids)
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                let n = uids.count
+                if let e = err {
+                    BudWorkspace.shared.record("security", .alert, "Expéditeur bloqué : déplacement refusé", e)
+                    return
+                }
+                var c = s.cached
+                c.messages.removeAll { uids.contains($0.uid) }
+                s.cached = c
+                s.persist()
+                s.onUpdate?(c)
+                BudWorkspace.shared.record("security", .info,
+                                           "\(n) message\(n > 1 ? "s" : "") bloqué\(n > 1 ? "s" : "") mis en indésirables",
+                                           who)
+            }
+        }
     }
 
     /// Démarre le sondage de fond.

@@ -2,6 +2,21 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.51 — Indésirables et blocage : réparés
+
+« ✕ Échec : Le dossier « [Gmail]/Spam » a refusé la copie » : la mise en indésirables et le blocage d'un expéditeur échouaient sans dire pourquoi.
+
+- **Le déplacement est refait de bout en bout.**
+  1. Le dossier est cherché par son rôle (`\Junk`, `\Trash`), puis par une seconde liste si la première échoue.
+  2. BUD ne garde que les messages encore dans la boîte : un message déjà classé par Gmail ou sur le téléphone n'est plus un échec.
+  3. `UID MOVE`, sinon `UID COPY` puis `UID EXPUNGE` de ces seuls messages. L'ancien `EXPUNGE` purgeait tout ce qui était marqué supprimé dans la boîte.
+  4. **Repli propre à Gmail** : si le dossier Spam est masqué dans IMAP ou refuse la copie, BUD pose le libellé système `\Spam` (ou `\Trash`), comme le bouton « Spam » de Gmail.
+  5. **Vérification** : une nouvelle recherche dans la boîte. Seuls les messages réellement sortis comptent comme déplacés.
+- **Un refus montre la réponse exacte de Gmail.** Si le dossier n'est pas visible en IMAP, BUD indique le réglage : Gmail › Paramètres › Libellés › « Afficher dans IMAP ».
+- La corbeille profite des mêmes réparations (son nom français, « [Gmail]/Corbeille », est trouvé par son rôle).
+- **Bloquer agit aussi sur l'avenir** : les nouveaux messages d'un expéditeur ou d'un domaine bloqué partent dans les indésirables dès leur arrivée. Chaque déplacement est noté dans le tiroir du Workspace, et un refus du serveur aussi.
+- Vérifié en CI : lecture des réponses LIST (rôle, nom français, littéral, guillemets, NIL), SEARCH, statuts et motifs de refus.
+
 ## 26.50 — Santé du Mac : les apps trop gourmandes, en direct
 
 Un nouvel agent, **Santé du Mac**, dans le Flux et sur le canevas du Workspace.

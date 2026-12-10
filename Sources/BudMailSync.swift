@@ -201,10 +201,43 @@ final class MailSync {
     /// Les derniers arrivés, pour le Workspace et Cybersécurité.
     private(set) var lastFresh: [MailMessage] = []
 
-    private func announce(fresh: [MailMessage]) {
+    private func announce(fresh incoming: [MailMessage]) {
+        // Un expéditeur que vous avez bloqué : ses nouveaux messages
+        // partent dans les indésirables du compte dès leur arrivée, comme
+        // le ferait le blocage de Gmail. C'est votre décision, prise une
+        // fois ; elle s'applique ici, et chaque déplacement est noté.
+        let blocked = incoming.filter { m in
+            !m.uid.isEmpty && MailTrust.shared.isBlocked(address: m.address, domain: MailGuard.domain(of: m.address.lowercased()))
+        }
+        let fresh = incoming.filter { m in !blocked.contains { $0.uid == m.uid } }
+        if !blocked.isEmpty { moveBlocked(blocked) }
         lastFresh = fresh
         NotificationCenter.default.post(name: .budMailSynced, object: nil,
                                         userInfo: ["fresh": fresh.count])
+    }
+
+    private func moveBlocked(_ list: [MailMessage]) {
+        let uids = list.map { $0.uid }
+        let who = Array(Set(list.map { $0.address.lowercased() })).sorted().joined(separator: ", ")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let err = MailRouter.quarantine(uids)
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                let n = uids.count
+                if let e = err {
+                    BudWorkspace.shared.record("security", .alert, "Expéditeur bloqué : déplacement refusé", e)
+                    return
+                }
+                var c = s.cached
+                c.messages.removeAll { uids.contains($0.uid) }
+                s.cached = c
+                s.persist()
+                s.onUpdate?(c)
+                BudWorkspace.shared.record("security", .info,
+                                           "\(n) message\(n > 1 ? "s" : "") bloqué\(n > 1 ? "s" : "") mis en indésirables",
+                                           who)
+            }
+        }
     }
 
     /// Démarre le sondage de fond.
