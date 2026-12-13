@@ -2,6 +2,16 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.52 — BUD ne reste plus fermé après un plantage
+
+« BUD se ferme seul au bout d'un certain temps. »
+
+- **Relance automatique** : un petit veilleur attend la fin de BUD et le rouvre s'il a planté. Jamais après « Quitter BUD », une mise à jour ou un arrêt forcé. Au troisième plantage en 10 minutes, plus de relance : une boucle de plantages ne tourne pas indéfiniment.
+- **Le plantage est capté et raconté.** Signaux (accès mémoire, erreur interne Swift — SIGILL sur Mac Intel, SIGTRAP sur Apple Silicon —, abandon) et exceptions non rattrapées sont écrits dans un journal, sur une pile à part pour capter aussi un débordement de pile. macOS produit toujours son propre rapport.
+- **Au lancement suivant**, BUD le dit (ligne d'état, tiroir du Workspace) et écrit **« Dernier plantage.txt »** dans son dossier : le signal, la pile d'appels, et le résumé du rapport de macOS (type d'exception, fonctions du fil qui a planté). C'est le fichier à transmettre pour corriger la cause exacte.
+- **Connexion Gmail** : une réponse arrivée juste après un délai d'attente était perdue, et écrite depuis un autre fil sans verrou. Le tampon est maintenant protégé, et rien n'est perdu.
+- **Musique et météo** : une valeur infinie ou invalide (« inf », « nan ») venue d'AppleScript ou d'Open-Meteo faisait planter la conversion en entier. Elle vaut désormais 0.
+
 ## 26.51 — Indésirables et blocage : réparés
 
 « ✕ Échec : Le dossier « [Gmail]/Spam » a refusé la copie » : la mise en indésirables et le blocage d'un expéditeur échouaient sans dire pourquoi.

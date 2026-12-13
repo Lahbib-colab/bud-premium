@@ -355,7 +355,10 @@ final class WeatherService {
             fmt.dateFormat = f
             return fmt.date(from: s)
         }
-        func num(_ a: Any?) -> Double { (a as? NSNumber)?.doubleValue ?? 0 }
+        func num(_ a: Any?) -> Double {
+            let v = (a as? NSNumber)?.doubleValue ?? 0
+            return v.isFinite && abs(v) < 1e9 ? v : 0
+        }
 
         var hours: [WeatherHour] = []
         if let h = o["hourly"] as? [String: Any],

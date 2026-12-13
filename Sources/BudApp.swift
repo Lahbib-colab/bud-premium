@@ -182,6 +182,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     // ═══════════ Lancement ═══════════
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Avant tout le reste : capter un plantage, raconter le précédent.
+        BudCrashGuard.install()
         // Le menu Édition, invisible mais consulté : c'est lui qui donne
         // ⌘C ⌘V ⌘X ⌘A ⌘Z à tous les champs de texte de BUD.
         StandardEditing.installMainMenu()
@@ -271,6 +273,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // Micro coupé net, même au milieu d'une écoute.
         MusicRecognitionService.shared.cancel()
         BudStore.shared.save(state)
+        // Sortie voulue : pas de récit au prochain lancement, pas de relance.
+        BudCrashGuard.markCleanExit()
     }
 
     // ═══════════ Thème ═══════════
@@ -1941,6 +1945,17 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // Santé du Mac reprend le seuil d'espace libre des réglages.
         MacHealthMonitor.shared.diskThreshold = { [weak self] in self?.state.lowDiskThreshold ?? 10 }
         ws.setUp()
+        // La session précédente s'est mal terminée : BUD le dit, et garde
+        // le rapport à transmettre (« Dernier plantage.txt »).
+        if let crash = BudCrashGuard.previous {
+            let relaunch = BudCrashGuard.relaunchArmed ? "" : " Plusieurs plantages de suite : pas de relance automatique."
+            ws.record(machealthNode, .alert, "BUD s'est fermé de façon inattendue",
+                      crash.headline + ". Rapport : « Dernier plantage.txt »." + relaunch,
+                      [.openFolder(crash.reportURL)])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                self?.setStatus("BUD s'est fermé de façon inattendue (\(crash.headline)) — rapport enregistré.")
+            }
+        }
         // Le Workspace plein écran (le canevas seul) : il referme d'abord
         // le notch et le popover.
         BudWorkspaceWindowController.onWillOpen = { [weak self] in

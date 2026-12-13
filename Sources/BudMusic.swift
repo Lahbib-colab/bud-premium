@@ -70,7 +70,7 @@ struct NowPlaying {
         return max(0, min(1, position / duration))
     }
     private func mmss(_ t: Double) -> String {
-        let s = max(0, Int(t.rounded()))
+        let s = t.isFinite ? max(0, Int(min(t, 1e7).rounded())) : 0
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 
@@ -229,7 +229,10 @@ enum MusicBridge {
 
     /// AppleScript peut rendre « 12,345 » selon la langue du système.
     private static func num(_ s: String) -> Double {
-        Double(s.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)) ?? 0
+        // « inf », « nan » ou un nombre démesuré venus d'AppleScript : Int()
+        // planterait dessus. On s'en tient aux valeurs finies et raisonnables.
+        let v = Double(s.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)) ?? 0
+        return v.isFinite && abs(v) < 1e9 ? v : 0
     }
 
     private static let sep = "|~|"

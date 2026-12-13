@@ -85,20 +85,44 @@ final class TLSLineSocket {
         }
     }
 
-    private func fill(timeout: TimeInterval) -> Bool {
-        let sem = DispatchSemaphore(value: 0)
-        var chunk: Data?
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { d, _, _, _ in
-            chunk = d
-            sem.signal()
+    // Le tampon est rempli sur la file réseau et lu sur le fil appelant :
+    // tout passe par ce verrou. Une réception arrivée après un délai
+    // écoulé n'est plus perdue (ni écrite sans verrou) : elle attend dans
+    // le tampon, et une seule réception est en cours à la fois.
+    private let lock = NSCondition()
+    private var receiving = false
+    private var ended = false
+
+    private func requestMore() {
+        // Appelé verrou pris.
+        guard !receiving, !ended else { return }
+        receiving = true
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] d, _, complete, error in
+            guard let s = self else { return }
+            s.lock.lock()
+            s.receiving = false
+            if let d = d, !d.isEmpty { s.buffer.append(d) }
+            if complete || error != nil { s.ended = true }
+            s.lock.broadcast()
+            s.lock.unlock()
         }
-        guard sem.wait(timeout: .now() + timeout) == .success,
-              let d = chunk, !d.isEmpty else { return false }
-        buffer.append(d)
+    }
+
+    /// Attend des octets en plus (verrou pris par l'appelant).
+    private func fill(timeout: TimeInterval) -> Bool {
+        let before = buffer.count
+        let deadline = Date().addingTimeInterval(timeout)
+        requestMore()
+        while buffer.count == before {
+            if ended { return false }
+            if !lock.wait(until: deadline) { return buffer.count != before }
+            if buffer.count == before { requestMore() }
+        }
         return true
     }
 
     func readLine(timeout: TimeInterval = 20) -> String? {
+        lock.lock(); defer { lock.unlock() }
         while true {
             if let r = buffer.range(of: Data([13, 10])) {
                 let raw = buffer.subdata(in: buffer.startIndex..<r.lowerBound)
@@ -113,6 +137,7 @@ final class TLSLineSocket {
     /// Un message entier ne se lit pas ligne à ligne — ses octets ne sont
     /// pas forcément de l'UTF-8, et les convertir en chaîne les abîmerait.
     func readBytes(_ n: Int, timeout: TimeInterval = 30) -> Data? {
+        lock.lock(); defer { lock.unlock() }
         while buffer.count < n {
             if !fill(timeout: timeout) { return nil }
         }
