@@ -2,6 +2,14 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.54 — Le glisser-déposer range de nouveau
+
+« Je dépose un fichier du bureau : il n'est pas rangé, rien ne se passe. »
+
+- **La cause** : depuis le Workspace (26.48), une carte en veille refusait *tout* lancement, même ceux que vous demandez. Or aucun profil n'active « Nettoyage & Rangement » : chaque dépôt était refusé, avec pour seule trace une ligne d'état fugitive. La désinstallation d'apps (même agent), et la mise en indésirables depuis le profil Maison (Cybersécurité en veille), étaient bloquées de la même façon.
+- **La règle, désormais** : la veille coupe ce qui tourne **tout seul** (câbles du Workspace, relevés de fond, surveillance), jamais ce que vous demandez. Un glisser-déposer, « Exécuter », une commande du chat, une validation passent toujours. La carte reste en veille ensuite : pas d'activité de fond.
+- Un dépôt pendant un rangement déjà en cours le dit (« Rangement déjà en cours ») au lieu de ne rien faire. Même chose pour tout agent déjà au travail.
+
 ## 26.53 — Glisser-déposer vérifié : rangement sûr, tuiles fiables
 
 Chaque tuile a été revue. Le rangement a maintenant son propre moteur, testé en CI sur de vrais fichiers.

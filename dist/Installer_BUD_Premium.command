@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.53 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.54 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -3391,7 +3391,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         let month = state.sortByMonth ? monthFmt.string(from: Date()) : nil
         let root = sortRootURL
 
-        BudAgentManager.shared.runTask("cleanup", title: "Rangement", then: { [weak self] r in
+        let started = BudAgentManager.shared.runTask("cleanup", title: "Rangement", then: { [weak self] r in
             guard let s = self else { return }
             let ok = r.status == .success || r.status == .warning
             s.coucou(ok ? r.headline : "✕ Échec du rangement", ok ? "" : r.headline, hold: 6, push: true)
@@ -3405,6 +3405,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                     done(s.sortResult(o, root: root))
                 }
             }
+        }
+        if !started {
+            // Un rangement déjà en cours : on le dit, au lieu de ne rien faire.
+            coucou("Rangement déjà en cours", "Redéposez les fichiers quand il sera terminé.", hold: 4)
         }
     }
 
@@ -13447,7 +13451,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.53"
+let budVersion = "26.54"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -18737,9 +18741,10 @@ final class BudAgentManager {
 
     // ── Exécution ──
 
-    func run(_ id: String, then: ((AgentResult) -> Void)? = nil) {
-        guard let a = agent(id) else { return }
-        runTask(id, title: a.name, then: then) { ctx, done in a.run(ctx, done: done) }
+    @discardableResult
+    func run(_ id: String, automatic: Bool = false, then: ((AgentResult) -> Void)? = nil) -> Bool {
+        guard let a = agent(id) else { return false }
+        return runTask(id, title: a.name, automatic: automatic, then: then) { ctx, done in a.run(ctx, done: done) }
     }
 
     /// Fait tourner un travail réel sous le nœud d'un agent : le nœud passe
@@ -18752,16 +18757,26 @@ final class BudAgentManager {
     /// exécution, d'où qu'elle vienne — Flux, chat, notch, câbles.
     var gate: ((String) -> String?)?
 
-    func runTask(_ id: String, title: String, then: ((AgentResult) -> Void)? = nil,
-                 _ work: @escaping (AgentContext, @escaping (AgentResult) -> Void) -> Void) {
-        guard agent(id) != nil, state(id).status != .running else { return }
-        if let why = gate?(id) {
+    ///
+    /// La veille d'une carte (Workspace, profils) coupe ce qui tourne
+    /// TOUT SEUL — câbles, relevés de fond —, jamais ce que vous demandez :
+    /// un glisser-déposer, « Exécuter », une commande du chat passent
+    /// toujours. `automatic` marque un lancement que personne n'a demandé.
+    /// Rend faux si rien n'a été lancé (déjà en cours, ou en veille).
+    @discardableResult
+    func runTask(_ id: String, title: String, automatic: Bool = false, then: ((AgentResult) -> Void)? = nil,
+                 _ work: @escaping (AgentContext, @escaping (AgentResult) -> Void) -> Void) -> Bool {
+        guard agent(id) != nil else { return false }
+        guard state(id).status != .running else {
+            onStatus?("\(agent(id)?.name ?? title) est déjà au travail : attendez la fin, ou arrêtez-le dans le Flux.")
+            return false
+        }
+        if automatic, let why = gate?(id) {
             var st = state(id)
             st.line = why
             states[id] = st
             changed(id)
-            onStatus?(why)
-            return
+            return false
         }
         let a = (name: title, id: id)
         var st = state(id)
@@ -18790,6 +18805,7 @@ final class BudAgentManager {
             }
         }
         work(ctx, finish)
+        return true
     }
 
     func cancel(_ id: String) {
@@ -55406,7 +55422,7 @@ final class BudWorkspace {
         m.gate = { [weak self] id in
             guard let s = self, !s.layout.isEnabled(id) else { return nil }
             let name = m.agent(id)?.name ?? id
-            return "\(name) est en veille : activez-le dans le Workspace, ou changez de profil."
+            return "\(name) est en veille : pas de lancement automatique (activez-le dans le Workspace, ou changez de profil)."
         }
         m.observe { [weak self] id in self?.agentChanged(id) }
         NotificationCenter.default.addObserver(forName: .budMailSynced, object: nil, queue: .main) { [weak self] _ in
@@ -55626,7 +55642,7 @@ final class BudWorkspace {
             let m = BudAgentManager.shared
             guard m.state(to).status != .running else { continue }
             // Le temps que l'impulsion arrive.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { m.run(to) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { m.run(to, automatic: true) }
         }
     }
 

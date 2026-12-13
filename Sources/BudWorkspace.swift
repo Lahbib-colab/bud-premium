@@ -84,7 +84,7 @@ final class BudWorkspace {
         m.gate = { [weak self] id in
             guard let s = self, !s.layout.isEnabled(id) else { return nil }
             let name = m.agent(id)?.name ?? id
-            return "\(name) est en veille : activez-le dans le Workspace, ou changez de profil."
+            return "\(name) est en veille : pas de lancement automatique (activez-le dans le Workspace, ou changez de profil)."
         }
         m.observe { [weak self] id in self?.agentChanged(id) }
         NotificationCenter.default.addObserver(forName: .budMailSynced, object: nil, queue: .main) { [weak self] _ in
@@ -304,7 +304,7 @@ final class BudWorkspace {
             let m = BudAgentManager.shared
             guard m.state(to).status != .running else { continue }
             // Le temps que l'impulsion arrive.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { m.run(to) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { m.run(to, automatic: true) }
         }
     }
 

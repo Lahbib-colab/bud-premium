@@ -2733,7 +2733,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         let month = state.sortByMonth ? monthFmt.string(from: Date()) : nil
         let root = sortRootURL
 
-        BudAgentManager.shared.runTask("cleanup", title: "Rangement", then: { [weak self] r in
+        let started = BudAgentManager.shared.runTask("cleanup", title: "Rangement", then: { [weak self] r in
             guard let s = self else { return }
             let ok = r.status == .success || r.status == .warning
             s.coucou(ok ? r.headline : "✕ Échec du rangement", ok ? "" : r.headline, hold: 6, push: true)
@@ -2747,6 +2747,10 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                     done(s.sortResult(o, root: root))
                 }
             }
+        }
+        if !started {
+            // Un rangement déjà en cours : on le dit, au lieu de ne rien faire.
+            coucou("Rangement déjà en cours", "Redéposez les fichiers quand il sera terminé.", hold: 4)
         }
     }
 

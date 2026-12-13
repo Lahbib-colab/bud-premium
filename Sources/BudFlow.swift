@@ -322,9 +322,10 @@ final class BudAgentManager {
 
     // ── Exécution ──
 
-    func run(_ id: String, then: ((AgentResult) -> Void)? = nil) {
-        guard let a = agent(id) else { return }
-        runTask(id, title: a.name, then: then) { ctx, done in a.run(ctx, done: done) }
+    @discardableResult
+    func run(_ id: String, automatic: Bool = false, then: ((AgentResult) -> Void)? = nil) -> Bool {
+        guard let a = agent(id) else { return false }
+        return runTask(id, title: a.name, automatic: automatic, then: then) { ctx, done in a.run(ctx, done: done) }
     }
 
     /// Fait tourner un travail réel sous le nœud d'un agent : le nœud passe
@@ -337,16 +338,26 @@ final class BudAgentManager {
     /// exécution, d'où qu'elle vienne — Flux, chat, notch, câbles.
     var gate: ((String) -> String?)?
 
-    func runTask(_ id: String, title: String, then: ((AgentResult) -> Void)? = nil,
-                 _ work: @escaping (AgentContext, @escaping (AgentResult) -> Void) -> Void) {
-        guard agent(id) != nil, state(id).status != .running else { return }
-        if let why = gate?(id) {
+    ///
+    /// La veille d'une carte (Workspace, profils) coupe ce qui tourne
+    /// TOUT SEUL — câbles, relevés de fond —, jamais ce que vous demandez :
+    /// un glisser-déposer, « Exécuter », une commande du chat passent
+    /// toujours. `automatic` marque un lancement que personne n'a demandé.
+    /// Rend faux si rien n'a été lancé (déjà en cours, ou en veille).
+    @discardableResult
+    func runTask(_ id: String, title: String, automatic: Bool = false, then: ((AgentResult) -> Void)? = nil,
+                 _ work: @escaping (AgentContext, @escaping (AgentResult) -> Void) -> Void) -> Bool {
+        guard agent(id) != nil else { return false }
+        guard state(id).status != .running else {
+            onStatus?("\(agent(id)?.name ?? title) est déjà au travail : attendez la fin, ou arrêtez-le dans le Flux.")
+            return false
+        }
+        if automatic, let why = gate?(id) {
             var st = state(id)
             st.line = why
             states[id] = st
             changed(id)
-            onStatus?(why)
-            return
+            return false
         }
         let a = (name: title, id: id)
         var st = state(id)
@@ -375,6 +386,7 @@ final class BudAgentManager {
             }
         }
         work(ctx, finish)
+        return true
     }
 
     func cancel(_ id: String) {
