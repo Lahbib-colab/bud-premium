@@ -37,7 +37,7 @@ enum FileOp: String {
     var title: String {
         switch self {
         case .ocr:      return "Texte (OCR)"
-        case .merge:    return "Fusionner les PDF"
+        case .merge:    return "Fusionner en un PDF"
         case .compress: return "Compresser"
         }
     }
@@ -115,9 +115,9 @@ final class FileToolkitAgent: BudAgent {
         let p = NSOpenPanel()
         p.allowsMultipleSelection = true
         p.canChooseDirectories = false
-        p.message = only == .merge ? "Choisissez les PDF à fusionner, dans l'ordre voulu."
+        p.message = only == .merge ? "Choisissez les PDF ou images à fusionner, dans l'ordre voulu."
                                    : "Choisissez des PDF ou des images."
-        let types: [UTType] = only == .merge ? [.pdf] : [.pdf, .image]
+        let types: [UTType] = [.pdf, .image]
         p.allowedContentTypes = types
         NSApp.activate(ignoringOtherApps: true)
         guard p.runModal() == .OK, !p.urls.isEmpty else { return false }
@@ -290,15 +290,32 @@ final class FileToolkitAgent: BudAgent {
     // ─────────────────────────────────────────────────────────
 
     static func merge(_ files: [URL], _ ctx: AgentContext) -> AgentResult {
-        let pdfs = files.filter { pdfExt.contains($0.pathExtension.lowercased()) }
+        // PDF et images, dans l'ordre du dépôt : chaque image devient une
+        // page (orientation appliquée, au format d'une page A4).
+        let pdfs = files.filter { usable($0) }
         guard pdfs.count >= 2 else {
             return AgentResult(status: .failure, expression: .annoyed,
-                               headline: "Il faut au moins deux PDF pour une fusion (\(pdfs.count) reçu\(pdfs.count > 1 ? "s" : "")).")
+                               headline: "Il faut au moins deux PDF ou images pour une fusion (\(pdfs.count) reçu\(pdfs.count > 1 ? "s" : "")).")
         }
         let merged = PDFDocument()
         var before: Int64 = 0
         for (i, u) in pdfs.enumerated() {
+            if ctx.cancelled { break }
             ctx.progress("Assemblage \(i + 1)/\(pdfs.count) : \(u.lastPathComponent)")
+            if !pdfExt.contains(u.pathExtension.lowercased()) {
+                guard let cg = loadImage(u) else {
+                    return AgentResult(status: .failure, expression: .sad, headline: "\(u.lastPathComponent) : image illisible.")
+                }
+                let w = CGFloat(cg.width), h = CGFloat(cg.height)
+                let k = 842 / max(w, h, 1)          // le grand côté d'une page A4, en points
+                let img = NSImage(cgImage: cg, size: NSSize(width: w * k, height: h * k))
+                guard let page = PDFPage(image: img) else {
+                    return AgentResult(status: .failure, expression: .sad, headline: "\(u.lastPathComponent) : conversion en page impossible.")
+                }
+                before += fileSize(u)
+                merged.insert(page, at: merged.pageCount)
+                continue
+            }
             guard let doc = PDFDocument(url: u) else {
                 return AgentResult(status: .failure, expression: .sad, headline: "\(u.lastPathComponent) : PDF illisible.")
             }
@@ -311,13 +328,19 @@ final class FileToolkitAgent: BudAgent {
                 if let page = doc.page(at: p)?.copy() as? PDFPage { merged.insert(page, at: merged.pageCount) }
             }
         }
+        if ctx.cancelled {
+            return AgentResult(status: .failure, expression: .neutral, headline: "Fusion annulée : aucun fichier écrit.")
+        }
+        guard merged.pageCount > 0 else {
+            return AgentResult(status: .failure, expression: .sad, headline: "Aucune page à assembler.")
+        }
         let out = output(for: pdfs[0], suffix: "fusion", ext: "pdf")
         guard merged.write(to: out) else {
             return AgentResult(status: .failure, expression: .sad, headline: "Écriture impossible dans \(out.deletingLastPathComponent().path).")
         }
         let after = fileSize(out)
         return AgentResult(status: .success, expression: .happy,
-                           headline: "\(pdfs.count) PDF fusionnés : \(merged.pageCount) pages, \(formatBytes(after)).",
+                           headline: "\(pdfs.count) fichiers fusionnés en un PDF : \(merged.pageCount) pages, \(formatBytes(after)).",
                            cards: [BudCard(style: .control, icon: "doc.on.doc.fill", title: "FUSION",
                                            value: "\(merged.pageCount) pages",
                                            detail: out.lastPathComponent,
@@ -382,6 +405,11 @@ final class FileToolkitAgent: BudAgent {
                 if compressPDF(u, to: target) { out = target }
                 else { failures.append("\(name) : réécriture impossible (protégé ?)"); continue }
             } else {
+                // Une image animée réencodée en JPEG perdrait son animation.
+                if let src = CGImageSourceCreateWithURL(u as CFURL, nil), CGImageSourceGetCount(src) > 1 {
+                    failures.append("\(name) : image animée, laissée telle quelle")
+                    continue
+                }
                 var alpha = false
                 out = compressImage(u, alpha: &alpha)
                 if out == nil {

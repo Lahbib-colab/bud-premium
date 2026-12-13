@@ -2617,13 +2617,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             holdUntil = Date().addingTimeInterval(60)
             if notchState == .collapsed { setState(.glance) }
         }
-        dropTargets.files = urls.flatMap { u -> [URL] in
-            var isDir: ObjCBool = false
-            // Un dossier compte pour ses fichiers : utile au rangement.
-            if FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue,
-               u.pathExtension.lowercased() != "app" { return expandDropped([u]) }
-            return [u]
-        }
+        // Un dossier compte pour ses fichiers du premier niveau : utile au
+        // rangement, et rapide même pour un gros dossier.
+        dropTargets.files = DropSorter.expand(urls).files
         dropTargets.defaultAction = DropAction(rawValue: state.dropAction) ?? .sort
         dropTargets.frame = host.bounds.insetBy(dx: ear, dy: 0)
         dropTargets.isHidden = false
@@ -2651,12 +2647,24 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// défaut ne s'applique pas (« OCR » sur une archive), le rangement
     /// prend le relais, et on le dit.
     private func handleDrop(_ urls: [URL], at p: NSPoint) {
-        let aimed = dropTargets.action(at: host.convert(p, to: dropTargets))
+        let local = host.convert(p, to: dropTargets)
+        let aimed = dropTargets.action(at: local)
+        // Lâché sur une tuile grisée : on ne fait pas autre chose à la
+        // place (l'action par défaut, le rangement) — on dit pourquoi.
+        let grey = aimed == nil ? dropTargets.tile(at: local) : nil
         dragExit()
-        let files = expandDropped(urls)
+        let expanded = DropSorter.expand(urls)
+        let files = expanded.files
         guard !files.isEmpty else {
-            coucou("✕ Échec", "Aucun fichier lisible dans ce dépôt.", hold: 4)
+            coucou("✕ Rien à traiter",
+                   expanded.keptFolders > 0 ? "Ce dossier ne contient que des sous-dossiers : rien n'est déplacé."
+                                            : "Aucun fichier lisible dans ce dépôt.", hold: 4)
             mood(.sad, 3)
+            return
+        }
+        if let g = grey, let why = g.unavailable(for: files) {
+            coucou("\(g.title) impossible", "\(why) — rien n'a été fait.", hold: 4)
+            mood(.confused, 2)
             return
         }
         var action = aimed ?? DropAction(rawValue: state.dropAction) ?? .sort
@@ -2664,6 +2672,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             setStatus("\(action.title) : \(why) — rangement à la place")
             action = .sort
         }
+        if action == .sort { sortDropped(files, keptFolders: expanded.keptFolders); return }
         perform(action, on: files)
     }
 
@@ -2713,15 +2722,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     /// Range les fichiers déposés, sous le nœud « Nettoyage & Rangement »
-    /// du Flux. Les déplacements se font hors du fil principal ; chaque
-    /// échec garde sa vraie raison.
-    private func sortDropped(_ files: [URL]) {
+    /// du Flux. Les règles (premier niveau des dossiers, paquets entiers,
+    /// emplacements système intouchables, déjà rangés non renommés…) sont
+    /// dans DropSorter. Les déplacements se font hors du fil principal ;
+    /// chaque échec garde sa vraie raison.
+    private func sortDropped(_ files: [URL], keptFolders: Int = 0) {
         let monthFmt = DateFormatter()
         monthFmt.locale = Locale(identifier: "fr_FR")
         monthFmt.dateFormat = "yyyy-MM"
         let month = state.sortByMonth ? monthFmt.string(from: Date()) : nil
         let root = sortRootURL
-        let plan = files.map { f -> (URL, String) in (f, categoryFor(f).name) }
 
         BudAgentManager.shared.runTask("cleanup", title: "Rangement", then: { [weak self] r in
             guard let s = self else { return }
@@ -2729,93 +2739,99 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             s.coucou(ok ? r.headline : "✕ Échec du rangement", ok ? "" : r.headline, hold: 6, push: true)
         }) { [weak self] ctx, done in
             DispatchQueue.global(qos: .userInitiated).async {
-                let fm = FileManager.default
-                var moves: [SortMove] = []
-                var counts: [String: Int] = [:]
-                var errors: [String] = []
-                for (i, (f, cat)) in plan.enumerated() {
-                    ctx.progress("\(i + 1)/\(plan.count) · \(f.lastPathComponent)")
-                    var dest = root.appendingPathComponent(cat, isDirectory: true)
-                    if let m = month { dest = dest.appendingPathComponent(m, isDirectory: true) }
-                    do {
-                        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-                        var target = dest.appendingPathComponent(f.lastPathComponent)
-                        if fm.fileExists(atPath: target.path) {
-                            let base = f.deletingPathExtension().lastPathComponent, ext = f.pathExtension
-                            var n = 2
-                            repeat {
-                                target = dest.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
-                                n += 1
-                            } while fm.fileExists(atPath: target.path) && n < 500
-                        }
-                        try fm.moveItem(at: f, to: target)
-                        moves.append(SortMove(from: f, to: target))
-                        counts[cat, default: 0] += 1
-                    } catch {
-                        errors.append("\(f.lastPathComponent) : \(error.localizedDescription)")
-                    }
-                }
+                var o = DropSorter.sort(files, into: root, month: month, category: { categoryFor($0).name },
+                                        progress: { i, f in ctx.progress("\(i + 1)/\(files.count) · \(f.lastPathComponent)") })
+                o.keptFolders = keptFolders
                 DispatchQueue.main.async {
                     guard let s = self else { return }
-                    let summary = counts.sorted { $0.value > $1.value }
-                        .map { "\($0.value) \($0.key.lowercased())" }.joined(separator: ", ")
-                    if !moves.isEmpty {
-                        s.lastMoves = moves
-                        s.state.sortedCount += moves.count
-                        BudStore.shared.save(s.state)
-                        let hm = DateFormatter(); hm.dateFormat = "HH:mm"
-                        for m in moves.prefix(6) {
-                            s.sortLog.insert("\(hm.string(from: Date())) · \(m.to.lastPathComponent) → \(m.to.deletingLastPathComponent().lastPathComponent)", at: 0)
-                        }
-                        if s.sortLog.count > 30 { s.sortLog.removeLast(s.sortLog.count - 30) }
-                        s.refreshSortUI()
-                        s.storagePanel.refresh()
-                    }
-                    var cards = counts.sorted { $0.value > $1.value }.prefix(3).map { c in
-                        BudCard(icon: "folder.fill", title: c.key.uppercased(), value: "\(c.value)",
-                                detail: "rangé\(c.value > 1 ? "s" : "") dans \(c.key)", tint: DropAction.sort.tint)
-                    }
-                    if let e = errors.first {
-                        cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS",
-                                             value: "\(errors.count)", detail: e, tint: dangerColor))
-                    }
-                    let r: AgentResult
-                    if moves.isEmpty {
-                        r = AgentResult(status: .failure, expression: .sad,
-                                        headline: "✕ Rien n'a pu être rangé : \(errors.first ?? "déplacement refusé")",
-                                        cards: cards, hold: 5)
-                    } else if !errors.isEmpty {
-                        r = AgentResult(status: .warning, expression: .annoyed,
-                                        headline: "\(moves.count) rangé\(moves.count > 1 ? "s" : "") (\(summary)), \(errors.count) en échec",
-                                        cards: cards, hold: 5)
-                    } else {
-                        r = AgentResult(status: .success, expression: .happy,
-                                        headline: "✓ \(moves.count) fichier\(moves.count > 1 ? "s" : "") rangé\(moves.count > 1 ? "s" : "") : \(summary)",
-                                        cards: cards, hold: 4)
-                    }
-                    done(r)
+                    done(s.sortResult(o, root: root))
                 }
             }
         }
     }
 
+    private func sortResult(_ o: SortOutcome, root: URL) -> AgentResult {
+        let moves = o.moves
+        let summary = o.counts.sorted { $0.value > $1.value }
+            .map { "\($0.value) \($0.key.lowercased())" }.joined(separator: ", ")
+        if !moves.isEmpty {
+            lastMoves = moves
+            state.sortedCount += moves.count
+            BudStore.shared.save(state)
+            let hm = DateFormatter(); hm.dateFormat = "HH:mm"
+            for m in moves.prefix(6) {
+                sortLog.insert("\(hm.string(from: Date())) · \(m.to.lastPathComponent) → \(m.to.deletingLastPathComponent().lastPathComponent)\(m.copied ? " (copié)" : "")", at: 0)
+            }
+            if sortLog.count > 30 { sortLog.removeLast(sortLog.count - 30) }
+            refreshSortUI()
+            storagePanel.refresh()
+        }
+        var cards = o.counts.sorted { $0.value > $1.value }.prefix(3).map { c in
+            BudCard(icon: "folder.fill", title: c.key.uppercased(), value: "\(c.value)",
+                    detail: "rangé\(c.value > 1 ? "s" : "") dans \(c.key)", tint: DropAction.sort.tint,
+                    open: { _ in NSWorkspace.shared.open(root.appendingPathComponent(c.key)) })
+        }
+        let copies = moves.filter { $0.copied }.count
+        if copies > 0 {
+            cards.append(BudCard(icon: "doc.on.doc", title: "COPIÉS", value: "\(copies)",
+                                 detail: "source en lecture seule : l'original n'a pas bougé", tint: TH.accent))
+        }
+        var notes: [String] = []
+        if o.alreadySorted > 0 { notes.append("\(o.alreadySorted) déjà rangé\(o.alreadySorted > 1 ? "s" : "")") }
+        if o.keptFolders > 0 { notes.append("\(o.keptFolders) sous-dossier\(o.keptFolders > 1 ? "s" : "") laissé\(o.keptFolders > 1 ? "s" : "") entier\(o.keptFolders > 1 ? "s" : "")") }
+        if !o.skipped.isEmpty {
+            notes.append("\(o.skipped.count) laissé\(o.skipped.count > 1 ? "s" : "") en place")
+            cards.append(BudCard(icon: "hand.raised.fill", title: "LAISSÉS EN PLACE", value: "\(o.skipped.count)",
+                                 detail: "\(o.skipped[0].name) : \(o.skipped[0].why)", tint: warnColor))
+        }
+        if let e = o.errors.first {
+            cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS",
+                                 value: "\(o.errors.count)", detail: e, tint: dangerColor))
+        }
+        let tail = notes.isEmpty ? "" : " · " + notes.joined(separator: ", ")
+        if moves.isEmpty {
+            if o.errors.isEmpty {
+                // Rien à faire n'est pas un échec : tout était déjà rangé, ou à protéger.
+                let why = o.skipped.first.map { "\($0.name) : \($0.why)" } ?? "tout est déjà à sa place"
+                return AgentResult(status: o.alreadySorted > 0 && o.skipped.isEmpty ? .success : .warning,
+                                   expression: .neutral, headline: "Rien à déplacer : \(why)\(tail).", cards: cards, hold: 5)
+            }
+            return AgentResult(status: .failure, expression: .sad,
+                               headline: "✕ Rien n'a pu être rangé : \(o.errors[0])", cards: cards, hold: 5)
+        }
+        let n = moves.count
+        if !o.errors.isEmpty {
+            return AgentResult(status: .warning, expression: .annoyed,
+                               headline: "\(n) rangé\(n > 1 ? "s" : "") (\(summary)), \(o.errors.count) en échec\(tail)",
+                               cards: cards, hold: 5)
+        }
+        return AgentResult(status: o.skipped.isEmpty ? .success : .warning, expression: .happy,
+                           headline: "✓ \(n) fichier\(n > 1 ? "s" : "") rangé\(n > 1 ? "s" : "") : \(summary)\(tail)",
+                           cards: cards, hold: 4)
+    }
+
     private func undoSort() {
         guard !lastMoves.isEmpty else { return }
-        let fm = FileManager.default
-        var restored = 0
-        for m in lastMoves.reversed() {
-            do {
-                try fm.createDirectory(at: m.from.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if !fm.fileExists(atPath: m.from.path) {
-                    try fm.moveItem(at: m.to, to: m.from)
-                    restored += 1
-                }
-            } catch { }
-        }
+        let moves = lastMoves
         lastMoves.removeAll()
-        sortLog.insert("Rangement annulé · \(restored) fichier(s) remis en place", at: 0)
         refreshSortUI()
-        setStatus("\(restored) fichier(s) restaurés")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let r = DropSorter.undo(moves)
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.state.sortedCount = max(0, s.state.sortedCount - r.restored)
+                BudStore.shared.save(s.state)
+                s.sortLog.insert("Rangement annulé · \(r.restored) fichier(s) remis en place" +
+                                 (r.errors.isEmpty ? "" : " · \(r.errors.count) en échec"), at: 0)
+                s.refreshSortUI()
+                s.storagePanel.refresh()
+                if let e = r.errors.first {
+                    s.coucou("Annulation partielle", "\(r.restored) remis en place. \(e)", hold: 6)
+                } else {
+                    s.setStatus("\(r.restored) fichier(s) restaurés")
+                }
+            }
+        }
     }
 
     private func refreshSortUI() {

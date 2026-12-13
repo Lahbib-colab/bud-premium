@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.52 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.53 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -3275,13 +3275,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             holdUntil = Date().addingTimeInterval(60)
             if notchState == .collapsed { setState(.glance) }
         }
-        dropTargets.files = urls.flatMap { u -> [URL] in
-            var isDir: ObjCBool = false
-            // Un dossier compte pour ses fichiers : utile au rangement.
-            if FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue,
-               u.pathExtension.lowercased() != "app" { return expandDropped([u]) }
-            return [u]
-        }
+        // Un dossier compte pour ses fichiers du premier niveau : utile au
+        // rangement, et rapide même pour un gros dossier.
+        dropTargets.files = DropSorter.expand(urls).files
         dropTargets.defaultAction = DropAction(rawValue: state.dropAction) ?? .sort
         dropTargets.frame = host.bounds.insetBy(dx: ear, dy: 0)
         dropTargets.isHidden = false
@@ -3309,12 +3305,24 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// défaut ne s'applique pas (« OCR » sur une archive), le rangement
     /// prend le relais, et on le dit.
     private func handleDrop(_ urls: [URL], at p: NSPoint) {
-        let aimed = dropTargets.action(at: host.convert(p, to: dropTargets))
+        let local = host.convert(p, to: dropTargets)
+        let aimed = dropTargets.action(at: local)
+        // Lâché sur une tuile grisée : on ne fait pas autre chose à la
+        // place (l'action par défaut, le rangement) — on dit pourquoi.
+        let grey = aimed == nil ? dropTargets.tile(at: local) : nil
         dragExit()
-        let files = expandDropped(urls)
+        let expanded = DropSorter.expand(urls)
+        let files = expanded.files
         guard !files.isEmpty else {
-            coucou("✕ Échec", "Aucun fichier lisible dans ce dépôt.", hold: 4)
+            coucou("✕ Rien à traiter",
+                   expanded.keptFolders > 0 ? "Ce dossier ne contient que des sous-dossiers : rien n'est déplacé."
+                                            : "Aucun fichier lisible dans ce dépôt.", hold: 4)
             mood(.sad, 3)
+            return
+        }
+        if let g = grey, let why = g.unavailable(for: files) {
+            coucou("\(g.title) impossible", "\(why) — rien n'a été fait.", hold: 4)
+            mood(.confused, 2)
             return
         }
         var action = aimed ?? DropAction(rawValue: state.dropAction) ?? .sort
@@ -3322,6 +3330,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             setStatus("\(action.title) : \(why) — rangement à la place")
             action = .sort
         }
+        if action == .sort { sortDropped(files, keptFolders: expanded.keptFolders); return }
         perform(action, on: files)
     }
 
@@ -3371,15 +3380,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     /// Range les fichiers déposés, sous le nœud « Nettoyage & Rangement »
-    /// du Flux. Les déplacements se font hors du fil principal ; chaque
-    /// échec garde sa vraie raison.
-    private func sortDropped(_ files: [URL]) {
+    /// du Flux. Les règles (premier niveau des dossiers, paquets entiers,
+    /// emplacements système intouchables, déjà rangés non renommés…) sont
+    /// dans DropSorter. Les déplacements se font hors du fil principal ;
+    /// chaque échec garde sa vraie raison.
+    private func sortDropped(_ files: [URL], keptFolders: Int = 0) {
         let monthFmt = DateFormatter()
         monthFmt.locale = Locale(identifier: "fr_FR")
         monthFmt.dateFormat = "yyyy-MM"
         let month = state.sortByMonth ? monthFmt.string(from: Date()) : nil
         let root = sortRootURL
-        let plan = files.map { f -> (URL, String) in (f, categoryFor(f).name) }
 
         BudAgentManager.shared.runTask("cleanup", title: "Rangement", then: { [weak self] r in
             guard let s = self else { return }
@@ -3387,93 +3397,99 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             s.coucou(ok ? r.headline : "✕ Échec du rangement", ok ? "" : r.headline, hold: 6, push: true)
         }) { [weak self] ctx, done in
             DispatchQueue.global(qos: .userInitiated).async {
-                let fm = FileManager.default
-                var moves: [SortMove] = []
-                var counts: [String: Int] = [:]
-                var errors: [String] = []
-                for (i, (f, cat)) in plan.enumerated() {
-                    ctx.progress("\(i + 1)/\(plan.count) · \(f.lastPathComponent)")
-                    var dest = root.appendingPathComponent(cat, isDirectory: true)
-                    if let m = month { dest = dest.appendingPathComponent(m, isDirectory: true) }
-                    do {
-                        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-                        var target = dest.appendingPathComponent(f.lastPathComponent)
-                        if fm.fileExists(atPath: target.path) {
-                            let base = f.deletingPathExtension().lastPathComponent, ext = f.pathExtension
-                            var n = 2
-                            repeat {
-                                target = dest.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
-                                n += 1
-                            } while fm.fileExists(atPath: target.path) && n < 500
-                        }
-                        try fm.moveItem(at: f, to: target)
-                        moves.append(SortMove(from: f, to: target))
-                        counts[cat, default: 0] += 1
-                    } catch {
-                        errors.append("\(f.lastPathComponent) : \(error.localizedDescription)")
-                    }
-                }
+                var o = DropSorter.sort(files, into: root, month: month, category: { categoryFor($0).name },
+                                        progress: { i, f in ctx.progress("\(i + 1)/\(files.count) · \(f.lastPathComponent)") })
+                o.keptFolders = keptFolders
                 DispatchQueue.main.async {
                     guard let s = self else { return }
-                    let summary = counts.sorted { $0.value > $1.value }
-                        .map { "\($0.value) \($0.key.lowercased())" }.joined(separator: ", ")
-                    if !moves.isEmpty {
-                        s.lastMoves = moves
-                        s.state.sortedCount += moves.count
-                        BudStore.shared.save(s.state)
-                        let hm = DateFormatter(); hm.dateFormat = "HH:mm"
-                        for m in moves.prefix(6) {
-                            s.sortLog.insert("\(hm.string(from: Date())) · \(m.to.lastPathComponent) → \(m.to.deletingLastPathComponent().lastPathComponent)", at: 0)
-                        }
-                        if s.sortLog.count > 30 { s.sortLog.removeLast(s.sortLog.count - 30) }
-                        s.refreshSortUI()
-                        s.storagePanel.refresh()
-                    }
-                    var cards = counts.sorted { $0.value > $1.value }.prefix(3).map { c in
-                        BudCard(icon: "folder.fill", title: c.key.uppercased(), value: "\(c.value)",
-                                detail: "rangé\(c.value > 1 ? "s" : "") dans \(c.key)", tint: DropAction.sort.tint)
-                    }
-                    if let e = errors.first {
-                        cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS",
-                                             value: "\(errors.count)", detail: e, tint: dangerColor))
-                    }
-                    let r: AgentResult
-                    if moves.isEmpty {
-                        r = AgentResult(status: .failure, expression: .sad,
-                                        headline: "✕ Rien n'a pu être rangé : \(errors.first ?? "déplacement refusé")",
-                                        cards: cards, hold: 5)
-                    } else if !errors.isEmpty {
-                        r = AgentResult(status: .warning, expression: .annoyed,
-                                        headline: "\(moves.count) rangé\(moves.count > 1 ? "s" : "") (\(summary)), \(errors.count) en échec",
-                                        cards: cards, hold: 5)
-                    } else {
-                        r = AgentResult(status: .success, expression: .happy,
-                                        headline: "✓ \(moves.count) fichier\(moves.count > 1 ? "s" : "") rangé\(moves.count > 1 ? "s" : "") : \(summary)",
-                                        cards: cards, hold: 4)
-                    }
-                    done(r)
+                    done(s.sortResult(o, root: root))
                 }
             }
         }
     }
 
+    private func sortResult(_ o: SortOutcome, root: URL) -> AgentResult {
+        let moves = o.moves
+        let summary = o.counts.sorted { $0.value > $1.value }
+            .map { "\($0.value) \($0.key.lowercased())" }.joined(separator: ", ")
+        if !moves.isEmpty {
+            lastMoves = moves
+            state.sortedCount += moves.count
+            BudStore.shared.save(state)
+            let hm = DateFormatter(); hm.dateFormat = "HH:mm"
+            for m in moves.prefix(6) {
+                sortLog.insert("\(hm.string(from: Date())) · \(m.to.lastPathComponent) → \(m.to.deletingLastPathComponent().lastPathComponent)\(m.copied ? " (copié)" : "")", at: 0)
+            }
+            if sortLog.count > 30 { sortLog.removeLast(sortLog.count - 30) }
+            refreshSortUI()
+            storagePanel.refresh()
+        }
+        var cards = o.counts.sorted { $0.value > $1.value }.prefix(3).map { c in
+            BudCard(icon: "folder.fill", title: c.key.uppercased(), value: "\(c.value)",
+                    detail: "rangé\(c.value > 1 ? "s" : "") dans \(c.key)", tint: DropAction.sort.tint,
+                    open: { _ in NSWorkspace.shared.open(root.appendingPathComponent(c.key)) })
+        }
+        let copies = moves.filter { $0.copied }.count
+        if copies > 0 {
+            cards.append(BudCard(icon: "doc.on.doc", title: "COPIÉS", value: "\(copies)",
+                                 detail: "source en lecture seule : l'original n'a pas bougé", tint: TH.accent))
+        }
+        var notes: [String] = []
+        if o.alreadySorted > 0 { notes.append("\(o.alreadySorted) déjà rangé\(o.alreadySorted > 1 ? "s" : "")") }
+        if o.keptFolders > 0 { notes.append("\(o.keptFolders) sous-dossier\(o.keptFolders > 1 ? "s" : "") laissé\(o.keptFolders > 1 ? "s" : "") entier\(o.keptFolders > 1 ? "s" : "")") }
+        if !o.skipped.isEmpty {
+            notes.append("\(o.skipped.count) laissé\(o.skipped.count > 1 ? "s" : "") en place")
+            cards.append(BudCard(icon: "hand.raised.fill", title: "LAISSÉS EN PLACE", value: "\(o.skipped.count)",
+                                 detail: "\(o.skipped[0].name) : \(o.skipped[0].why)", tint: warnColor))
+        }
+        if let e = o.errors.first {
+            cards.append(BudCard(icon: "exclamationmark.triangle.fill", title: "ÉCHECS",
+                                 value: "\(o.errors.count)", detail: e, tint: dangerColor))
+        }
+        let tail = notes.isEmpty ? "" : " · " + notes.joined(separator: ", ")
+        if moves.isEmpty {
+            if o.errors.isEmpty {
+                // Rien à faire n'est pas un échec : tout était déjà rangé, ou à protéger.
+                let why = o.skipped.first.map { "\($0.name) : \($0.why)" } ?? "tout est déjà à sa place"
+                return AgentResult(status: o.alreadySorted > 0 && o.skipped.isEmpty ? .success : .warning,
+                                   expression: .neutral, headline: "Rien à déplacer : \(why)\(tail).", cards: cards, hold: 5)
+            }
+            return AgentResult(status: .failure, expression: .sad,
+                               headline: "✕ Rien n'a pu être rangé : \(o.errors[0])", cards: cards, hold: 5)
+        }
+        let n = moves.count
+        if !o.errors.isEmpty {
+            return AgentResult(status: .warning, expression: .annoyed,
+                               headline: "\(n) rangé\(n > 1 ? "s" : "") (\(summary)), \(o.errors.count) en échec\(tail)",
+                               cards: cards, hold: 5)
+        }
+        return AgentResult(status: o.skipped.isEmpty ? .success : .warning, expression: .happy,
+                           headline: "✓ \(n) fichier\(n > 1 ? "s" : "") rangé\(n > 1 ? "s" : "") : \(summary)\(tail)",
+                           cards: cards, hold: 4)
+    }
+
     private func undoSort() {
         guard !lastMoves.isEmpty else { return }
-        let fm = FileManager.default
-        var restored = 0
-        for m in lastMoves.reversed() {
-            do {
-                try fm.createDirectory(at: m.from.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if !fm.fileExists(atPath: m.from.path) {
-                    try fm.moveItem(at: m.to, to: m.from)
-                    restored += 1
-                }
-            } catch { }
-        }
+        let moves = lastMoves
         lastMoves.removeAll()
-        sortLog.insert("Rangement annulé · \(restored) fichier(s) remis en place", at: 0)
         refreshSortUI()
-        setStatus("\(restored) fichier(s) restaurés")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let r = DropSorter.undo(moves)
+            DispatchQueue.main.async {
+                guard let s = self else { return }
+                s.state.sortedCount = max(0, s.state.sortedCount - r.restored)
+                BudStore.shared.save(s.state)
+                s.sortLog.insert("Rangement annulé · \(r.restored) fichier(s) remis en place" +
+                                 (r.errors.isEmpty ? "" : " · \(r.errors.count) en échec"), at: 0)
+                s.refreshSortUI()
+                s.storagePanel.refresh()
+                if let e = r.errors.first {
+                    s.coucou("Annulation partielle", "\(r.restored) remis en place. \(e)", hold: 6)
+                } else {
+                    s.setStatus("\(r.restored) fichier(s) restaurés")
+                }
+            }
+        }
     }
 
     private func refreshSortUI() {
@@ -13431,7 +13447,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.52"
+let budVersion = "26.53"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -13533,7 +13549,6 @@ func categoryFor(_ url: URL) -> FileCategory {
     return FileCategory(name: "Divers", icon: "questionmark.folder.fill", exts: [])
 }
 
-struct SortMove { let from: URL; let to: URL }
 EOF_BUDCORE_SWIFT
 
 cat << 'EOF_BUDCRASHGUARD_SWIFT' > "$SRC_DIR/BudCrashGuard.swift"
@@ -14541,9 +14556,9 @@ import Cocoa
 //
 //  Glisser des fichiers sur BUD — sur le notch replié, sur son
 //  aperçu ou sur le panneau ouvert, quel que soit l'onglet —
-//  fait apparaître cinq tuiles :
+//  fait apparaître six tuiles :
 //
-//      Ranger · Texte (OCR) · Fusionner · Compresser · Flux
+//      Ranger · Analyser · Texte (OCR) · Fusionner · Compresser · Flux
 //
 //  On lâche sur la tuile voulue : c'est le choix de l'action,
 //  sans clic de plus. Lâcher ailleurs applique l'action par
@@ -14616,7 +14631,8 @@ enum DropAction: String, CaseIterable {
         case .ocr, .compress, .flow:
             return usable.isEmpty ? "PDF ou images" : nil
         case .merge:
-            return pdfs.count < 2 ? "2 PDF minimum" : nil
+            // PDF et images mêlés : chaque image devient une page.
+            return usable.count < 2 ? "2 PDF ou images minimum" : nil
         }
     }
 }
@@ -14709,6 +14725,12 @@ final class DropTargetsView: NSView {
         guard let hit = rects.first(where: { $0.1.insetBy(dx: -4, dy: -4).contains(p) })?.0,
               hit.unavailable(for: files) == nil else { return nil }
         return hit
+    }
+
+    /// La tuile sous ce point, applicable ou non.
+    func tile(at p: NSPoint) -> DropAction? {
+        layoutTiles()
+        return rects.first(where: { $0.1.insetBy(dx: -4, dy: -4).contains(p) })?.0
     }
 
     func track(_ p: NSPoint) {
@@ -17116,7 +17138,7 @@ enum FileOp: String {
     var title: String {
         switch self {
         case .ocr:      return "Texte (OCR)"
-        case .merge:    return "Fusionner les PDF"
+        case .merge:    return "Fusionner en un PDF"
         case .compress: return "Compresser"
         }
     }
@@ -17194,9 +17216,9 @@ final class FileToolkitAgent: BudAgent {
         let p = NSOpenPanel()
         p.allowsMultipleSelection = true
         p.canChooseDirectories = false
-        p.message = only == .merge ? "Choisissez les PDF à fusionner, dans l'ordre voulu."
+        p.message = only == .merge ? "Choisissez les PDF ou images à fusionner, dans l'ordre voulu."
                                    : "Choisissez des PDF ou des images."
-        let types: [UTType] = only == .merge ? [.pdf] : [.pdf, .image]
+        let types: [UTType] = [.pdf, .image]
         p.allowedContentTypes = types
         NSApp.activate(ignoringOtherApps: true)
         guard p.runModal() == .OK, !p.urls.isEmpty else { return false }
@@ -17369,15 +17391,32 @@ final class FileToolkitAgent: BudAgent {
     // ─────────────────────────────────────────────────────────
 
     static func merge(_ files: [URL], _ ctx: AgentContext) -> AgentResult {
-        let pdfs = files.filter { pdfExt.contains($0.pathExtension.lowercased()) }
+        // PDF et images, dans l'ordre du dépôt : chaque image devient une
+        // page (orientation appliquée, au format d'une page A4).
+        let pdfs = files.filter { usable($0) }
         guard pdfs.count >= 2 else {
             return AgentResult(status: .failure, expression: .annoyed,
-                               headline: "Il faut au moins deux PDF pour une fusion (\(pdfs.count) reçu\(pdfs.count > 1 ? "s" : "")).")
+                               headline: "Il faut au moins deux PDF ou images pour une fusion (\(pdfs.count) reçu\(pdfs.count > 1 ? "s" : "")).")
         }
         let merged = PDFDocument()
         var before: Int64 = 0
         for (i, u) in pdfs.enumerated() {
+            if ctx.cancelled { break }
             ctx.progress("Assemblage \(i + 1)/\(pdfs.count) : \(u.lastPathComponent)")
+            if !pdfExt.contains(u.pathExtension.lowercased()) {
+                guard let cg = loadImage(u) else {
+                    return AgentResult(status: .failure, expression: .sad, headline: "\(u.lastPathComponent) : image illisible.")
+                }
+                let w = CGFloat(cg.width), h = CGFloat(cg.height)
+                let k = 842 / max(w, h, 1)          // le grand côté d'une page A4, en points
+                let img = NSImage(cgImage: cg, size: NSSize(width: w * k, height: h * k))
+                guard let page = PDFPage(image: img) else {
+                    return AgentResult(status: .failure, expression: .sad, headline: "\(u.lastPathComponent) : conversion en page impossible.")
+                }
+                before += fileSize(u)
+                merged.insert(page, at: merged.pageCount)
+                continue
+            }
             guard let doc = PDFDocument(url: u) else {
                 return AgentResult(status: .failure, expression: .sad, headline: "\(u.lastPathComponent) : PDF illisible.")
             }
@@ -17390,13 +17429,19 @@ final class FileToolkitAgent: BudAgent {
                 if let page = doc.page(at: p)?.copy() as? PDFPage { merged.insert(page, at: merged.pageCount) }
             }
         }
+        if ctx.cancelled {
+            return AgentResult(status: .failure, expression: .neutral, headline: "Fusion annulée : aucun fichier écrit.")
+        }
+        guard merged.pageCount > 0 else {
+            return AgentResult(status: .failure, expression: .sad, headline: "Aucune page à assembler.")
+        }
         let out = output(for: pdfs[0], suffix: "fusion", ext: "pdf")
         guard merged.write(to: out) else {
             return AgentResult(status: .failure, expression: .sad, headline: "Écriture impossible dans \(out.deletingLastPathComponent().path).")
         }
         let after = fileSize(out)
         return AgentResult(status: .success, expression: .happy,
-                           headline: "\(pdfs.count) PDF fusionnés : \(merged.pageCount) pages, \(formatBytes(after)).",
+                           headline: "\(pdfs.count) fichiers fusionnés en un PDF : \(merged.pageCount) pages, \(formatBytes(after)).",
                            cards: [BudCard(style: .control, icon: "doc.on.doc.fill", title: "FUSION",
                                            value: "\(merged.pageCount) pages",
                                            detail: out.lastPathComponent,
@@ -17461,6 +17506,11 @@ final class FileToolkitAgent: BudAgent {
                 if compressPDF(u, to: target) { out = target }
                 else { failures.append("\(name) : réécriture impossible (protégé ?)"); continue }
             } else {
+                // Une image animée réencodée en JPEG perdrait son animation.
+                if let src = CGImageSourceCreateWithURL(u as CFURL, nil), CGImageSourceGetCount(src) > 1 {
+                    failures.append("\(name) : image animée, laissée telle quelle")
+                    continue
+                }
                 var alpha = false
                 out = compressImage(u, alpha: &alpha)
                 if out == nil {
@@ -46129,6 +46179,213 @@ final class SnippetsPanelView: NSView {
     }
 }
 EOF_BUDSNIPPETS_SWIFT
+
+cat << 'EOF_BUDSORTPLAN_SWIFT' > "$SRC_DIR/BudSortPlan.swift"
+import Foundation
+
+// ═══════════════════════════════════════════════════════════
+//  Ranger les fichiers déposés
+//
+//  Le moteur du rangement par glisser-déposer, sans interface, testé
+//  en CI sur de vrais fichiers (Tests/sort). Les règles :
+//
+//  · Un dossier déposé compte pour ses fichiers du premier niveau.
+//    Ses sous-dossiers restent entiers, à leur place : un projet ou
+//    une arborescence de photos n'est jamais éparpillé fichier par
+//    fichier dans les catégories.
+//  · Un paquet (.app, .pages, .key, .rtfd, .photoslibrary…) est un
+//    fichier : on ne descend jamais dedans.
+//  · Jamais rien dans un emplacement système (/Applications,
+//    /System, /Library, ~/Library, la racine d'un disque) : une app
+//    déplacée hors d'Applications ne se met plus à jour.
+//  · Un téléchargement en cours (.part, .crdownload, .download…)
+//    est laissé en place.
+//  · Un fichier déjà à sa place n'est pas renommé « nom 2 » : il est
+//    compté « déjà rangé ».
+//  · Un homonyme à l'arrivée est numéroté, jamais écrasé.
+//  · Une source en lecture seule (disque image, volume réseau
+//    verrouillé) est copiée, pas déplacée : le déplacement entre
+//    volumes copierait puis échouerait à effacer, laissant un double
+//    annoncé comme un échec.
+//  · Annuler remet chaque fichier déplacé à sa place ; une copie est
+//    mise à la corbeille (jamais effacée).
+// ═══════════════════════════════════════════════════════════
+
+struct SortMove: Equatable {
+    let from: URL
+    let to: URL
+    /// Source en lecture seule : copiée, l'original n'a pas bougé.
+    var copied: Bool = false
+}
+
+struct SortOutcome {
+    var moves: [SortMove] = []
+    /// Fichier par catégorie.
+    var counts: [String: Int] = [:]
+    /// Laissés en place, avec la raison.
+    var skipped: [(name: String, why: String)] = []
+    var errors: [String] = []
+    var alreadySorted = 0
+    /// Sous-dossiers d'un dossier déposé, laissés entiers.
+    var keptFolders = 0
+}
+
+enum DropSorter {
+    /// Les extensions d'un téléchargement inachevé.
+    static let inProgress: Set<String> = ["part", "crdownload", "download", "partial", "opdownload", "tmp"]
+
+    /// Ce qu'un dépôt contient : les fichiers (paquets compris) des
+    /// éléments déposés et du premier niveau des dossiers déposés.
+    static func expand(_ urls: [URL]) -> (files: [URL], keptFolders: Int) {
+        let fm = FileManager.default
+        var files: [URL] = []
+        var kept = 0
+        var seen = Set<String>()
+        func add(_ u: URL) {
+            let p = u.standardizedFileURL.path
+            if seen.insert(p).inserted { files.append(u) }
+        }
+        for u in urls {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue && !isPackage(u) {
+                let items = (try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
+                                                         options: [.skipsHiddenFiles])) ?? []
+                for f in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                    var d: ObjCBool = false
+                    guard fm.fileExists(atPath: f.path, isDirectory: &d) else { continue }
+                    if d.boolValue && !isPackage(f) { kept += 1 } else { add(f) }
+                }
+            } else {
+                add(u)
+            }
+        }
+        return (files, kept)
+    }
+
+    /// Un dossier qui se présente comme un fichier (paquet).
+    static func isPackage(_ u: URL) -> Bool {
+        if (try? u.resourceValues(forKeys: [.isPackageKey]))?.isPackage == true { return true }
+        // Les paquets courants, même quand le système ne les reconnaît pas
+        // (application absente qui les déclarerait).
+        let known: Set<String> = ["app", "pages", "key", "numbers", "rtfd", "photoslibrary", "bundle", "framework",
+                                  "plugin", "kext", "xcodeproj", "xcworkspace", "playground", "band", "logicx",
+                                  "fcpbundle", "imovielibrary", "musiclibrary", "tvlibrary", "pkg", "mpkg", "sparsebundle"]
+        return known.contains(u.pathExtension.lowercased())
+    }
+
+    /// Pourquoi ce fichier ne doit pas bouger, ou nil.
+    static func protected(_ u: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        let p = u.standardizedFileURL.resolvingSymlinksInPath().path
+        let h = home.standardizedFileURL.resolvingSymlinksInPath().path
+        // Ce qui vit sous Library mais appartient à l'utilisateur : iCloud
+        // Drive, Dropbox / Google Drive (CloudStorage), pièces jointes de
+        // Mail glissées, éléments temporaires (vignette de capture d'écran).
+        for ok in ["/Library/Mobile Documents/", "/Library/CloudStorage/", "/Mail Downloads/",
+                   "/private/var/folders/", "/private/tmp/"] where p.contains(ok) {
+            return nil
+        }
+        for root in ["/Applications", "/System", "/Library", "/usr", "/bin", "/sbin", "/private", "/opt",
+                     h + "/Library", h + "/Applications"] {
+            if p == root || p.hasPrefix(root + "/") { return "emplacement système" }
+        }
+        let parent = (p as NSString).deletingLastPathComponent
+        if parent == "/" || parent == "/Volumes" { return "racine d'un disque" }
+        if p == h { return "dossier personnel" }
+        return nil
+    }
+
+    /// Range `files` dans `root/<catégorie>[/<mois>]`. `category` donne le
+    /// nom de catégorie d'un fichier.
+    static func sort(_ files: [URL], into root: URL, month: String?,
+                     category: (URL) -> String,
+                     progress: (Int, URL) -> Void = { _, _ in }) -> SortOutcome {
+        let fm = FileManager.default
+        var out = SortOutcome()
+        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
+        for (i, f) in files.enumerated() {
+            progress(i, f)
+            let name = f.lastPathComponent
+            if let why = protected(f) { out.skipped.append((name, why)); continue }
+            if inProgress.contains(f.pathExtension.lowercased()) {
+                out.skipped.append((name, "téléchargement en cours")); continue
+            }
+            let src = f.standardizedFileURL.resolvingSymlinksInPath()
+            // Le dossier de rangement lui-même (ou un de ses parents) déposé
+            // par erreur : on ne le range pas dans lui-même.
+            if rootPath == src.path || rootPath.hasPrefix(src.path + "/") {
+                out.skipped.append((name, "contient le dossier de rangement")); continue
+            }
+            let cat = category(f)
+            var dest = root.appendingPathComponent(cat, isDirectory: true)
+            if let m = month { dest = dest.appendingPathComponent(m, isDirectory: true) }
+            let destPath = dest.standardizedFileURL.resolvingSymlinksInPath().path
+            if src.deletingLastPathComponent().path == destPath {
+                out.alreadySorted += 1
+                continue
+            }
+            do {
+                try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+                let target = freeName(name, in: dest)
+                if fm.isDeletableFile(atPath: f.path) {
+                    try fm.moveItem(at: f, to: target)
+                    out.moves.append(SortMove(from: f, to: target))
+                } else {
+                    try fm.copyItem(at: f, to: target)
+                    out.moves.append(SortMove(from: f, to: target, copied: true))
+                }
+                out.counts[cat, default: 0] += 1
+            } catch {
+                out.errors.append("\(name) : \(error.localizedDescription)")
+            }
+        }
+        return out
+    }
+
+    /// Un nom libre dans `dir` : « nom.ext », sinon « nom 2.ext »…
+    static func freeName(_ name: String, in dir: URL) -> URL {
+        let fm = FileManager.default
+        var u = dir.appendingPathComponent(name)
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        var i = 2
+        while fm.fileExists(atPath: u.path) {
+            u = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)")
+            i += 1
+        }
+        return u
+    }
+
+    /// Annule un rangement. Rend (remis en place, erreurs).
+    static func undo(_ moves: [SortMove]) -> (restored: Int, errors: [String]) {
+        let fm = FileManager.default
+        var restored = 0
+        var errors: [String] = []
+        for m in moves.reversed() {
+            let name = m.to.lastPathComponent
+            guard fm.fileExists(atPath: m.to.path) else {
+                errors.append("\(name) : n'est plus dans le rangement"); continue
+            }
+            do {
+                if m.copied {
+                    // L'original n'a jamais bougé : la copie va à la corbeille.
+                    try fm.trashItem(at: m.to, resultingItemURL: nil)
+                    restored += 1
+                    continue
+                }
+                if fm.fileExists(atPath: m.from.path) {
+                    errors.append("\(m.from.lastPathComponent) : un autre fichier occupe déjà sa place d'origine"); continue
+                }
+                try fm.createDirectory(at: m.from.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.moveItem(at: m.to, to: m.from)
+                restored += 1
+            } catch {
+                errors.append("\(name) : \(error.localizedDescription)")
+            }
+        }
+        return (restored, errors)
+    }
+}
+EOF_BUDSORTPLAN_SWIFT
 
 cat << 'EOF_BUDSPEECH_SWIFT' > "$SRC_DIR/BudSpeech.swift"
 import Cocoa

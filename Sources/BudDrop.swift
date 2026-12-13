@@ -5,9 +5,9 @@ import Cocoa
 //
 //  Glisser des fichiers sur BUD — sur le notch replié, sur son
 //  aperçu ou sur le panneau ouvert, quel que soit l'onglet —
-//  fait apparaître cinq tuiles :
+//  fait apparaître six tuiles :
 //
-//      Ranger · Texte (OCR) · Fusionner · Compresser · Flux
+//      Ranger · Analyser · Texte (OCR) · Fusionner · Compresser · Flux
 //
 //  On lâche sur la tuile voulue : c'est le choix de l'action,
 //  sans clic de plus. Lâcher ailleurs applique l'action par
@@ -80,7 +80,8 @@ enum DropAction: String, CaseIterable {
         case .ocr, .compress, .flow:
             return usable.isEmpty ? "PDF ou images" : nil
         case .merge:
-            return pdfs.count < 2 ? "2 PDF minimum" : nil
+            // PDF et images mêlés : chaque image devient une page.
+            return usable.count < 2 ? "2 PDF ou images minimum" : nil
         }
     }
 }
@@ -173,6 +174,12 @@ final class DropTargetsView: NSView {
         guard let hit = rects.first(where: { $0.1.insetBy(dx: -4, dy: -4).contains(p) })?.0,
               hit.unavailable(for: files) == nil else { return nil }
         return hit
+    }
+
+    /// La tuile sous ce point, applicable ou non.
+    func tile(at p: NSPoint) -> DropAction? {
+        layoutTiles()
+        return rects.first(where: { $0.1.insetBy(dx: -4, dy: -4).contains(p) })?.0
     }
 
     func track(_ p: NSPoint) {

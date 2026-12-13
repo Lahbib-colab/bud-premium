@@ -726,7 +726,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.52"
+let budVersion = "26.53"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -828,4 +828,3 @@ func categoryFor(_ url: URL) -> FileCategory {
     return FileCategory(name: "Divers", icon: "questionmark.folder.fill", exts: [])
 }
 
-struct SortMove { let from: URL; let to: URL }

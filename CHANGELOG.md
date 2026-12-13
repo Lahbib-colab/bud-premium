@@ -2,6 +2,28 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.53 — Glisser-déposer vérifié : rangement sûr, tuiles fiables
+
+Chaque tuile a été revue. Le rangement a maintenant son propre moteur, testé en CI sur de vrais fichiers.
+
+**Ranger**
+- **Un dossier déposé n'est plus éparpillé.** Avant, BUD descendait dans tous ses sous-dossiers et dispersait chaque fichier dans les catégories : un projet ou une arborescence de photos perdait sa structure. Désormais, seuls les fichiers du premier niveau sont rangés ; les sous-dossiers restent entiers, à leur place, et BUD les compte.
+- **Paquets entiers** : .app, .pages, .key, .numbers, .rtfd, .photoslibrary… sont déplacés comme un seul fichier. On ne descend plus dedans.
+- **Rien dans un emplacement système** : /Applications, /System, /Library, ~/Library, la racine d'un disque, le dossier personnel. Une app glissée depuis Applications n'en sort plus (elle ne se mettrait plus à jour). iCloud Drive, Dropbox / Google Drive, les pièces jointes de Mail et la vignette d'une capture d'écran restent autorisés.
+- **Un fichier déjà rangé n'est plus renommé « nom 2 »** quand on le dépose à nouveau : il est compté « déjà rangé ».
+- **Le dossier de rangement**, ou un de ses parents, déposé par erreur ne se range pas dans lui-même.
+- **Téléchargement en cours** (.crdownload, .part, .download…) : laissé en place.
+- **Source en lecture seule** (disque image, volume verrouillé) : le fichier est copié et l'original n'a pas bougé. Avant, le déplacement copiait, échouait à effacer, et annonçait un échec en laissant un double.
+- **Annuler** dit ce qui n'a pas pu revenir (place d'origine occupée : rien n'est écrasé). Une copie part à la corbeille. Avant, les échecs étaient passés sous silence.
+- Le résumé dit tout : rangés, copiés, déjà rangés, sous-dossiers laissés entiers, laissés en place avec la raison. Cliquer une catégorie ouvre son dossier.
+- Le survol d'un gros dossier ne fige plus BUD : seul le premier niveau est lu.
+
+**Les tuiles**
+- **Lâcher sur une tuile grisée ne fait plus autre chose à la place.** Avant, l'action par défaut (souvent le rangement) partait : on visait « Fusionner », et les fichiers étaient déplacés. Maintenant BUD dit pourquoi la tuile ne s'applique pas, et ne touche à rien.
+- **Fusionner accepte les images** : PDF et images mêlés, dans l'ordre du dépôt ; chaque image devient une page (orientation appliquée, au format A4). Annuler en cours de fusion n'écrit aucun fichier.
+- **Compresser** ne réencode plus un GIF animé en image fixe : il est laissé tel quel, et BUD le dit.
+- Analyser, Texte (OCR) et Vers le Flux : vérifiés.
+
 ## 26.52 — BUD ne reste plus fermé après un plantage
 
 « BUD se ferme seul au bout d'un certain temps. »
