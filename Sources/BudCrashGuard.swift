@@ -165,6 +165,20 @@ enum BudCrashGuard {
         armWatcher()
     }
 
+    /// Le dernier rapport enregistré, s'il y en a un.
+    static var lastReportText: String? {
+        try? String(contentsOf: reportURL, encoding: .utf8)
+    }
+
+    /// Copie le rapport dans le presse-papiers, pour le coller où vous
+    /// voulez. Rien n'est envoyé : c'est vous qui le collez.
+    @discardableResult
+    static func copyReport() -> Bool {
+        guard let t = lastReportText, !t.isEmpty else { return false }
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(t, forType: .string)
+    }
+
     /// Sortie normale : « Quitter BUD », mise à jour, déconnexion.
     static func markCleanExit() {
         if crashFD >= 0 { close(crashFD); crashFD = -1 }

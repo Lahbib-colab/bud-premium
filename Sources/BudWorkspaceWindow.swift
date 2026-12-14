@@ -553,6 +553,7 @@ final class WorkspaceDrawer: NSView {
                 case .forceQuitApp: label = "Forcer à quitter…"; icon = "exclamationmark.octagon"
                 case .muteApp: label = "Ignorer 1 h"; icon = "bell.slash"
                 case .allowApp: label = "Toujours autoriser"; icon = "checkmark.shield"
+                case .copyCrashReport: label = "Copier le rapport"; icon = "doc.on.clipboard"
                 }
                 let b = GlassButton(frame: NSRect(x: 0, y: 4, width: 100, height: 26), title: label, icon: icon, compact: true)
                 b.forceDark = true

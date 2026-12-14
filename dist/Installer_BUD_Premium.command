@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.54 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.55 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -2607,11 +2607,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // le rapport à transmettre (« Dernier plantage.txt »).
         if let crash = BudCrashGuard.previous {
             let relaunch = BudCrashGuard.relaunchArmed ? "" : " Plusieurs plantages de suite : pas de relance automatique."
-            ws.record(machealthNode, .alert, "BUD s'est fermé de façon inattendue",
+            ws.record(machealthNode, .alert, "BUD a planté puis redémarré",
                       crash.headline + ". Rapport : « Dernier plantage.txt »." + relaunch,
-                      [.openFolder(crash.reportURL)])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                self?.setStatus("BUD s'est fermé de façon inattendue (\(crash.headline)) — rapport enregistré.")
+                      [.copyCrashReport, .openFolder(crash.reportURL)])
+            // Un redémarrage ne doit pas passer pour « sans raison » : BUD le
+            // dit franchement, et dit comment récupérer le rapport.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                self?.coucou("J'ai planté, puis redémarré",
+                             "Cause : \(crash.headline). Écrivez « plantage » dans le chat pour copier le rapport.",
+                             hold: 14, push: true)
+                self?.mood(.sad, 4)
             }
         }
         // Le Workspace plein écran (le canevas seul) : il referme d'abord
@@ -2680,6 +2685,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             let list = ApprovalManager.shared.pending.suffix(3)
                 .map { "• \($0.title) (\($0.source))" }.joined(separator: "\n")
             return "\(s.pendingAgents) demande(s) attendent :\n\(list)"
+        }
+        a.crashReport = {
+            guard let text = BudCrashGuard.lastReportText, !text.isEmpty else {
+                return "Aucun plantage enregistré depuis la version 26.52 : rien à signaler."
+            }
+            let head = BudCrashGuard.previous.map { "Dernier plantage : \($0.headline)." } ?? "Un rapport de plantage est enregistré."
+            let copied = BudCrashGuard.copyReport()
+            return head + (copied
+                ? " Le rapport complet est copié dans le presse-papiers : collez-le dans votre conversation avec Claude pour que la cause soit corrigée."
+                : " Le rapport est dans « Dernier plantage.txt », dans le dossier de BUD.")
         }
         a.vitalsReport = {
             var l = [Double](repeating: 0, count: 3)
@@ -9620,6 +9635,7 @@ struct ChatActions {
     var storageReport: () -> String = { "" }
     var agentsReport: () -> String = { "" }
     var vitalsReport: () -> String = { "" }
+    var crashReport: () -> String = { "" }
     var focusReport: () -> String = { "" }
     var startFocus: (Int) -> String = { _ in "" }
     var stopFocus: () -> String = { "" }
@@ -9805,6 +9821,9 @@ enum BudBrain {
             return actions.giveTip()
         }
 
+        if has(t, ["plantage", "plante", "crash", "redemarr", "ferme seul", "rapport de plantage"]) {
+            return actions.crashReport()
+        }
         if has(t, ["cpu", "memoire", "ram", "processeur", "charge", "uptime", "veille"]) {
             return actions.vitalsReport()
         }
@@ -13417,13 +13436,19 @@ func macBattery() -> (percent: Int, charging: Bool, has: Bool) {
     return (0, false, false)
 }
 
+/// Le port de l'hôte, demandé une seule fois : chaque appel à
+/// mach_host_self() ajoute une référence au port, jamais rendue. Appelé
+/// chaque seconde (capsule Mémoire) et toutes les 2 s (Santé du Mac),
+/// cela faisait des centaines de milliers de références par semaine.
+private let budHostPort = mach_host_self()
+
 func memoryStats() -> (used: Double, total: Double) {
     let total = Double(ProcessInfo.processInfo.physicalMemory)
     var st = vm_statistics64_data_t()
     var cnt = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
     let kr = withUnsafeMutablePointer(to: &st) { ptr -> kern_return_t in
         ptr.withMemoryRebound(to: integer_t.self, capacity: Int(cnt)) {
-            host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &cnt)
+            host_statistics64(budHostPort, HOST_VM_INFO64, $0, &cnt)
         }
     }
     guard kr == KERN_SUCCESS else { return (0, total) }
@@ -13451,7 +13476,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.54"
+let budVersion = "26.55"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
@@ -13721,6 +13746,20 @@ enum BudCrashGuard {
         NSSetUncaughtExceptionHandler(crashExceptionHandler)
 
         armWatcher()
+    }
+
+    /// Le dernier rapport enregistré, s'il y en a un.
+    static var lastReportText: String? {
+        try? String(contentsOf: reportURL, encoding: .utf8)
+    }
+
+    /// Copie le rapport dans le presse-papiers, pour le coller où vous
+    /// voulez. Rien n'est envoyé : c'est vous qui le collez.
+    @discardableResult
+    static func copyReport() -> Bool {
+        guard let t = lastReportText, !t.isEmpty else { return false }
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(t, forType: .string)
     }
 
     /// Sortie normale : « Quitter BUD », mise à jour, déconnexion.
@@ -55375,6 +55414,7 @@ struct WorkspaceEvent {
         case forceQuitApp(pid_t, String)
         case muteApp(String, String)     // clé de l'app, nom
         case allowApp(String, String)
+        case copyCrashReport
     }
     let id = UUID()
     let date: Date
@@ -55747,6 +55787,10 @@ final class BudWorkspace {
             MacHealthMonitor.shared.mute(key, name: name)
         case .allowApp(let key, let name):
             MacHealthMonitor.shared.allow(key, name: name)
+        case .copyCrashReport:
+            record(machealthNode, .info,
+                   BudCrashGuard.copyReport() ? "Rapport de plantage copié" : "Aucun rapport de plantage",
+                   BudCrashGuard.lastReportText == nil ? "" : "Collez-le dans votre conversation avec Claude pour corriger la cause.")
         }
     }
 }
@@ -57239,6 +57283,7 @@ final class WorkspaceDrawer: NSView {
                 case .forceQuitApp: label = "Forcer à quitter…"; icon = "exclamationmark.octagon"
                 case .muteApp: label = "Ignorer 1 h"; icon = "bell.slash"
                 case .allowApp: label = "Toujours autoriser"; icon = "checkmark.shield"
+                case .copyCrashReport: label = "Copier le rapport"; icon = "doc.on.clipboard"
                 }
                 let b = GlassButton(frame: NSRect(x: 0, y: 4, width: 100, height: 26), title: label, icon: icon, compact: true)
                 b.forceDark = true

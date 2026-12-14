@@ -1949,11 +1949,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // le rapport à transmettre (« Dernier plantage.txt »).
         if let crash = BudCrashGuard.previous {
             let relaunch = BudCrashGuard.relaunchArmed ? "" : " Plusieurs plantages de suite : pas de relance automatique."
-            ws.record(machealthNode, .alert, "BUD s'est fermé de façon inattendue",
+            ws.record(machealthNode, .alert, "BUD a planté puis redémarré",
                       crash.headline + ". Rapport : « Dernier plantage.txt »." + relaunch,
-                      [.openFolder(crash.reportURL)])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                self?.setStatus("BUD s'est fermé de façon inattendue (\(crash.headline)) — rapport enregistré.")
+                      [.copyCrashReport, .openFolder(crash.reportURL)])
+            // Un redémarrage ne doit pas passer pour « sans raison » : BUD le
+            // dit franchement, et dit comment récupérer le rapport.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                self?.coucou("J'ai planté, puis redémarré",
+                             "Cause : \(crash.headline). Écrivez « plantage » dans le chat pour copier le rapport.",
+                             hold: 14, push: true)
+                self?.mood(.sad, 4)
             }
         }
         // Le Workspace plein écran (le canevas seul) : il referme d'abord
@@ -2022,6 +2027,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             let list = ApprovalManager.shared.pending.suffix(3)
                 .map { "• \($0.title) (\($0.source))" }.joined(separator: "\n")
             return "\(s.pendingAgents) demande(s) attendent :\n\(list)"
+        }
+        a.crashReport = {
+            guard let text = BudCrashGuard.lastReportText, !text.isEmpty else {
+                return "Aucun plantage enregistré depuis la version 26.52 : rien à signaler."
+            }
+            let head = BudCrashGuard.previous.map { "Dernier plantage : \($0.headline)." } ?? "Un rapport de plantage est enregistré."
+            let copied = BudCrashGuard.copyReport()
+            return head + (copied
+                ? " Le rapport complet est copié dans le presse-papiers : collez-le dans votre conversation avec Claude pour que la cause soit corrigée."
+                : " Le rapport est dans « Dernier plantage.txt », dans le dossier de BUD.")
         }
         a.vitalsReport = {
             var l = [Double](repeating: 0, count: 3)

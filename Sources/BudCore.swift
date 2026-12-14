@@ -692,13 +692,19 @@ func macBattery() -> (percent: Int, charging: Bool, has: Bool) {
     return (0, false, false)
 }
 
+/// Le port de l'hôte, demandé une seule fois : chaque appel à
+/// mach_host_self() ajoute une référence au port, jamais rendue. Appelé
+/// chaque seconde (capsule Mémoire) et toutes les 2 s (Santé du Mac),
+/// cela faisait des centaines de milliers de références par semaine.
+private let budHostPort = mach_host_self()
+
 func memoryStats() -> (used: Double, total: Double) {
     let total = Double(ProcessInfo.processInfo.physicalMemory)
     var st = vm_statistics64_data_t()
     var cnt = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
     let kr = withUnsafeMutablePointer(to: &st) { ptr -> kern_return_t in
         ptr.withMemoryRebound(to: integer_t.self, capacity: Int(cnt)) {
-            host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &cnt)
+            host_statistics64(budHostPort, HOST_VM_INFO64, $0, &cnt)
         }
     }
     guard kr == KERN_SUCCESS else { return (0, total) }
@@ -726,7 +732,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.54"
+let budVersion = "26.55"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult

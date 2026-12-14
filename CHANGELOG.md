@@ -2,6 +2,15 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.55 — Un redémarrage n'est plus « sans raison »
+
+« BUD redémarre tout seul, sans raison. »
+
+- **Ce qui se passe** : BUD n'installe jamais rien sans votre accord (la mise à jour attend votre clic). Un redémarrage seul, c'est le veilleur de la 26.52 qui rouvre BUD **après un plantage**. Il ne se déclenche que si BUD a réellement planté et que le plantage a été capté (journal non vide). Le plantage d'origine (« BUD se ferme seul ») n'est donc pas encore corrigé : sa cause exacte est dans le rapport enregistré à chaque fois.
+- **BUD le dit franchement** : au redémarrage, une bulle « J'ai planté, puis redémarré », avec la cause. Le tiroir du Workspace a un bouton **Copier le rapport**.
+- **Nouvelle commande du chat : « plantage »**. Elle donne la cause, et copie le rapport complet dans le presse-papiers. Rien n'est envoyé : vous le collez où vous voulez, par exemple dans la conversation où BUD est corrigé.
+- **Fuite corrigée** : chaque relevé de mémoire (capsule Mémoire chaque seconde, Santé du Mac toutes les 2 s) ajoutait une référence au port Mach de l'hôte, jamais rendue. Le port est maintenant demandé une seule fois.
+
 ## 26.54 — Le glisser-déposer range de nouveau
 
 « Je dépose un fichier du bureau : il n'est pas rangé, rien ne se passe. »

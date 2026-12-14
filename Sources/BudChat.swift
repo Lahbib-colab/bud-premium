@@ -45,6 +45,7 @@ struct ChatActions {
     var storageReport: () -> String = { "" }
     var agentsReport: () -> String = { "" }
     var vitalsReport: () -> String = { "" }
+    var crashReport: () -> String = { "" }
     var focusReport: () -> String = { "" }
     var startFocus: (Int) -> String = { _ in "" }
     var stopFocus: () -> String = { "" }
@@ -230,6 +231,9 @@ enum BudBrain {
             return actions.giveTip()
         }
 
+        if has(t, ["plantage", "plante", "crash", "redemarr", "ferme seul", "rapport de plantage"]) {
+            return actions.crashReport()
+        }
         if has(t, ["cpu", "memoire", "ram", "processeur", "charge", "uptime", "veille"]) {
             return actions.vitalsReport()
         }

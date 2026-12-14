@@ -37,6 +37,7 @@ struct WorkspaceEvent {
         case forceQuitApp(pid_t, String)
         case muteApp(String, String)     // clé de l'app, nom
         case allowApp(String, String)
+        case copyCrashReport
     }
     let id = UUID()
     let date: Date
@@ -409,6 +410,10 @@ final class BudWorkspace {
             MacHealthMonitor.shared.mute(key, name: name)
         case .allowApp(let key, let name):
             MacHealthMonitor.shared.allow(key, name: name)
+        case .copyCrashReport:
+            record(machealthNode, .info,
+                   BudCrashGuard.copyReport() ? "Rapport de plantage copié" : "Aucun rapport de plantage",
+                   BudCrashGuard.lastReportText == nil ? "" : "Collez-le dans votre conversation avec Claude pour corriger la cause.")
         }
     }
 }
