@@ -2,6 +2,17 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.56 — La corbeille se vide vraiment
+
+« BUD ne vide pas la corbeille ? »
+
+- **La cause** : depuis macOS 10.15, le dossier de la corbeille (~/.Trash) n'est lisible qu'avec « Accès complet au disque ». Sans lui, la lecture échouait en silence : BUD voyait une corbeille vide, affichait « 0 octet », annonçait « 0 élément » et ne supprimait rien.
+- **Désormais**, quand la corbeille n'est pas lisible, BUD demande au **Finder** de la vider (exactement « Vider la corbeille » du menu Finder). macOS demande une fois l'autorisation : *Réglages Système › Confidentialité et sécurité › Automatisation › BUD › Finder*. Le script est fixe : rien de variable n'y est inséré.
+- Le résultat est réel : nombre d'éléments supprimés (compté par le Finder avant et après), espace libéré mesuré sur le disque. Ce qui reste (élément verrouillé, en cours d'utilisation) est signalé.
+- **Un refus est expliqué**, avec le réglage à cocher, au lieu d'un « 0 élément ».
+- Dans Nettoyage, la ligne Corbeille affiche « via le Finder » au lieu de « 0 octet », et reste cochable.
+- Valable pour le chat (« vide la corbeille »), le panneau Nettoyage et l'automatisation « Vider la corbeille » (toujours soumise à votre validation).
+
 ## 26.55 — Un redémarrage n'est plus « sans raison »
 
 « BUD redémarre tout seul, sans raison. »

@@ -7,7 +7,7 @@ TOOLS_DIR="$SUPPORT_DIR/tools"
 ART_DIR="$SUPPORT_DIR/art"
 
 echo "============================================================"
-echo "   BUD Premium 26.55 — macOS 12 Monterey à Sequoia"
+echo "   BUD Premium 26.56 — macOS 12 Monterey à Sequoia"
 echo "============================================================"
 
 mkdir -p "$SRC_DIR" "$TOOLS_DIR" "$SUPPORT_DIR/agents" "$ART_DIR"
@@ -12140,9 +12140,93 @@ struct CleanTarget {
 struct CleanResult {
     var bytes: Int64 = 0
     var files: Int = 0
+    /// macOS ne laisse pas lire le dossier (corbeille sans « Accès complet
+    /// au disque ») : la taille est inconnue, pas nulle.
+    var restricted = false
+}
+
+// ═══════════════════════════════════════════════════════════
+//  La corbeille, par le Finder
+//
+//  Depuis macOS 10.15, ~/.Trash n'est lisible qu'avec « Accès complet
+//  au disque ». Sans lui, la lecture échoue en silence : BUD voyait une
+//  corbeille vide, annonçait « 0 élément » et ne supprimait rien. Dans
+//  ce cas, BUD demande au Finder de la vider — exactement « Vider la
+//  corbeille » du menu Finder. macOS demande une fois l'autorisation
+//  (Automatisation › Finder). Le script est fixe : rien de variable
+//  n'y est jamais inséré.
+// ═══════════════════════════════════════════════════════════
+
+enum FinderTrash {
+    /// La corbeille de l'utilisateur est-elle lisible directement ?
+    static var readable: Bool {
+        (try? FileManager.default.contentsOfDirectory(
+            atPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path)) != nil
+    }
+
+    private static let emptyScript = """
+    tell application "Finder"
+        set n0 to count items of trash
+        set w to warns before emptying of trash
+        set warns before emptying of trash to false
+        set err to ""
+        try
+            empty trash
+        on error m number k
+            set err to (k as text) & " " & m
+        end try
+        set warns before emptying of trash to w
+        return (n0 as text) & "|" & ((count items of trash) as text) & "|" & err
+    end tell
+    """
+
+    /// Vide la corbeille par le Finder. Hors du fil principal.
+    /// Rend (éléments supprimés, raison d'un échec).
+    static func empty() -> (removed: Int, error: String?) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", emptyScript]
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch { return (0, "osascript introuvable : \(error.localizedDescription)") }
+        p.waitUntilExit()
+        let o = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let e = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if p.terminationStatus != 0 {
+            if e.contains("-1743") || e.contains("Not authorized") || e.contains("autoris") {
+                return (0, "macOS n'autorise pas encore BUD à piloter le Finder : Réglages Système › Confidentialité et sécurité › Automatisation › BUD › cochez Finder (ou donnez à BUD l'Accès complet au disque)")
+            }
+            return (0, e.isEmpty ? "le Finder n'a pas répondu (code \(p.terminationStatus))" : e)
+        }
+        let parts = o.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        let before = Int(parts.first ?? "") ?? 0
+        let after = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
+        let fail = parts.count > 2 ? parts[2].trimmingCharacters(in: .whitespaces) : ""
+        let removed = max(0, before - after)
+        if after > 0 {
+            return (removed, fail.isEmpty
+                ? "\(after) élément\(after > 1 ? "s" : "") resté\(after > 1 ? "s" : "") dans la corbeille (verrouillé ou en cours d'utilisation)"
+                : "le Finder a refusé : \(fail)")
+        }
+        return (removed, nil)
+    }
+
+    /// Espace disponible du disque de démarrage, pour mesurer ce que le
+    /// vidage a réellement libéré.
+    static func freeSpace() -> Int64 {
+        let v = try? URL(fileURLWithPath: NSHomeDirectory())
+            .resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        return Int64(v?.volumeAvailableCapacity ?? 0)
+    }
 }
 
 enum Cleaner {
+    /// La raison du dernier échec qui ne se compte pas en fichiers
+    /// (corbeille refusée par macOS, par exemple). Lue après `clean`.
+    static var lastError: String?
 
     static var home: URL { FileManager.default.homeDirectoryForCurrentUser }
 
@@ -12241,6 +12325,11 @@ enum Cleaner {
             for (idx, t) in all.enumerated() {
                 DispatchQueue.main.async { progress(Double(idx) / Double(all.count), t.title) }
                 var r = CleanResult()
+                if t.id == "trash" && !FinderTrash.readable {
+                    r.restricted = true
+                    out[t.id] = r
+                    continue
+                }
                 for u in t.urls() {
                     var isDir: ObjCBool = false
                     guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
@@ -12270,8 +12359,18 @@ enum Cleaner {
             var freed: Int64 = 0
             var removed = 0
             var failed = 0
+            var note: String?
             for (idx, t) in selected.enumerated() {
                 DispatchQueue.main.async { progress(Double(idx) / Double(max(1, selected.count)), t.title, freed) }
+                if t.id == "trash" && !FinderTrash.readable {
+                    // Corbeille illisible sans Accès complet au disque : le Finder la vide.
+                    let before = FinderTrash.freeSpace()
+                    let r = FinderTrash.empty()
+                    removed += r.removed
+                    freed += max(0, FinderTrash.freeSpace() - before)
+                    if let e = r.error { note = e }
+                    continue
+                }
                 for u in t.urls() {
                     var isDir: ObjCBool = false
                     guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
@@ -12296,7 +12395,11 @@ enum Cleaner {
                     }
                 }
             }
-            DispatchQueue.main.async { progress(1, "", freed); done(freed, removed, failed) }
+            DispatchQueue.main.async {
+                lastError = note
+                progress(1, "", freed)
+                done(freed, removed, failed)
+            }
         }
     }
 }
@@ -12515,9 +12618,11 @@ final class CleanupPanelView: NSView {
             s.sizes = res
             for r in s.rows {
                 let v = res[r.targetID] ?? CleanResult()
-                r.sizeText = formatBytes(v.bytes)
-                r.empty = (v.bytes == 0)
-                if v.bytes == 0 { s.selection.remove(r.targetID) }
+                // Taille inconnue (corbeille protégée) : la ligne reste
+                // utilisable, le Finder fera le vidage.
+                r.sizeText = v.restricted ? "via le Finder" : formatBytes(v.bytes)
+                r.empty = (v.bytes == 0) && !v.restricted
+                if v.bytes == 0 && !v.restricted { s.selection.remove(r.targetID) }
                 r.checked = s.selection.contains(r.targetID)
             }
             s.busy = false
@@ -12563,6 +12668,7 @@ final class CleanupPanelView: NSView {
             s.busy = false
             let msg = "\(formatBytes(freed)) libérés · \(removed) éléments"
                 + (failed > 0 ? " · \(failed) protégés par le système" : "")
+                + (Cleaner.lastError.map { " · corbeille : \($0)" } ?? "")
             s.statusLabel.stringValue = msg
             s.onStatus?(msg)
             s.onCleaned?()
@@ -12574,8 +12680,16 @@ final class CleanupPanelView: NSView {
     /// Vidage immédiat de la seule corbeille, utilisable depuis le chat.
     func emptyTrashOnly(_ done: @escaping (String) -> Void) {
         Cleaner.clean(ids: ["trash", "trashVol"]) { freed, removed, failed in
-            done("\(formatBytes(freed)) libérés · \(removed) éléments"
-                 + (failed > 0 ? " · \(failed) ignorés" : ""))
+            if removed == 0, let e = Cleaner.lastError {
+                done("✕ Corbeille non vidée : \(e).")
+                return
+            }
+            var msg = removed == 0 ? "La corbeille était déjà vide."
+                : "Corbeille vidée : \(removed) élément\(removed > 1 ? "s" : "")"
+                  + (freed > 0 ? ", \(formatBytes(freed)) libérés" : "") + "."
+            if let e = Cleaner.lastError { msg += " ⚠︎ \(e)." }
+            else if failed > 0 { msg += " \(failed) élément(s) protégé(s) par le système." }
+            done(msg)
         }
     }
 }
@@ -13476,7 +13590,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.55"
+let budVersion = "26.56"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult
