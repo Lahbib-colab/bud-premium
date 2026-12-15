@@ -114,12 +114,14 @@ final class BudAvatarController {
     /// le style ou le tempo changent, ou si l'écart dépasse 80 ms.
     func setMusic(_ on: Bool, genre: String, bpmTag: Int, position: Double?, track: String) {
         let style = BudDanceStyle.from(genre: genre)
-        let tempo = BudTempo.resolve(tag: bpmTag, style: style)
+        var tempo = BudTempo.resolve(tag: bpmTag, style: style)
         let now = CACurrentMediaTime()
         // La lecture de la position arrive un peu après coup.
         let latency = 0.08
         var anchor: CFTimeInterval
-        if let p = position {
+        // Une position de lecture invalide (infinie, NaN, négative, absurde)
+        // donnerait un instant de départ invalide aux animations de danse.
+        if let p = position, p.isFinite, p >= 0, p < 86_400 {
             anchor = now - (p + latency)
         } else if let d = dance, d.track == track {
             anchor = d.anchor
@@ -127,6 +129,7 @@ final class BudAvatarController {
             anchor = now
         }
         var fresh = true
+        if !(tempo.bpm.isFinite && tempo.bpm > 0) { tempo.bpm = style.typicalBPM }
         if let d = dance, d.track == track, d.style == style, abs(d.bpm - tempo.bpm) < 0.5 {
             let period = 60 / tempo.bpm
             var drift = (anchor - d.anchor).truncatingRemainder(dividingBy: period)

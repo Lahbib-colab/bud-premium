@@ -2,6 +2,20 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.57 — Le plantage « signal 4 » pendant l'affichage
+
+Le rapport de plantage transmis (BUD 26.56, macOS 12.7.6, Mac mini Intel) montre :
+
+    -[NSApplication _crashOnException:]
+    +[CATransaction(NSCATransaction) NS_setFlushesWithDisplayLink]
+
+Une exception Objective-C était levée pendant que macOS envoyait les calques de BUD à l'écran, et AppKit la change en plantage volontaire (SIGILL, « signal 4 »). À cet instant, la cause classique est un calque dont la position, la taille ou la transformation contient NaN ou l'infini, né d'une division par zéro dans une animation.
+
+- **La parade, partout** : les réglages de géométrie de tous les calques (position, taille, cadre, point d'ancrage, transformation) sont vérifiés avant d'atteindre Core Animation. Une valeur invalide est remplacée par une valeur sûre : l'exception ne peut plus naître, BUD ne plante plus pour ça.
+- **La source, notée** : chaque calque fautif est inscrit une fois (vue, propriété, pile d'appels) dans `crashes/geometrie.log`. Le prochain « Dernier plantage.txt » (commande « plantage ») l'inclut, pour corriger la division à la source.
+- **Si BUD plante malgré tout**, le rapport contient désormais le nom et le motif exacts de l'exception, avec la pile d'appels au moment où elle a été levée. Avant, le rapport de macOS ne montrait que l'endroit où AppKit la changeait en plantage.
+- **Danse** : une position de lecture invalide (infinie, NaN, négative) ou un tempo nul ne peuvent plus fausser l'instant de départ des animations.
+
 ## 26.56 — La corbeille se vide vraiment
 
 « BUD ne vide pas la corbeille ? »

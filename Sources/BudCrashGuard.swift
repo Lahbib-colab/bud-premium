@@ -70,6 +70,11 @@ private func crashSignalHandler(_ sig: Int32) {
         backtrace_symbols_fd(stack, n, crashFD)
     }
     crashWrite("--- fin ---\n")
+    // L'exception Objective-C qui a précédé, si c'en est une (AppKit
+    // change en SIGILL une exception levée pendant l'affichage).
+    if budLastExceptionLength > 0 {
+        _ = Darwin.write(crashFD, budLastException, budLastExceptionLength)
+    }
     fsync(crashFD)
     // La main à macOS : son rapport de plantage sera écrit comme d'habitude.
     signal(sig, SIG_DFL)
@@ -161,6 +166,7 @@ enum BudCrashGuard {
             sigaction(s, &act, nil)
         }
         NSSetUncaughtExceptionHandler(crashExceptionHandler)
+        BudGeometryGuard.install()
 
         armWatcher()
     }
@@ -249,6 +255,9 @@ enum BudCrashGuard {
         text += journal.isEmpty
             ? "Le journal de BUD est vide : le processus a été arrêté par un signal qu'on ne peut pas rattraper (SIGKILL), ou par macOS.\n"
             : "── Journal de BUD ──\n\(journal)\n"
+        if let g = BudGeometryGuard.log, !g.isEmpty {
+            text += "\n── Géométries invalides corrigées ──\n" + String(g.suffix(4000)) + "\n"
+        }
         if let s = sys {
             text += "\n── Rapport de macOS (\(s.url.lastPathComponent)) ──\n\(s.summary)\n"
         }
