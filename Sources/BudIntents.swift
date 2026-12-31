@@ -32,7 +32,7 @@ import Cocoa
 // ═══════════════════════════════════════════════════════════
 
 enum IntentDomain: String, CaseIterable {
-    case weather, focus, tasks, mail, settings, music, home, storage
+    case weather, focus, tasks, mail, settings, music, home, storage, apps
 }
 
 /// Une phrase, prête à être reconnue.
@@ -91,7 +91,7 @@ final class IntentRouter {
 
     /// L'ordre d'inscription départage les égalités.
     private(set) var handlers: [IntentHandler] = [
-        WeatherIntent(), FocusIntent(), TasksIntent(), MailIntent(),
+        LinkedAppsIntent(), WeatherIntent(), FocusIntent(), TasksIntent(), MailIntent(),
         SettingsIntent(), MusicIntent(), HomeIntent(), StorageIntent()
     ]
 

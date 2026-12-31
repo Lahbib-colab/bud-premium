@@ -3337,6 +3337,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         add("mail", "Courrier", #selector(openMailTab))
         add("reminders", "Tâches & notes", #selector(openRemindersTab))
         add("music", "Musique", #selector(openMusicTab))
+        add("links", "Applications reliées…", #selector(openLinkedApps))
         add("settings", "Réglages…", #selector(openSettings))
         menu.addItem(.separator())
         add("keys", "⌘⌥B · ⌘⌥K · ⌘⌥M · ⌘⌥R · ⌘⌥D · ⌘⌥F", nil)
@@ -3390,6 +3391,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     }
 
     @objc private func openSettings() { openPanel(); selectTab(tabSettings) }
+    @objc private func openLinkedApps() { BudLinks.shared.showPicker() }
     @objc private func openAgentsTab() { openPanel(); selectTab(tabAgents) }
     @objc private func openStorageTab() { openPanel(); selectTab(tabStorage) }
     @objc private func openChatTab() { openPanel(); selectTab(tabChat) }

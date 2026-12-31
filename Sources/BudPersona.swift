@@ -764,7 +764,7 @@ final class SocialBrain {
         case .tasks:   return say("ct", ["Une chose de moins en tête !", "On avance bien."])
         case .home:    return say("ch", ["La maison est entre de bonnes mains.", "Je garde un œil sur la maison."])
         case .storage: return say("cs", ["Le Mac respire mieux !", "Ça fait de la place."])
-        case .settings: return nil
+        case .settings, .apps: return nil
         }
     }
 
@@ -852,6 +852,7 @@ final class SocialBrain {
         case .storage:  anchor = "stockage"
         case .focus:    anchor = "focus"
         case .settings: anchor = "voix"
+        case .apps:     return nil
         }
         let body = t.hasPrefix("et ") ? String(t.dropFirst(3)) : t
         if d == .music && has(body, ["suivant", "suivante", "encore", "apres"]) { return "morceau suivant" }
