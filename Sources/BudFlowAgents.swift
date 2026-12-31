@@ -202,19 +202,6 @@ enum CleanupScan {
         return out.sorted { $0.category < $1.category }
     }
 
-    /// Un nom libre dans `dir` : « rapport.pdf », puis « rapport 2.pdf »…
-    static func freeName(_ name: String, in dir: URL) -> URL {
-        let fm = FileManager.default
-        var u = dir.appendingPathComponent(name)
-        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
-        var i = 2
-        while fm.fileExists(atPath: u.path) {
-            u = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)")
-            i += 1
-        }
-        return u
-    }
-
     /// Applique les éléments cochés : corbeille, jamais destruction — une
     /// erreur reste réparable depuis le Finder —, ou rangement sans
     /// écrasement. Chaque échec garde sa vraie raison.
@@ -230,7 +217,7 @@ enum CleanupScan {
             do {
                 if let dir = it.moveTo {
                     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                    try fm.moveItem(at: u, to: freeName(u.lastPathComponent, in: dir))
+                    try fm.moveItem(at: u, to: DropSorter.freeName(u.lastPathComponent, in: dir))
                     moved += 1
                 } else {
                     try fm.trashItem(at: u, resultingItemURL: nil)

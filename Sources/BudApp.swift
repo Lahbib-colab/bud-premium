@@ -134,7 +134,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var themeSeg: SegmentedBar!
     private var glassSeg: SegmentedBar!
     private var personalitySeg: SegmentedBar!
-    private var skinSeg: SegmentedBar!
     private var swatches: [SwatchButton] = []
     private var toggleRows: [String: ToggleRow] = [:]
     private weak var voiceSettingsBtn: GlassButton?
@@ -144,7 +143,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// BUD dans la barre des menus : l'icône vivante et son popover de profil.
     private var menuBar: MenuBarController?
     /// La pilule flottante libre, créée à la première utilisation.
-    private var pill: FloatingPillController?
     private var menuItems: [String: NSMenuItem] = [:]
 
     fileprivate var state = BudStore.shared.load()
@@ -236,10 +234,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         wireWakeWord()
         wireSpeech()
-        wireAutomations()
-        if state.pillMode {
-            DispatchQueue.main.async { [weak self] in self?.setPillMode(true) }
-        }
 
         animTimer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.animate() }
         RunLoop.main.add(animTimer!, forMode: .common)
@@ -296,7 +290,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func applyTheme() {
         refreshTheme()
-        pill?.applyTheme()
         panel.appearance = NSAppearance(named: TH.dark ? .vibrantDark : .vibrantLight)
         backdrop.isHidden = (TH.glass == 0)
         backdrop.material = TH.glass == 2 ? .underWindowBackground : .hudWindow
@@ -619,8 +612,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
                     s.chrome.alertCount = max(s.chrome.alertCount, 1)
                 }
                 s.coucou(title, what.isEmpty ? who : "\(who) · \(what)", hold: 7, push: true)
-                // Les automatisations « mail prioritaire » regardent chaque arrivée.
-                AutomationEngine.shared.mailArrived(sender: who, subject: what)
             }
         }
     }
@@ -666,7 +657,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         // Chat, Courrier, Flux, OCR, dépôt : leurs humeurs deviennent l'état
         // de tous les avatars et de l'icône de la barre des menus.
         BudAvatarController.shared.express(m, for: seconds)
-        pill?.mood(m, seconds)
         menuBar?.mood(m, seconds)
         avatar?.sprite.flash(m, for: seconds)
         chrome.sprite.flash(m, for: seconds)
@@ -683,7 +673,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         chrome.sprite.wave()
         chrome.avatarView?.wave()
         setStatus(BudPose.available ? "Animation : Salut (\(BudPose.loadedCount)/\(BudPose.allCases.count) expressions)"
-                                    : "Animation : Salut (\(BudLottieLibrary.loadedCount)/7 animations vectorielles)")
+                                    : "Images 3D absentes du paquet : dessin de secours.")
         let show: [(BudMood, String)] = [
             (.thinking, "Réfléchit"), (.happy, "Content"), (.sleepy, "Endormi"),
             (.dizzy, "Étourdi"), (.angry, "Contrarié"), (.sad, "Triste"), (.alert, "Surpris"),
@@ -791,14 +781,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  Les automatisations (26.24) : ce que le moteur peut demander
-    //  à l'application. Les actions sensibles n'en font pas partie :
-    //  elles passent par l'ApprovalManager.
-    // ═══════════════════════════════════════════════════════════
-
-    /// Les rappels d'un chat — celui du tableau de bord comme celui de la
-    /// pilule : même statut, mêmes humeurs.
+    /// Les rappels d'un chat : statut, humeurs.
     private func wireChatCallbacks(_ c: ChatPanelView) {
         c.onStatus = { [weak self] msg in self?.setStatus(msg) }
         c.onOpenVoiceSettings = { [weak self] in self?.openVoiceSettings() }
@@ -809,107 +792,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             // résultat, et elle vaut mieux qu'un sourire poli devant un
             // « je n'ai pas saisi ».
             self?.mood(understood ? .speaking : .confused, understood ? 2.2 : 3.2)
-        }
-    }
-
-    // ═══════════════════════════════════════════════════════════
-    //  Notch ou pilule flottante (26.25)
-    //
-    //  En mode pilule, le notch disparaît ; la pilule porte la
-    //  recherche et la conversation, et le tableau de bord complet
-    //  s'ouvre à la demande (puis se range quand on le replie).
-    // ═══════════════════════════════════════════════════════════
-
-    private func ensurePill() -> FloatingPillController {
-        if let p = pill { return p }
-        let p = FloatingPillController()
-        p.actions = { [weak self] in self?.chatPanel.actions ?? ChatActions() }
-        p.wire = { [weak self] c in self?.wireChatCallbacks(c) }
-        p.onOpenDashboard = { [weak self] in
-            self?.pill?.collapse(animated: true)
-            self?.openPanel()
-            self?.selectTab(self?.tabChat ?? 0)
-        }
-        p.onBackToNotch = { [weak self] in self?.setPillMode(false) }
-        pill = p
-        return p
-    }
-
-    private func setPillMode(_ on: Bool) {
-        state.pillMode = on
-        BudStore.shared.save(state)
-        if on {
-            setState(.collapsed, animated: false)
-            panel.orderOut(nil)
-            ensurePill().show()
-            setStatus("BUD en pilule flottante : glissez-la où vous voulez")
-        } else {
-            pill?.hide()
-            if state.notchEnabled { panel.orderFrontRegardless() }
-            chatPanel.claimVoice()
-        }
-        refreshSettingsUI()
-    }
-
-    @objc private func togglePillMode() { setPillMode(!state.pillMode) }
-
-    private func wireAutomations() {
-        var h = AutomationHooks()
-        h.notify = { [weak self] title, text in
-            guard let s = self else { return }
-            s.coucou(title, text, hold: 6, sound: s.state.soundEnabled)
-            if s.state.notifyEnabled { notify(title, text) }
-        }
-        h.say = { [weak self] text in self?.chatPanel.announce(text) }
-        h.startFocus = { [weak self] minutes in self?.chatPanel.actions.startFocus(minutes) ?? "" }
-        h.isFocusActive = { [weak self] in (self?.phase ?? .idle) != .idle }
-        h.emptyTrash = { [weak self] done in self?.chatPanel.actions.emptyTrash(done) }
-        h.briefing = { [weak self] done in self?.buildBriefing(done) }
-        AutomationEngine.shared.hooks = h
-        AutomationEngine.shared.start()
-    }
-
-    /// Le briefing : la météo (relevée si elle date de plus d'une heure),
-    /// les mails non lus, les tâches et les rappels du jour. Chaque partie
-    /// indisponible est simplement omise ; rien n'est inventé.
-    private func buildBriefing(_ done: @escaping (String) -> Void) {
-        let w = WeatherService.shared
-        let compose: () -> Void = { [weak self] in
-            guard let s = self else { return }
-            var parts: [String] = []
-            let g = timeGreeting().0
-            let name = BudPersona.shared.profile.name
-            parts.append("\(g)\(name.isEmpty ? "" : " " + name) ! Voici le point.")
-            if w.report != nil && w.trouble.isEmpty { parts.append(w.summary()) }
-            if MailRouter.gmailReady || MailBridge.mailRunning() {
-                let snap = MailRouter.snapshot(3)
-                if snap.error == nil {
-                    if snap.unread <= 0 { parts.append("Aucun mail non lu.") }
-                    else {
-                        let who = snap.msgs.prefix(2).map { $0.shortSender }.joined(separator: " et ")
-                        parts.append("\(snap.unread) mail\(snap.unread > 1 ? "s" : "") non lu\(snap.unread > 1 ? "s" : "")"
-                                     + (who.isEmpty ? "." : ", dont \(who)."))
-                    }
-                }
-            }
-            let items = ReminderStore.shared.items
-            let open = items.filter { $0.status != .done }
-            if !open.isEmpty {
-                let today = items.filter { $0.isAlarm && Calendar.current.isDateInToday($0.date) && $0.status != .done }
-                var line = "\(open.count) tâche\(open.count > 1 ? "s" : "") en cours ou à faire"
-                if !today.isEmpty { line += ", dont \(today.count) rappel\(today.count > 1 ? "s" : "") aujourd'hui" }
-                parts.append(line + ".")
-            }
-            _ = s
-            done(parts.count > 1 ? parts.joined(separator: " ") : "")
-        }
-        if let r = w.report, Date().timeIntervalSince(r.fetchedAt) < 3600 { return compose() }
-        let before = w.report?.fetchedAt
-        w.refresh(city: state.weatherCity, force: true)
-        var tries = 0
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { tm in
-            tries += 1
-            if w.report?.fetchedAt != before || !w.trouble.isEmpty || tries > 20 { tm.invalidate(); compose() }
         }
     }
 
@@ -1206,7 +1088,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         content.addSubview(updateBanner)
         wireUpdates()
 
-        // Pilule et Réduire vivent dans la marge du haut, au-dessus des
+        // Réduire vit dans la marge du haut, au-dessus des
         // panneaux : posés à cheval sur leur bord, ils recouvraient la
         // pastille du bandeau (« Vert menthe ») et les boutons de droite
         // de plusieurs onglets (Maison, Flux, tuiles de Courrier…).
@@ -1215,12 +1097,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         closeBtn.toolTip = "Réduire BUD dans le notch"
         closeBtn.onClick = { [weak self] _ in self?.collapse() }
         content.addSubview(closeBtn)
-        // Détacher BUD en pilule flottante (ou le rattacher au notch).
-        let pillBtn = GlassButton(frame: NSRect(x: W - 98, y: H - 20, width: 34, height: 18),
-                                  title: "", icon: "capsule", compact: true)
-        pillBtn.toolTip = "Pilule flottante libre : détacher BUD du notch"
-        pillBtn.onClick = { [weak self] _ in self?.togglePillMode() }
-        content.addSubview(pillBtn)
 
         // ── Panneaux ──
         let pf = NSRect(x: sidebarW + 22, y: 20, width: W - sidebarW - 46, height: H - 40)
@@ -1492,19 +1368,16 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         personalitySeg.onSelect = { [weak self] i in self?.setPersonality(i) }
         p.addSubview(personalitySeg)
 
-        // Sous la personnalité (200·244) viennent l'habillage puis « À propos ».
+        // Sous la personnalité (200·244) viennent l'avatar puis « À propos ».
         // Les hauteurs sont calées à la main pour que tout tienne sans
-        // défilement : habillage 126·166, carte de version 32·100, astuce 10·26.
-        mkSection(p, 172, W, "Habillage")
-        skinSeg = SegmentedBar(frame: NSRect(x: 0, y: 126, width: W, height: 40),
-                               items: [SegmentedBar.Item(title: "À plat", icon: "square.fill"),
-                                       SegmentedBar.Item(title: "Nacré", icon: "sparkle"),
-                                       SegmentedBar.Item(title: "Métal", icon: "cpu"),
-                                       SegmentedBar.Item(title: "BUDs", icon: "face.smiling"),
-                                       SegmentedBar.Item(title: "Animé", icon: "play.circle.fill")],
-                               selected: state.budSkin)
-        skinSeg.onSelect = { [weak self] i in self?.setBudSkin(i) }
-        p.addSubview(skinSeg)
+        // défilement : avatar 126·166, carte de version 32·100, astuce 10·26.
+        mkSection(p, 172, W, "Avatar")
+        p.addSubview(mkLabel("BUD en 3D animé : regard, humeurs, danse en musique.",
+                             NSRect(x: 0, y: 136, width: W - 150, height: 20), 12, .medium, alpha: 0.6))
+        let demo = GlassButton(frame: NSRect(x: W - 140, y: 130, width: 140, height: 30),
+                               title: "Voir ses humeurs", icon: "play.circle.fill", compact: true)
+        demo.onClick = { [weak self] _ in self?.avatar?.react(); self?.demoAnimations() }
+        p.addSubview(demo)
 
         mkSection(p, 106, W, "À propos")
         updateCard = UpdateCardView(frame: NSRect(x: 0, y: 32, width: W, height: 68))
@@ -1513,31 +1386,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
         p.addSubview(mkLabel("Glissez des fichiers sur le notch pour les classer · ⌘⌥D pour la capture rapide.",
                              NSRect(x: 0, y: 10, width: W, height: 16), 11, .regular, alpha: 0.33, .center))
-    }
-
-    /// Change l'habillage du personnage et le fait réagir, pour qu'on voie
-    /// aussitôt le nouveau rendu bouger.
-    private func setBudSkin(_ i: Int) {
-        state.budSkin = max(0, min(4, i))
-        // L'ancien drapeau v17 reste dans le fichier pour les retours en
-        // arrière : on le garde cohérent, sinon la migration au prochain
-        // lancement réimposerait le nacré.
-        state.budPremium = (state.budSkin == 1)
-        BudStore.shared.save(state)
-        applyBudStyle()
-        avatar?.react()
-        if state.budSkin == 4 {
-            if BudPose.available || BudLottieLibrary.ready {
-                demoAnimations()
-            } else {
-                setStatus("Animations introuvables : \(BudLottieLibrary.problems.first ?? "ressources absentes"). Logo conservé.")
-            }
-        } else if state.budSkin == 3 && BudArt.hasCompanion {
-            demoMoods()
-        } else {
-            setStatus(["Compagnon à plat", "Compagnon nacré", "Compagnon métal",
-                       "BUDs indisponible dans ce paquet : dessin conservé."][state.budSkin])
-        }
     }
 
     private func buildFocus(_ p: NSView) {
@@ -1749,7 +1597,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         mkSection(p, H - 336, W, "Comportement")
         let opts: [(String, String, String)] = [
             ("notch", "Notch actif", "macwindow"),
-            ("pill", "Pilule flottante libre", "capsule.fill"),
             ("follow", "Regard souris", "eye.fill"),
             ("agents", "Alertes agents", "bell.badge.fill"),
             ("agentSound", "Son alertes", "speaker.wave.2.fill"),
@@ -2982,20 +2829,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         peeking = false
         chrome.peeking = false
         notchState = s
-        // En mode pilule, le panneau n'apparaît que déplié, et se range
-        // une fois replié.
-        if state.pillMode {
-            if opening {
-                panel.orderFrontRegardless()
-            } else if s == .collapsed {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
-                    guard let me = self, me.state.pillMode, me.notchState == .collapsed else { return }
-                    me.panel.orderOut(nil)
-                    me.pill?.chat?.claimVoice()
-                }
-            }
-            if opening { chatPanel.claimVoice() }
-        }
         chrome.state = s
         // Le grand panneau se ferme : une écoute en cours s'arrête avec lui,
         // micro coupé sur-le-champ.
@@ -3170,12 +3003,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         avatar?.react()
         setStatus(title)
         if state.notifyEnabled && push { notify(title, sub) }
-        // En mode pilule, c'est elle qui annonce.
-        if state.pillMode, let p = pill {
-            p.notice(title, sub, hold: hold)
-            if state.soundEnabled && sound { NSSound(named: NSSound.Name("Glass"))?.play() }
-            return
-        }
         guard state.notchEnabled, notchState != .open, notchState != .approval else { return }
         chrome.greeting = title
         chrome.subtitle = sub
@@ -3289,10 +3116,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         case "hello":     sayHello()
         case "focus":     toggleFocus()
         case "capture":   showCapture()
-        case "voice" where state.pillMode:
-            let p = ensurePill(); p.expand(); p.chat?.startDictation()
-        case "chat" where state.pillMode:
-            ensurePill().focusField()
         case "voice":     openPanel(); selectTab(tabChat); chatPanel.startDictation()
         case "chat" where state.notchEnabled && notchState != .open:
             openHub(.chat)
@@ -3331,7 +3154,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         add("focus", "Démarrer / arrêter un focus", #selector(toggleFocus))
         menu.addItem(.separator())
         add("chat", "Parler à BUD…", #selector(openChatTab))
-        add("pill", "Pilule flottante libre", #selector(togglePillMode))
         add("storage", "Stockage", #selector(openStorageTab))
         add("clean", "Nettoyer le Mac…", #selector(openCleanTab))
         add("mail", "Courrier", #selector(openMailTab))
@@ -3352,8 +3174,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
         c.unread = { [weak self] in self?.lastUnread ?? -1 }
         c.pending = { [weak self] in self?.pendingAgents ?? 0 }
-        c.pillMode = { [weak self] in self?.state.pillMode ?? false }
-        c.togglePill = { [weak self] in self?.togglePillMode() }
         c.openDashboard = { [weak self] key in
             guard let s = self else { return }
             s.openPanel()
@@ -3368,15 +3188,9 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         }
         c.openChat = { [weak self] prompt in
             guard let s = self else { return }
-            if s.state.pillMode {
-                let p = s.ensurePill()
-                p.expand()
-                if let t = prompt { p.field.stringValue = t; p.focusField() }
-            } else {
-                s.openPanel()
-                s.selectTab(s.tabChat)
-                if let t = prompt { s.chatPanel.prefill(t) }
-            }
+            s.openPanel()
+            s.selectTab(s.tabChat)
+            if let t = prompt { s.chatPanel.prefill(t) }
         }
         mb.context = c
         menuBar = mb
@@ -3386,7 +3200,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         menuItems["toggle"]?.title = notchState == .open ? "Replier le tableau de bord" : "Ouvrir le tableau de bord"
         menuItems["agents"]?.title = pendingAgents > 0 ? "Demandes des agents (\(pendingAgents))" : "Demandes des agents"
         menuItems["keys"]?.isEnabled = false
-        menuItems["pill"]?.state = state.pillMode ? .on : .off
         menuBar?.setBadge(pendingAgents)
     }
 
@@ -3408,9 +3221,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
 
     private func toggleOption(_ key: String) {
         switch key {
-        case "pill":
-            setPillMode(!state.pillMode)
-            return
         case "notch":
             state.notchEnabled.toggle()
             if !state.notchEnabled { setState(.collapsed); panel.orderOut(nil) }
@@ -3477,14 +3287,8 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     /// L'habillage du personnage est global : on le pose, puis on force
     /// le redessin des deux vues qui montrent BUD.
     private func applyBudStyle() {
-        switch state.budSkin {
-        case 4:  BudSprite.style = .animated
-        case 3:  BudSprite.style = .logo
-        case 2:  BudSprite.style = .metal
-        case 1:  BudSprite.style = .premium
-        default: BudSprite.style = .flat
-        }
-        skinSeg?.selected = state.budSkin
+        // Un seul habillage depuis 26.59 : l'avatar 3D animé.
+        BudSprite.style = .animated
         avatar?.needsDisplay = true
         chrome?.needsDisplay = true
     }
@@ -3494,7 +3298,7 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
         glassSeg?.selected = state.glassLevel
         for (i, sw) in swatches.enumerated() { sw.selected = (i == state.accentIndex) }
         let map: [String: Bool] = [
-            "notch": state.notchEnabled, "follow": state.followMouse, "pill": state.pillMode,
+            "notch": state.notchEnabled, "follow": state.followMouse,
             "agents": state.agentAlerts, "agentSound": state.agentSound,
             "auto": state.autoCoucou, "break": state.breakReminder,
             "fullscreen": state.hideInFullscreen, "paste": state.pasteToFrontApp,

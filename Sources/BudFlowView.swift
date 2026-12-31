@@ -766,13 +766,7 @@ final class FlowPanelView: NSView {
     private var selection: FlowCanvasView.Selection = .bud
     private var linkField: NSTextField?
     private var inputAgent: String?
-    private let dropGlow = DropGlowView()
     private var sheet: ApprovalSheetView?
-    /// Le second visage du Flux : les automatisations.
-    private var automations: AutomationsView!
-    private var modeBar: SegmentedBar!
-    private var agentButtons: [NSView] = []
-    private var newAutomation: GlassButton!
     private var glassCards: [NSView] = []
     /// « Plein écran » : le BUD Workspace.
     var onFullScreen: (() -> Void)?
@@ -785,13 +779,6 @@ final class FlowPanelView: NSView {
         super.init(frame: frame)
 
         addSubview(mkLabel("Flux", NSRect(x: 0, y: H - 34, width: 120, height: 28), 22, .bold))
-        // Agents (le graphe Sources → Agents → BUDs) ou Automatisations
-        // (déclencheur → condition → action).
-        modeBar = SegmentedBar(frame: NSRect(x: 66, y: H - 37, width: 250, height: 30),
-                               items: [.init(title: "Agents", icon: "point.3.connected.trianglepath.dotted"),
-                                       .init(title: "Automatisations", icon: "bolt.horizontal.fill")],
-                               selected: 0)
-        addSubview(modeBar)
 
         let pick = GlassButton(frame: NSRect(x: W - 254, y: H - 36, width: 132, height: 28),
                                title: "Fichiers…", icon: "tray.and.arrow.down.fill", compact: true)
@@ -800,7 +787,6 @@ final class FlowPanelView: NSView {
             if FileToolkitAgent.shared.choose() { self?.select(.agent(FileToolkitAgent.shared.id)) }
         }
         addSubview(pick)
-        agentButtons.append(pick)
         let full = GlassButton(frame: NSRect(x: W - 294, y: H - 36, width: 32, height: 28),
                                title: "", icon: "arrow.up.left.and.arrow.down.right", compact: true)
         full.toolTip = "Plein écran : le BUD Workspace (⌘⌃F)"
@@ -812,12 +798,6 @@ final class FlowPanelView: NSView {
             for a in BudAgentManager.shared.agents { BudAgentManager.shared.run(a.id) }
         }
         addSubview(all)
-        agentButtons.append(all)
-        newAutomation = GlassButton(frame: NSRect(x: W - 224, y: H - 36, width: 224, height: 28),
-                                    title: "Nouvelle automatisation", icon: "plus", prominent: true, compact: true)
-        newAutomation.onClick = { b in AutomationsView.showNewMenu(from: b) }
-        newAutomation.isHidden = true
-        addSubview(newAutomation)
 
         // Le plan de travail, dans son cadre de verre.
         glassCards.append(mkCard(self, canvasScroll.frame, radius: Radius.l, alpha: 0.04))
@@ -841,16 +821,8 @@ final class FlowPanelView: NSView {
 
         // Le dépôt de fichiers passe par la zone unique de BUD (DropHost),
         // qui propose « Vers le Flux » parmi ses actions.
-        dropGlow.frame = bounds
-        dropGlow.autoresizingMask = [.width, .height]
-        dropGlow.isHidden = true
-        addSubview(dropGlow)
         canvas.selection = .bud
 
-        automations = AutomationsView(frame: NSRect(x: 0, y: 0, width: W, height: H - 46))
-        automations.isHidden = true
-        addSubview(automations)
-        modeBar.onSelect = { [weak self] i in self?.showMode(automations: i == 1) }
 
         BudAgentManager.shared.observe { [weak self] id in
             guard let s = self else { return }
@@ -862,18 +834,6 @@ final class FlowPanelView: NSView {
         rebuildInspector()
     }
     required init?(coder: NSCoder) { fatalError() }
-
-    /// Bascule entre le graphe des agents et les automatisations.
-    func showMode(automations on: Bool) {
-        modeBar.selected = on ? 1 : 0
-        automations.isHidden = !on
-        if on { automations.reload() }
-        // Le graphe, l'inspecteur et leurs cadres de verre cèdent la place.
-        for v in [canvasScroll, inspector] + glassCards + agentButtons { v.isHidden = on }
-        newAutomation.isHidden = !on
-        canvas.updateClock()
-        dropGlow.isHidden = true
-    }
 
     func refresh() {
         resizeCanvas()
@@ -1122,37 +1082,6 @@ final class FlowPanelView: NSView {
         a.accept(input: text)
     }
 
-    // ═════════════ Glisser-déposer ═════════════
-    //
-    //  Des fichiers lâchés n'importe où sur le Flux vont à l'agent qui les
-    //  accepte — aujourd'hui « Fichiers, PDF & OCR » —, dont le nœud est
-    //  aussitôt sélectionné. Un liseré dit, pendant le survol, que le dépôt
-    //  sera pris.
-
-    private func droppedURLs(_ info: NSDraggingInfo) -> [URL] {
-        (info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
-                                             options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let ok = droppedURLs(sender).contains { FileToolkitAgent.usable($0) }
-        dropGlow.isHidden = !ok
-        return ok ? .copy : []
-    }
-    override func draggingExited(_ sender: NSDraggingInfo?) { dropGlow.isHidden = true }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        dropGlow.isHidden = true
-        let urls = droppedURLs(sender)
-        for a in BudAgentManager.shared.agents where a.accept(files: urls) {
-            select(.agent(a.id))
-            BudAgentManager.shared.onStatus?("\(urls.count) fichier\(urls.count > 1 ? "s" : "") pour « \(a.name) »")
-            return true
-        }
-        BudAgentManager.shared.onStatus?("Aucun agent ne prend ces fichiers (PDF ou images seulement).")
-        return false
-    }
-
     private func openApproval(_ id: String, _ req: ApprovalRequest) {
         guard sheet == nil else { return }
         let s = ApprovalSheetView(frame: bounds, agentID: id, request: req)
@@ -1168,21 +1097,3 @@ final class FlowPanelView: NSView {
     }
 }
 
-/// Le liseré du dépôt : il entoure le Flux tant qu'un fichier acceptable
-/// survole le panneau. Il ne prend aucun clic.
-final class DropGlowView: NSView {
-    override func hitTest(_ p: NSPoint) -> NSView? { nil }
-    override func draw(_ dirty: NSRect) {
-        let r = bounds.insetBy(dx: 2, dy: 2)
-        let p = NSBezierPath(roundedRect: r, xRadius: 18, yRadius: 18)
-        TH.accent.withAlphaComponent(0.08).setFill()
-        p.fill()
-        p.lineWidth = 2
-        p.setLineDash([8, 6], count: 2, phase: 0)
-        TH.accent.withAlphaComponent(0.8).setStroke()
-        p.stroke()
-        drawString("Déposer pour l'agent Fichiers, PDF & OCR",
-                   in: NSRect(x: 0, y: bounds.midY - 9, width: bounds.width, height: 18),
-                   size: 13, weight: .bold, color: TH.accent, align: .center)
-    }
-}

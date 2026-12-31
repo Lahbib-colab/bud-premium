@@ -86,29 +86,6 @@ enum DropAction: String, CaseIterable {
     }
 }
 
-/// Les fichiers d'un dépôt. Un dossier est parcouru (pour le rangement),
-/// un paquet d'application reste entier.
-func expandDropped(_ urls: [URL]) -> [URL] {
-    var files: [URL] = []
-    let fm = FileManager.default
-    for u in urls {
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else { continue }
-        if isDir.boolValue && u.pathExtension.lowercased() != "app" {
-            if let e = fm.enumerator(at: u, includingPropertiesForKeys: nil,
-                                     options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
-                for case let f as URL in e {
-                    var d: ObjCBool = false
-                    if fm.fileExists(atPath: f.path, isDirectory: &d), !d.boolValue { files.append(f) }
-                }
-            }
-        } else {
-            files.append(u)
-        }
-    }
-    return files
-}
-
 /// Les tuiles d'action, posées sur BUD le temps du glisser. Elle ne reçoit
 /// pas le glisser elle-même : c'est la vue racine qui le reçoit, partout
 /// dans BUD, et qui lui demande quelle tuile est sous le pointeur.

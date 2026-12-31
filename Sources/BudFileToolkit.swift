@@ -161,7 +161,7 @@ final class FileToolkitAgent: BudAgent {
             dir = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
         }
         let base = src.deletingPathExtension().lastPathComponent
-        return CleanupScan.freeName("\(base) (\(suffix)).\(ext)", in: dir)
+        return DropSorter.freeName("\(base) (\(suffix)).\(ext)", in: dir)
     }
 
     static func fileSize(_ u: URL) -> Int64 {

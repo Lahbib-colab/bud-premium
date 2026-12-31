@@ -61,17 +61,42 @@ final class BudLinks: NSObject {
         set { UserDefaults.standard.set(Array(newValue), forKey: Self.enabledKey) }
     }
 
+    /// Les manifestes, relus seulement quand le dossier `links` change :
+    /// le chat interroge cette liste à chaque phrase.
+    private var cachedApps: [LinkedApp] = []
+    private var cacheStamp: Date?
+
     /// Les manifestes lisibles. Le nom du dossier fait foi comme identifiant.
     func apps() -> [LinkedApp] {
-        let folders = (try? FileManager.default.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: nil)) ?? []
-        return folders.compactMap { folder -> LinkedApp? in
+        let fm = FileManager.default
+        // La date du dossier change quand une application ajoute ou retire
+        // son sous-dossier ; celle des sous-dossiers, quand un manifeste
+        // est réécrit. Les deux réunies suffisent à savoir s'il faut relire.
+        let folders = (try? fm.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        let stamp = ([Self.root] + folders).compactMap {
+            (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        }.max() ?? .distantPast
+        if let c = cacheStamp, c == stamp { return cachedApps }
+        cacheStamp = stamp
+        cachedApps = folders.compactMap { folder -> LinkedApp? in
             guard let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")), data.count < 65_536,
                   let app = try? JSONDecoder().decode(LinkedApp.self, from: data),
                   app.contract == 1, app.id == folder.lastPathComponent,
                   app.id.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", options: .regularExpression) != nil else { return nil }
             return app
         }.sorted { $0.name < $1.name }
+        return cachedApps
     }
+
+    /// L'application est-elle présente sur ce Mac ? Un manifeste peut
+    /// survivre à l'application qui l'a déposé.
+    func installed(_ app: LinkedApp) -> Bool {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleID) != nil
+    }
+
+    /// Prête à recevoir une tâche : cochée et installée. Sinon, BUD fait
+    /// la tâche lui-même (« Orkestral d'abord, BUD en secours »).
+    func ready(_ app: LinkedApp) -> Bool { enabled.contains(app.id) && installed(app) }
 
     /// La commande qu'une phrase désigne : un verbe d'action et un mot de la commande.
     func match(_ u: Utterance) -> (app: LinkedApp, command: LinkedApp.Command)? {
@@ -100,10 +125,11 @@ final class BudLinks: NSObject {
             alert.runModal()
             return
         }
-        alert.informativeText = "BUD ne confie des tâches qu'aux applications cochées."
+        alert.informativeText = "BUD confie ces tâches aux applications cochées ; si l'une n'est pas installée, il les fait lui-même."
         let on = enabled
         let boxes = apps.map { app -> NSButton in
-            let box = NSButton(checkboxWithTitle: "\(app.name) — \(app.commands.map { $0.title }.joined(separator: ", "))",
+            let missing = self.installed(app) ? "" : " (non installée : BUD fera ces tâches lui-même)"
+            let box = NSButton(checkboxWithTitle: "\(app.name) — \(app.commands.map { $0.title }.joined(separator: ", "))\(missing)",
                                target: nil, action: nil)
             box.state = on.contains(app.id) ? .on : .off
             return box
@@ -235,8 +261,10 @@ struct LinkedAppsIntent: IntentHandler {
         if u.has(["applications reliees", "apps reliees", "application reliee"]) { return 1 }
         guard let found = BudLinks.shared.match(u) else { return 0 }
         // Une application non cochée ne prend pas la place de BUD, sauf si on la nomme.
+        // Orkestral d'abord quand il est coché et présent ; BUD en secours
+        // sinon, sauf si on nomme l'application (on explique alors).
         let named = u.norm.contains(BudToolManager.normalize(found.app.name)) || u.norm.contains("orchestral")
-        return named || BudLinks.shared.enabled.contains(found.app.id) ? 1 : 0
+        return named || BudLinks.shared.ready(found.app) ? 1 : 0
     }
 
     func handle(_ u: Utterance, _ ctx: IntentContext) -> String? {

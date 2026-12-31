@@ -443,7 +443,13 @@ final class MatterCore: NSObject, MTRDeviceControllerDelegate, MTRDeviceAttestat
 #endif
 
 func secureMatterRandom(_ n: Int) -> [UInt8] {
+    // Même règle que secureRandom (BudHAPCrypto) : un échec du générateur
+    // système ne doit jamais laisser des zéros passer pour de l'aléa.
+    // Copie volontaire : BudMatterCore se compile seul pour ses tests.
     var b = [UInt8](repeating: 0, count: n)
-    _ = SecRandomCopyBytes(kSecRandomDefault, n, &b)
+    if SecRandomCopyBytes(kSecRandomDefault, n, &b) != errSecSuccess {
+        var g = SystemRandomNumberGenerator()
+        for i in 0..<n { b[i] = UInt8.random(in: 0...255, using: &g) }
+    }
     return b
 }
