@@ -1196,22 +1196,24 @@ final class NotchChrome: NSView {
         var dirty = avatarView == nil && spriteMoved
         if dropActive || state != .collapsed { dirty = true }
         if musicPlaying { dirty = true }
-        if state == .collapsed {
-            // Replié et au repos, l'île ne change qu'avec l'heure : un
-            // redessin par minute au lieu de quinze par seconde (26.59).
-            // Les pulsations (agents au travail, alerte, pastille) gardent
-            // 15 images par seconde, le temps qu'elles durent.
-            let pulsing = !runningTints.isEmpty || alertCount > 0 || badge != nil
-            if pulsing {
-                if frames % 2 == 0 { dirty = true }
-            } else {
-                let clock = clockString()
-                if clock != shownClock { shownClock = clock; dirty = true }
-            }
+        // Replié et au repos, l'île ne change qu'avec l'heure : un redessin
+        // par minute au lieu de quinze par seconde (26.59). Les pulsations
+        // (agents au travail, alerte, pastille) gardent 15 images par
+        // seconde, le temps qu'elles durent.
+        let pulsing = state == .collapsed && (!runningTints.isEmpty || alertCount > 0 || badge != nil)
+        if pulsing {
+            if frames % 2 == 0 { dirty = true }
+        } else if state == .collapsed {
+            let clock = clockString()
+            if clock != shownClock { shownClock = clock; dirty = true }
         }
         // Une transition (dépli, fin d'alerte, fin de pulsation) se termine
         // toujours : quelques images de plus après le dernier changement.
-        if dirty { settleFrames = 8 } else if settleFrames > 0 { settleFrames -= 1; dirty = true }
+        if !pulsing {
+            if dirty { settleFrames = 8 } else if settleFrames > 0 { settleFrames -= 1; dirty = true }
+        } else {
+            settleFrames = 8
+        }
         if dirty && state != .open { needsDisplay = true }
     }
 

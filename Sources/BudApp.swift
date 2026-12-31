@@ -142,7 +142,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var statusItem: NSStatusItem!
     /// BUD dans la barre des menus : l'icône vivante et son popover de profil.
     private var menuBar: MenuBarController?
-    /// La pilule flottante libre, créée à la première utilisation.
     private var menuItems: [String: NSMenuItem] = [:]
 
     fileprivate var state = BudStore.shared.load()
@@ -683,24 +682,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.2 + Double(i) * 2.2) { [weak self] in
                 self?.mood(s.0, 2.3)
                 self?.setStatus("Animation : \(s.1)")
-            }
-        }
-    }
-
-    private func demoMoods() {
-        // Les sept visages, une humeur pour chacun : la démonstration
-        // montre les rendus, pas les treize humeurs qui se les partagent.
-        let show: [(BudMood, String)] = [
-            (.happy, "Content"), (.listening, "Attentif"), (.thinking, "Réfléchi"),
-            (.proud, "Cool"), (.sad, "Déçu"), (.angry, "Colère"), (.dizzy, "Étourdi")
-        ]
-        // Treize dixièmes chacune : le fondu et le petit bond du changement
-        // prennent quatre dixièmes, il reste de quoi voir la posture
-        // s'installer. Elle se rejoue en recliquant sur l'habillage.
-        for (i, s) in show.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.3) { [weak self] in
-                self?.mood(s.0, 1.4)
-                self?.setStatus("Humeur : \(s.1)")
             }
         }
     }

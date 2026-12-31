@@ -70,10 +70,10 @@ final class BudLinks: NSObject {
     func apps() -> [LinkedApp] {
         let fm = FileManager.default
         // La date du dossier change quand une application ajoute ou retire
-        // son sous-dossier ; celle des sous-dossiers, quand un manifeste
-        // est réécrit. Les deux réunies suffisent à savoir s'il faut relire.
-        let folders = (try? fm.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        let stamp = ([Self.root] + folders).compactMap {
+        // son sous-dossier ; celle de chaque manifeste, quand il est
+        // réécrit. Les deux réunies suffisent à savoir s'il faut relire.
+        let folders = (try? fm.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: nil)) ?? []
+        let stamp = ([Self.root] + folders.map { $0.appendingPathComponent("manifest.json") }).compactMap {
             (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         }.max() ?? .distantPast
         if let c = cacheStamp, c == stamp { return cachedApps }

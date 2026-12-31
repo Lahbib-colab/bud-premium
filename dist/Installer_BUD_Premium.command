@@ -800,7 +800,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
     private var statusItem: NSStatusItem!
     /// BUD dans la barre des menus : l'icône vivante et son popover de profil.
     private var menuBar: MenuBarController?
-    /// La pilule flottante libre, créée à la première utilisation.
     private var menuItems: [String: NSMenuItem] = [:]
 
     fileprivate var state = BudStore.shared.load()
@@ -1341,24 +1340,6 @@ final class BudDelegate: NSObject, NSApplicationDelegate, NSTextViewDelegate, NS
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.2 + Double(i) * 2.2) { [weak self] in
                 self?.mood(s.0, 2.3)
                 self?.setStatus("Animation : \(s.1)")
-            }
-        }
-    }
-
-    private func demoMoods() {
-        // Les sept visages, une humeur pour chacun : la démonstration
-        // montre les rendus, pas les treize humeurs qui se les partagent.
-        let show: [(BudMood, String)] = [
-            (.happy, "Content"), (.listening, "Attentif"), (.thinking, "Réfléchi"),
-            (.proud, "Cool"), (.sad, "Déçu"), (.angry, "Colère"), (.dizzy, "Étourdi")
-        ]
-        // Treize dixièmes chacune : le fondu et le petit bond du changement
-        // prennent quatre dixièmes, il reste de quoi voir la posture
-        // s'installer. Elle se rejoue en recliquant sur l'habillage.
-        for (i, s) in show.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.3) { [weak self] in
-                self?.mood(s.0, 1.4)
-                self?.setStatus("Humeur : \(s.1)")
             }
         }
     }
@@ -24235,10 +24216,10 @@ final class BudLinks: NSObject {
     func apps() -> [LinkedApp] {
         let fm = FileManager.default
         // La date du dossier change quand une application ajoute ou retire
-        // son sous-dossier ; celle des sous-dossiers, quand un manifeste
-        // est réécrit. Les deux réunies suffisent à savoir s'il faut relire.
-        let folders = (try? fm.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        let stamp = ([Self.root] + folders).compactMap {
+        // son sous-dossier ; celle de chaque manifeste, quand il est
+        // réécrit. Les deux réunies suffisent à savoir s'il faut relire.
+        let folders = (try? fm.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: nil)) ?? []
+        let stamp = ([Self.root] + folders.map { $0.appendingPathComponent("manifest.json") }).compactMap {
             (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         }.max() ?? .distantPast
         if let c = cacheStamp, c == stamp { return cachedApps }
@@ -45965,22 +45946,24 @@ final class NotchChrome: NSView {
         var dirty = avatarView == nil && spriteMoved
         if dropActive || state != .collapsed { dirty = true }
         if musicPlaying { dirty = true }
-        if state == .collapsed {
-            // Replié et au repos, l'île ne change qu'avec l'heure : un
-            // redessin par minute au lieu de quinze par seconde (26.59).
-            // Les pulsations (agents au travail, alerte, pastille) gardent
-            // 15 images par seconde, le temps qu'elles durent.
-            let pulsing = !runningTints.isEmpty || alertCount > 0 || badge != nil
-            if pulsing {
-                if frames % 2 == 0 { dirty = true }
-            } else {
-                let clock = clockString()
-                if clock != shownClock { shownClock = clock; dirty = true }
-            }
+        // Replié et au repos, l'île ne change qu'avec l'heure : un redessin
+        // par minute au lieu de quinze par seconde (26.59). Les pulsations
+        // (agents au travail, alerte, pastille) gardent 15 images par
+        // seconde, le temps qu'elles durent.
+        let pulsing = state == .collapsed && (!runningTints.isEmpty || alertCount > 0 || badge != nil)
+        if pulsing {
+            if frames % 2 == 0 { dirty = true }
+        } else if state == .collapsed {
+            let clock = clockString()
+            if clock != shownClock { shownClock = clock; dirty = true }
         }
         // Une transition (dépli, fin d'alerte, fin de pulsation) se termine
         // toujours : quelques images de plus après le dernier changement.
-        if dirty { settleFrames = 8 } else if settleFrames > 0 { settleFrames -= 1; dirty = true }
+        if !pulsing {
+            if dirty { settleFrames = 8 } else if settleFrames > 0 { settleFrames -= 1; dirty = true }
+        } else {
+            settleFrames = 8
+        }
         if dirty && state != .open { needsDisplay = true }
     }
 

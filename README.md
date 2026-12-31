@@ -14,6 +14,7 @@ Compagnon de bureau natif pour macOS, de Monterey à Sequoia et au-delà, sur In
 
 | Version | Ce qui change |
 |---|---|
+| **26.59** | **Plus léger, plus rapide, Orkestral d'abord** : le ménage du courrier, des documents et du Mac passe par Orkestral quand il est installé et coché, sinon BUD le fait lui-même. Retirés : la pilule flottante, la maison 3D et le plan, les automatisations (règles), les anciens habillages de l'avatar (seul le 3D animé reste). Notch replié et chat bien moins coûteux. |
 | **26.25** | **Pilule flottante libre** : BUD détaché du notch, posé où l'on veut, déployable en conversation vers le haut ou le bas selon sa place, recherche unifiée. |
 | **26.24** | **Automatisations** dans le Flux : déclencheur → condition → action en nœuds reliés, modèles prêts à l'emploi, actions sensibles toujours soumises à l'ApprovalManager, historique des exécutions. |
 | **26.21 – 26.23** | Chat sans chevauchement et pilules d'action animées. **Personnalité** : BUD connaît son nom, apprend à vous connaître (local, effaçable), réagit aux mercis, varie ses réponses, suit le fil. **IA en renfort facultative** (Claude ou compatible OpenAI, dont Ollama en local), clé au trousseau, seulement pour les questions libres. |
@@ -210,7 +211,7 @@ Pendant la lecture de musique, BUDs met ses lunettes et danse en mesure. En thè
 
 **Le démarrage** : le mot BUD arrive lettre par lettre, avec un léger dépassement élastique, les billes tombent, un reflet traverse le mot, et un carillon de quatre notes — calculé, pas téléchargé — sonne s'il n'est pas coupé. Une seconde et demie, sans rien retenir : BUD finit de se construire derrière.
 
-Les habillages vectoriels d'origine — *À plat*, *Nacré*, *Métal* — restent disponibles dans Réglages → Habillage, et servent de secours si le paquet ne porte pas les rendus.
+Depuis 26.59, l'avatar 3D animé est le seul habillage ; le dessin à plat ne sert plus que de secours si le paquet ne porte pas les images 3D.
 
 ---
 
@@ -447,7 +448,7 @@ En 3D, ce qui bouge est réel : chaque volet descend jusqu'à sa position relue 
 
 ### Système
 
-**Réglages** — apparence (auto, clair, sombre), matière du panneau (opaque, verre dépoli, cristal), six couleurs d'accent dont le blanc, habillage du compagnon, écoute « Hey Bud », interrupteurs de comportement, et l'accès aux raccourcis clavier et aux pastilles de l'aperçu.
+**Réglages** — apparence (auto, clair, sombre), matière du panneau (opaque, verre dépoli, cristal), six couleurs d'accent dont le blanc, avatar (« Voir ses humeurs »), écoute « Hey Bud », interrupteurs de comportement, et l'accès aux raccourcis clavier et aux pastilles de l'aperçu.
 
 L'ancien onglet **Outils** n'existe plus : ses fonctions sont dans la pilule *Outils* du chat. Le verrouillage passe par `CGSession -suspend` quand le système l'offre ; sinon BUD met l'écran en veille et le dit, parce qu'une mise en veille n'est un verrouillage que si votre réglage de mot de passe le veut.
 
