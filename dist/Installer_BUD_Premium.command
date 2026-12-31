@@ -18175,6 +18175,7 @@ final class FloatingPillController: NSObject, NSWindowDelegate {
             case .music:    label = "Musique"
             case .home:     label = "Maison"
             case .storage:  label = "Stockage"
+            case .apps:     label = "App reliée"
             }
         } else if t.count > 2 {
             label = BudAI.shared.ready ? "Discuter · IA ✦" : "Discuter"
