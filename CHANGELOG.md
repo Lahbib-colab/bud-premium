@@ -2,6 +2,13 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.58 — BUD confie le ménage à Orkestral
+
+- **Applications reliées** (menu de la barre, ou « applications reliées » dans le chat) : cochez les applications à qui BUD peut confier des tâches.
+- **« Nettoie ma boîte mail »** : BUD ouvre Orkestral, qui lit et analyse. Chaque proposition arrive dans « Demandes des agents », à cocher une par une. Rien n'est fait sans votre clic, et le résultat revient dans le chat.
+- Aussi : « range mes documents », « nettoie mes photos », « fais le grand ménage ».
+- Demande **Orkestral pour Mac 2.4.0** ou plus récent (Réglages › Relier à BUD).
+
 ## 26.57 — Le plantage « signal 4 » pendant l'affichage
 
 Le rapport de plantage transmis (BUD 26.56, macOS 12.7.6, Mac mini Intel) montre :
