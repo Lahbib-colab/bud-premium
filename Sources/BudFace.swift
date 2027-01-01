@@ -29,18 +29,8 @@ enum BudMood {
     case working
 }
 
-/// Les habillages : à plat, nacré-or, métal, logo (BUDs), et animé (Lottie).
-enum BudStyle { case flat, premium, metal, logo, animated }
-
-// ═══════════════════════════════════════════════════════════
-//  L'habillage « Animé » : les animations Lottie de BUD
-//
-//  Sept états, un fichier chacun dans les ressources de l'app
-//  (Art/bud_<état>.json, copiés par build.sh). Ils sont lus par le
-//  lecteur natif (BudLottie.swift) et dessinés par BudSprite, à
-//  la place du dessin vectoriel : notch, panneau, pilule, barre
-//  des menus et Flux en profitent sans autre code.
-// ═══════════════════════════════════════════════════════════
+/// Les habillages : l'avatar 3D animé, et le dessin à plat en secours.
+enum BudStyle { case flat, animated }
 
 /// Les 30 expressions 3D de BUD (Art/budx-<nom>.png, détourées de la
 /// planche de référence, alignées sur ses deux boules). L'habillage
@@ -136,64 +126,6 @@ enum BudPose: String, CaseIterable {
     static let fidgets: [BudPose] = [.clinOeil, .rire, .cool, .enthousiaste, .taquin, .bisou]
 }
 
-enum BudAnimState: String, CaseIterable {
-    case idle, hello, thinking, happy, sleep, dizzy, angry
-
-    /// L'état qui traduit une humeur. Chaque humeur garde son sens : on
-    /// réfléchit en travaillant ou en écoutant, on est contrarié par une
-    /// alerte ou une déception, étourdi quand on n'a pas compris.
-    static func of(_ m: BudMood) -> BudAnimState {
-        switch m {
-        case .calm, .speaking: return .idle
-        case .happy, .proud, .wink: return .happy
-        case .thinking, .working, .listening: return .thinking
-        case .sleepy: return .sleep
-        case .dizzy, .confused: return .dizzy
-        case .angry, .alert, .sad: return .angry
-        }
-    }
-}
-
-enum BudLottieLibrary {
-    private static var cache: [BudAnimState: LottieAnimation] = [:]
-    private static var loaded = false
-    /// Ce qui n'a pas pu être chargé ou rendu, en clair.
-    private(set) static var problems: [String] = []
-
-    /// Le personnage seul, sans le vide de la toile de 600 × 600.
-    static let crop = CGRect(x: 55, y: 50, width: 490, height: 490)
-
-    private static func load() {
-        guard !loaded else { return }
-        loaded = true
-        for st in BudAnimState.allCases {
-            let file = "bud_\(st.rawValue)"
-            guard let url = Bundle.main.url(forResource: file, withExtension: "json") else {
-                problems.append("\(file).json absent des ressources de l'app")
-                continue
-            }
-            do {
-                let a = try LottieAnimation(url: url)
-                if !a.unsupported.isEmpty { problems.append("\(file) : non rendu — \(a.unsupported.sorted().joined(separator: ", "))") }
-                cache[st] = a
-            } catch {
-                problems.append((error as? LottieError)?.message ?? "\(file) : \(error.localizedDescription)")
-            }
-        }
-        if !problems.isEmpty { NSLog("BUD animations : %@", problems.joined(separator: " ; ")) }
-    }
-
-    /// Prêt si l'état de repos au moins est chargé ; sinon l'habillage
-    /// retombe sur le logo ou le dessin vectoriel, sans rien casser.
-    static var ready: Bool { load(); return cache[.idle] != nil }
-    static var loadedCount: Int { load(); return cache.count }
-
-    static func animation(_ st: BudAnimState) -> LottieAnimation? {
-        load()
-        return cache[st] ?? cache[.idle]
-    }
-}
-
 /// Palette du personnage, indépendante du thème de l'interface.
 enum BudSkin {
     // Style à plat
@@ -233,14 +165,6 @@ enum BudSkin {
     static let indigo     = NSColor(calibratedRed: 0.506, green: 0.549, blue: 0.972, alpha: 1)
 }
 
-/// Les yeux du BUD métal suivent la couleur d'accent, mais un accent
-/// sombre disparaîtrait sur l'écran noir : on retombe alors sur le cyan.
-func metalEyeColor(_ accent: NSColor) -> NSColor {
-    guard let c = accent.usingColorSpace(.deviceRGB) else { return BudSkin.cyan }
-    let lum = 0.299 * c.redComponent + 0.587 * c.greenComponent + 0.114 * c.blueComponent
-    return lum < 0.42 ? BudSkin.cyan : accent
-}
-
 /// Le corps : un squircle centré sur l'origine, coins très arrondis.
 /// `radiusRatio` vaut 0,30 pour le compagnon standard.
 func squirclePath(size: CGFloat, radiusRatio: CGFloat = 0.30) -> NSBezierPath {
@@ -276,7 +200,7 @@ func squirclePath(size: CGFloat, radiusRatio: CGFloat = 0.30) -> NSBezierPath {
 final class BudSprite {
 
     /// Habillage commun à toutes les instances, piloté par les réglages.
-    static var style: BudStyle = .flat
+    static var style: BudStyle = .animated
 
     /// L'ouverture de la bouche pendant que BUD parle, de 0 à 1. Contrairement
     /// à la musique, ici le signal est réel : la synthèse vocale annonce
@@ -301,9 +225,6 @@ final class BudSprite {
     /// Le visage affiché, celui d'avant, et l'instant du changement.
     /// Sur l'instance : le notch et le panneau changent d'expression
     /// chacun à son rythme, sans se voler leur transition.
-    private var shownFace: BudsFace = .happy
-    private var previousFace: BudsFace = .happy
-    private var faceSince: CGFloat = -10
 
     private var flashMood: BudMood = .calm
     private var flashUntil = Date.distantPast
@@ -506,102 +427,17 @@ final class BudSprite {
     /// réglage. Un aiguillage dupliqué est un aiguillage qu'on oublie
     /// quelque part ; il n'y en a plus qu'un.
     func render(in rect: NSRect, detail: Bool, glowColor: NSColor) {
-        if BudSprite.style == .animated && BudPose.available {
+        // Un seul habillage depuis 26.59 : l'avatar 3D animé. Le dessin
+        // vectoriel reste en secours si les poses manquent au paquet.
+        if BudPose.available {
             drawPoses(in: rect, detail: detail, glowColor: glowColor)
-        } else if BudSprite.style == .animated && BudLottieLibrary.ready {
-            // Secours : les animations vectorielles Lottie.
-            drawAnimated(in: rect, detail: detail, glowColor: glowColor)
-        } else if (BudSprite.style == .logo || BudSprite.style == .animated) && BudArt.hasCompanion {
-            drawLogo(in: rect)
         } else {
             draw(in: rect, detail: detail, glowColor: glowColor)
         }
     }
 
-    // ═══════════ Habillage animé (Lottie) ═══════════
-
     /// Le salut : au lancement, puis à chaque clic joyeux ou `wave()`.
     private var helloUntil = Date().addingTimeInterval(3.0)
-    private var animShown: BudAnimState = .hello
-    private var animStart: CGFloat = 0
-    private var animPrev: BudAnimState?
-    private var animPrevStart: CGFloat = 0
-    private var animSince: CGFloat = -10
-
-    /// L'état animé du moment : le salut d'abord, sinon l'humeur.
-    var animState: BudAnimState {
-        let m = effectiveMood
-        // Une humeur passagère explicite (colère, réflexion…) passe avant
-        // le salut ; le repos, non.
-        if Date() < helloUntil && (m == .calm || m == .happy || m == .wink) { return .hello }
-        return BudAnimState.of(m)
-    }
-
-    /// Dessine l'animation de l'état courant, avec un fondu de deux
-    /// dixièmes au changement, et les ressorts communs à tous les
-    /// habillages : rebond au clic, danse en musique, balancement,
-    /// et la bouche qui suit la voix par un léger étirement.
-    func drawAnimated(in rect: NSRect, detail: Bool, glowColor: NSColor) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let t = clock
-        let target = animState
-        if target != animShown {
-            animPrev = animShown
-            animPrevStart = animStart
-            animShown = target
-            animStart = t
-            animSince = t
-        }
-        let mix = min(1, (t - animSince) / 0.22)
-        if mix >= 1 { animPrev = nil }
-
-        let side = min(rect.width, rect.height)
-        let s = side * 0.80
-        let crop = BudLottieLibrary.crop
-        let k = side / max(crop.width, crop.height)
-        let flipped = NSGraphicsContext.current?.isFlipped ?? false
-        let up: CGFloat = flipped ? -1 : 1
-
-        // Halo d'ambiance, comme les autres habillages : un dégradé, jamais un disque.
-        if detail {
-            let a: CGFloat = effectiveMood == .alert ? 0.30 : 0.14
-            if let halo = NSGradient(colors: [glowColor.withAlphaComponent(a), glowColor.withAlphaComponent(a * 0.5),
-                                              glowColor.withAlphaComponent(0)],
-                                     atLocations: [0, 0.45, 1], colorSpace: .deviceRGB) {
-                let r = s * (0.58 + 0.025 * sin(glow))
-                halo.draw(fromCenter: NSPoint(x: rect.midX, y: rect.midY), radius: s * 0.30,
-                          toCenter: NSPoint(x: rect.midX, y: rect.midY), radius: r, options: [])
-            }
-        }
-
-        ctx.saveGState()
-        // Les ressorts du sprite : mêmes valeurs que le dessin vectoriel.
-        let speak = BudSprite.speechLevel * 0.035
-        ctx.translateBy(x: rect.midX + sway * (s / 160), y: rect.midY + jump * up)
-        ctx.rotate(by: tilt * up)
-        ctx.scaleBy(x: scaleX * (1 - speak * 0.4), y: scaleY * (1 + speak))
-        // Le repère de la composition : Y vers le bas, centré sur le personnage.
-        ctx.scaleBy(x: k, y: flipped ? k : -k)
-        ctx.translateBy(x: -crop.midX, y: -crop.midY)
-
-        func play(_ st: BudAnimState, from start: CGFloat, alpha: CGFloat) {
-            guard let anim = BudLottieLibrary.animation(st) else { return }
-            let f = anim.frame(at: TimeInterval(t - start), loop: true)
-            if alpha < 1 {
-                ctx.saveGState()
-                ctx.setAlpha(alpha)
-                ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-                anim.draw(in: ctx, frame: f)
-                ctx.endTransparencyLayer()
-                ctx.restoreGState()
-            } else {
-                anim.draw(in: ctx, frame: f)
-            }
-        }
-        if let prev = animPrev { play(prev, from: animPrevStart, alpha: 1 - mix) }
-        play(animShown, from: animStart, alpha: animPrev == nil ? 1 : mix)
-        ctx.restoreGState()
-    }
 
     // ═══════════ Habillage animé : les 30 expressions ═══════════
 
@@ -733,165 +569,11 @@ final class BudSprite {
         ctx.restoreGState()
     }
 
-    func drawLogo(in rect: NSRect) {
-        let t = clock
-        // Respiration au repos : un sixième du rebond de la danse, assez
-        // pour qu'on voie que BUD est vivant sans qu'il s'agite.
-        let breath = (sin(t * 2.3) + 1) / 2
-        var bounce = breath * 0.18
-        var tilt = sin(t * 0.9) * 1.2
-        var squash = breath * 0.018
-
-        if equalizer {
-            // `beat` est avancé par `step()`, comme pour l'égaliseur du
-            // dessin vectoriel : la danse ne dépend pas de la cadence de
-            // rafraîchissement de la vue.
-            let b = (sin(beat * 6.2) + 1) / 2
-            bounce = 0.25 + b * 0.75
-            tilt = sin(beat * 3.1) * 7
-            squash = 0.02 + b * 0.085
-        }
-        if effectiveMood == .alert {
-            // L'alerte secoue, sans monter : une alerte qui saute de joie
-            // dit le contraire de ce qu'elle doit dire.
-            tilt = sin(t * 18) * 5
-            bounce = 0.1
-        }
-        if effectiveMood == .sleepy {
-            bounce = breath * 0.06
-            tilt = -3 + sin(t * 0.6) * 1.0
-            squash = 0.03 + breath * 0.01
-        }
-
-        // Chaque humeur a son corps, et pas seulement son visage. Une
-        // expression posée sur une posture qui la contredit ne se lit
-        // pas : on croit au dessin le moins ambigu des deux.
-        switch effectiveMood {
-        case .angry:
-            // Tassé, bas sur ses appuis, et il tremble. La colère
-            // n'allonge pas, elle ramasse.
-            bounce = 0
-            tilt = sin(t * 23) * 2.6
-            squash = 0.075 + breath * 0.012
-        case .dizzy:
-            // La tête part d'un côté puis de l'autre, en retard sur
-            // elle-même : deux sinus de périodes différentes ne
-            // repassent pas par le même point, et c'est ce décalage qui
-            // fait le tangage.
-            bounce = 0.12 + (sin(t * 3.1) + 1) / 2 * 0.22
-            tilt = sin(t * 2.2) * 9 + sin(t * 3.7) * 4
-            squash = 0.02 + breath * 0.02
-        case .thinking:
-            // Penché d'un seul côté, immobile, très légèrement relevé.
-            // L'inclinaison est lente et asymétrique : on ne réfléchit
-            // pas en balançant la tête en cadence.
-            bounce = 0.05 + breath * 0.05
-            tilt = -6.5 + sin(t * 0.45) * 1.6
-            squash = breath * 0.01
-        case .listening:
-            // Dressé et droit. Les billes montent au rythme du visage,
-            // comme deux antennes qui captent : c'est le seul mouvement,
-            // et il suffit parce qu'il est régulier.
-            bounce = 0.30 + (sin(t * 5.2) + 1) / 2 * 0.30
-            tilt = 0
-            squash = 0
-        case .speaking:
-            // Un léger balancement, de l'amplitude d'une conversation.
-            // Le corps accompagne la bouche sans la concurrencer.
-            bounce = 0.10 + (sin(t * 7.4) + 1) / 2 * 0.14 + BudSprite.speechLevel * 0.16
-            tilt = sin(t * 2.6) * 2.2
-            squash = 0.01 + breath * 0.012
-        case .proud:
-            // Haut sur ses appuis, et un rebond lent. La fierté se tient
-            // droite ; elle ne saute pas, elle se redresse.
-            bounce = 0.55 + (sin(t * 2.4) + 1) / 2 * 0.45
-            tilt = sin(t * 1.1) * 1.4
-            squash = 0
-        case .sad:
-            // Tassé, penché, immobile. C'est la posture qui porte la
-            // tristesse — le visage seul, sur un corps qui respire
-            // normalement, se lirait comme une grimace passagère.
-            bounce = 0
-            tilt = -4.0 + sin(t * 0.5) * 0.8
-            squash = 0.09 + breath * 0.008
-        case .confused:
-            // La tête penche d'un côté puis de l'autre, lentement, sans
-            // jamais s'arrêter au milieu : c'est l'hésitation.
-            bounce = 0.08 + breath * 0.06
-            tilt = sin(t * 1.3) * 7.5
-            squash = breath * 0.012
-        case .working:
-            // Le corps se tient tranquille, concentré : tout le travail
-            // est dans les billes, plus bas.
-            bounce = 0.05
-            tilt = sin(t * 1.7) * 1.2
-            squash = 0.015
-        default:
-            break
-        }
-
-        // ── Le visage ──
-        let target = BudArt.face(for: effectiveMood, music: equalizer)
-        if target != shownFace {
-            previousFace = shownFace
-            shownFace = target
-            faceSince = t
-        }
-        let since = t - faceSince
-        // Fondu de seize centièmes. À deux dixièmes, on apercevait les deux
-        // expressions superposées — des arches et des points en même
-        // temps. Plus court, l'œil voit le visage changer sans le voir
-        // dédoublé, et le petit bond du corps achève de masquer le
-        // passage.
-        let mix = min(1, since / 0.16)
-
-        // Un petit bond à chaque changement : le corps s'étire, puis se
-        // tasse un instant avant de reprendre sa posture. C'est ce qui
-        // fait passer une expression pour un geste plutôt que pour un
-        // changement d'image.
-        var pop: CGFloat = 0
-        if since < 0.42 {
-            let q = since / 0.42
-            pop = -sin(q * .pi) * 0.07 * (1 - q) + sin(q * .pi * 2) * 0.03 * (1 - q)
-        }
-
-        // ── Les billes, chacune son rythme ──
-        //  Même rebond de fond, plus un battement propre déphasé de trois
-        //  dixièmes de période. Ensemble elles avaient l'air d'un seul
-        //  objet ; décalées, d'antennes.
-        let own = 0.12 * (1 - min(1, abs(squash) * 6))
-        var liftL = max(0, bounce + own * sin(t * 2.9))
-        var liftR = max(0, bounce + own * sin(t * 2.9 - 1.9))
-        if effectiveMood == .working {
-            // Elles jonglent : quand l'une est en haut, l'autre est en bas.
-            // Un rebond en valeur absolue, pas un sinus, pour qu'elles
-            // touchent le corps et repartent — c'est le toc d'un sablier.
-            liftL = abs(sin(t * 6.4)) * 0.95
-            liftR = abs(sin(t * 6.4 + .pi / 2)) * 0.95
-        }
-
-        let side = min(rect.width, rect.height)
-        // Les rendus sont plus hauts que larges : on les inscrit sur la
-        // hauteur, centrés, pour qu'ils ne se déforment jamais.
-        let h = side * 0.96
-        let w = h * BudArt.ratio
-        let box = NSRect(x: rect.midX - w / 2, y: rect.midY - h / 2,
-                         width: w, height: h)
-        var pose = BudArt.Pose()
-        pose.face = shownFace
-        pose.previous = previousFace
-        pose.mix = mix
-        pose.liftL = liftL
-        pose.liftR = liftR
-        pose.tilt = tilt
-        pose.squash = squash + pop
-        BudArt.drawBuds(in: box, pose: pose)
-    }
-
     func draw(in rect: NSRect, detail: Bool, glowColor: NSColor) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let m = effectiveMood
-        let premium = BudSprite.style == .premium
+        // Le dessin de secours : le compagnon à plat, sans habillage.
+        let premium = false
         let s = min(rect.width, rect.height) * 0.80
         let t = clock
 
@@ -954,326 +636,10 @@ final class BudSprite {
             NSGraphicsContext.current?.restoreGraphicsState()
         }
 
-        if BudSprite.style == .metal {
-            let eye = metalEyeColor(m == .alert ? BudSkin.rose : glowColor)
-            drawMetalBody(ctx, size: s, detail: detail, t: t)
-            drawMetalFace(ctx, size: s, mood: m, detail: detail, t: t, eye: eye)
-        } else {
-            drawBody(ctx, size: s, premium: premium, detail: detail)
-            drawFace(ctx, size: s, mood: m, premium: premium, detail: detail, t: t)
-        }
+        drawBody(ctx, size: s, premium: premium, detail: detail)
+        drawFace(ctx, size: s, mood: m, premium: premium, detail: detail, t: t)
 
         ctx.restoreGState()
-    }
-
-    // ═══════════ Habillage métal ═══════════
-    //
-    //  Une tête autonome : coque ardoise, cadre argenté, écran facial
-    //  sombre et yeux carrés lumineux. Le prototype raisonne en « radius » ;
-    //  on pose r = s/1,92 pour que la coque ait exactement la largeur du
-    //  squircle blanc, et les trois habillages gardent la même empreinte.
-
-    private func metalR(_ s: CGFloat) -> CGFloat { s / 1.92 }
-
-    private func drawMetalBody(_ ctx: CGContext, size s: CGFloat, detail: Bool, t: CGFloat) {
-        let r = metalR(s)
-        let shellW = r * 1.92, shellH = r * 1.72
-        // Canvas : le haut de la coque est à -0,46·h, elle est donc
-        // décalée vers le bas. En AppKit, le centre descend de 0,04·h.
-        let shellRect = NSRect(x: -shellW / 2, y: -shellH / 2 - shellH * 0.04,
-                               width: shellW, height: shellH)
-        let shellR = r * 0.52
-
-        let shell = NSBezierPath(roundedRect: shellRect, xRadius: shellR, yRadius: shellR)
-        if let g = NSGradient(colors: [BudSkin.shellSlateHi, BudSkin.shellSlate,
-                                       BudSkin.shellSlateLo],
-                              atLocations: [0, 0.5, 1], colorSpace: .deviceRGB) {
-            g.draw(in: shell, angle: -55)
-        } else {
-            BudSkin.shellSlate.setFill()
-            shell.fill()
-        }
-
-        // Cadre argenté
-        let bezelRect = NSRect(x: shellRect.minX + r * 0.13,
-                               y: shellRect.minY + r * 0.14,
-                               width: shellRect.width - r * 0.26,
-                               height: shellRect.height - r * 0.27)
-        let bezelR = shellR * 0.84
-        let bezel = NSBezierPath(roundedRect: bezelRect, xRadius: bezelR, yRadius: bezelR)
-        if let g = NSGradient(colors: [BudSkin.bezelHi, BudSkin.bezel, BudSkin.bezelLo],
-                              atLocations: [0, 0.5, 1], colorSpace: .deviceRGB) {
-            g.draw(in: bezel, angle: -55)
-        } else {
-            BudSkin.bezel.setFill()
-            bezel.fill()
-        }
-
-        // Écran facial
-        let th = r * 0.055
-        let screenRect = bezelRect.insetBy(dx: th, dy: th)
-        let screenR = max(3, bezelR - th)
-        let screen = NSBezierPath(roundedRect: screenRect, xRadius: screenR, yRadius: screenR)
-        ctx.saveGState()
-        screen.addClip()
-        if let g = NSGradient(colors: [BudSkin.screenHi, BudSkin.screen],
-                              atLocations: [0, 1], colorSpace: .deviceRGB) {
-            g.draw(fromCenter: NSPoint(x: 0, y: r * 0.05), radius: r * 0.08,
-                   toCenter: .zero, radius: r * 0.95, options: [])
-        } else {
-            BudSkin.screen.setFill()
-            screen.fill()
-        }
-
-        // Balayage lumineux lent, uniquement en grand format
-        if detail {
-            let phase = (t * 0.2).truncatingRemainder(dividingBy: 1)
-            let x = -shellW * 0.85 + (shellW * 1.70) * phase
-            if let sheen = NSGradient(colors: [NSColor.white.withAlphaComponent(0),
-                                               NSColor.white.withAlphaComponent(0.10),
-                                               NSColor.white.withAlphaComponent(0)],
-                                      atLocations: [0, 0.5, 1], colorSpace: .deviceRGB) {
-                sheen.draw(in: NSRect(x: x - shellW * 0.12, y: -shellH,
-                                      width: shellW * 0.24, height: shellH * 2), angle: 0)
-            }
-        }
-        ctx.restoreGState()
-
-        // Capteur discret en haut de l'écran
-        let sd = r * 0.072
-        BudSkin.sensor.setFill()
-        NSBezierPath(ovalIn: NSRect(x: -sd / 2, y: screenRect.maxY - r * 0.085 - sd / 2,
-                                    width: sd, height: sd)).fill()
-    }
-
-    private func drawMetalFace(_ ctx: CGContext, size s: CGFloat, mood m: BudMood,
-                               detail: Bool, t: CGFloat, eye: NSColor) {
-        let r = metalR(s)
-        let gx = lookX * r * 0.13
-        let gy = lookY * r * 0.10
-
-        ctx.saveGState()
-        ctx.translateBy(x: gx, y: gy)
-
-        let eyeX = r * 0.31
-        let eyeY = r * 0.01            // Canvas : -0,01 → AppKit +0,01
-        let eyeS = r * 0.32
-        let corner = r * 0.078
-        let open = max(0.08, 1 - blink * 0.92)
-
-        switch m {
-        case .calm, .sleepy, .thinking, .speaking, .confused, .sad, .working:
-            let h = m == .sleepy ? eyeS * 0.18 : eyeS * open
-            metalEye(NSPoint(x: -eyeX, y: eyeY), w: eyeS, h: h, r: corner, c: eye, detail: detail)
-            metalEye(NSPoint(x: eyeX * 1.04, y: eyeY + r * 0.01),
-                     w: eyeS * 1.12, h: eyeS * 1.08 * (m == .sleepy ? 0.17 : open),
-                     r: corner * 1.06, c: eye, detail: detail)
-
-        case .happy, .proud:
-            // Les yeux deviennent deux arcs relevés
-            for (x, w) in [(-eyeX, eyeS), (eyeX * 1.04, eyeS * 1.12)] {
-                let a = NSBezierPath()
-                a.appendArc(withCenter: NSPoint(x: x, y: eyeY - eyeS * 0.32),
-                            radius: w * 0.46, startAngle: 22, endAngle: 158)
-                a.lineWidth = max(2, eyeS * 0.24)
-                a.lineCapStyle = .round
-                eye.setStroke()
-                a.stroke()
-            }
-            metalMouth(arcAt: NSPoint(x: 0, y: -r * 0.34 + r * 0.02 + r * 0.04),
-                       radius: r * 0.18, from: 205, to: 335,
-                       width: max(2.5, r * 0.058), c: eye)
-
-        case .wink:
-            metalEye(NSPoint(x: -eyeX, y: eyeY), w: eyeS, h: eyeS * open,
-                     r: corner, c: eye, detail: detail)
-            let a = NSBezierPath()
-            a.appendArc(withCenter: NSPoint(x: eyeX * 1.04, y: eyeY - r * 0.02 - r * 0.04),
-                        radius: eyeS * 0.46, startAngle: 22, endAngle: 158)
-            a.lineWidth = max(3.2, r * 0.072)
-            a.lineCapStyle = .round
-            eye.setStroke()
-            a.stroke()
-            metalMouth(arcAt: NSPoint(x: r * 0.03, y: -r * 0.34 + r * 0.015 + r * 0.03),
-                       radius: r * 0.14, from: 207, to: 328,
-                       width: max(2.5, r * 0.052), c: eye)
-
-        case .alert, .angry, .listening:
-            // Yeux écrasés et inclinés, sourcils rouges
-            for side in [CGFloat(-1), CGFloat(1)] {
-                let w = side < 0 ? eyeS : eyeS * 1.12
-                let h = (side < 0 ? eyeS : eyeS * 1.08) * 0.74 * open
-                let cx = side < 0 ? -eyeX : eyeX * 1.04
-                let cy = side < 0 ? eyeY : eyeY + r * 0.01
-
-                // Le Canvas tourne dans le sens horaire, AppKit l'inverse :
-                // l'œil gauche (side = −1) doit donc pencher de −0,20.
-                ctx.saveGState()
-                ctx.translateBy(x: cx, y: cy)
-                ctx.rotate(by: side * 0.20)
-                metalEye(.zero, w: w, h: h, r: min(corner, h * 0.45), c: eye, detail: detail)
-                ctx.restoreGState()
-
-                ctx.saveGState()
-                ctx.translateBy(x: cx, y: cy + h * 0.62 + r * 0.03)
-                ctx.rotate(by: side * 0.34)
-                let b = NSBezierPath()
-                b.move(to: NSPoint(x: -w * 0.5, y: 0))
-                b.line(to: NSPoint(x: w * 0.5, y: 0))
-                b.lineWidth = max(2.5, r * 0.044)
-                b.lineCapStyle = .round
-                BudSkin.rose.setStroke()
-                b.stroke()
-                ctx.restoreGState()
-            }
-            metalMouth(arcAt: NSPoint(x: 0, y: -r * 0.34 - r * 0.03 - r * 0.06),
-                       radius: r * 0.15, from: 36, to: 144,
-                       width: max(2.5, r * 0.054), c: BudSkin.rose)
-            if detail { metalAngerMark(ctx, r: r, t: t) }
-
-        case .dizzy:
-            drawSpiralEye(at: NSPoint(x: -eyeX, y: eyeY + sin(t * 7.2) * r * 0.035),
-                          r: eyeS * 0.48, angle: spiral, premium: false, size: s, tint: eye)
-            drawSpiralEye(at: NSPoint(x: eyeX * 1.04, y: eyeY - cos(t * 6.8) * r * 0.035),
-                          r: eyeS * 0.48, angle: -spiral, premium: false, size: s, tint: eye)
-            // Bouche ondulée
-            let w = r * 0.26, hh = r * 0.055
-            let p = NSBezierPath()
-            let my = -r * 0.34 - r * 0.01
-            p.move(to: NSPoint(x: -w * 0.5, y: my))
-            p.curve(to: NSPoint(x: 0, y: my),
-                    controlPoint1: NSPoint(x: -w * 0.333, y: my + hh * 0.667),
-                    controlPoint2: NSPoint(x: -w * 0.167, y: my + hh * 0.667))
-            p.curve(to: NSPoint(x: w * 0.5, y: my),
-                    controlPoint1: NSPoint(x: w * 0.167, y: my - hh * 0.667),
-                    controlPoint2: NSPoint(x: w * 0.333, y: my - hh * 0.667))
-            p.lineWidth = max(2.2, r * 0.048)
-            p.lineCapStyle = .round
-            BudSkin.indigo.setStroke()
-            p.stroke()
-            if detail {
-                metalQuestionMark(ctx, r: r, t: t)
-                metalSweat(r: r)
-            }
-        }
-
-        ctx.restoreGState()
-    }
-
-    private func metalEye(_ c: NSPoint, w: CGFloat, h: CGFloat, r: CGFloat,
-                          c col: NSColor, detail: Bool) {
-        let hh = max(1.5, h)
-        let box = NSRect(x: c.x - w / 2, y: c.y - hh / 2, width: w, height: hh)
-        let rad = min(r, hh * 0.45)
-        let path = NSBezierPath(roundedRect: box, xRadius: rad, yRadius: rad)
-
-        // Lueur : deux passes élargies plutôt qu'une ombre, moins coûteux
-        if detail {
-            for (grow, alpha) in [(w * 0.26, CGFloat(0.12)), (w * 0.13, CGFloat(0.18))] {
-                let g = NSBezierPath(roundedRect: box.insetBy(dx: -grow, dy: -grow),
-                                     xRadius: rad + grow, yRadius: rad + grow)
-                col.withAlphaComponent(alpha).setFill()
-                g.fill()
-            }
-        }
-        col.setFill()
-        path.fill()
-
-        if detail && hh > w * 0.35 {
-            NSColor.white.withAlphaComponent(0.45).setFill()
-            NSBezierPath(roundedRect: NSRect(x: box.minX + w * 0.18,
-                                             y: box.maxY - hh * 0.32 - hh * 0.20,
-                                             width: w * 0.24, height: hh * 0.20),
-                         xRadius: rad * 0.4, yRadius: rad * 0.4).fill()
-        }
-    }
-
-    private func metalMouth(arcAt c: NSPoint, radius: CGFloat, from a0: CGFloat,
-                            to a1: CGFloat, width: CGFloat, c col: NSColor) {
-        let p = NSBezierPath()
-        p.appendArc(withCenter: c, radius: radius, startAngle: a0, endAngle: a1)
-        p.lineWidth = width
-        p.lineCapStyle = .round
-        col.setStroke()
-        p.stroke()
-    }
-
-    private func metalAngerMark(_ ctx: CGContext, r: CGFloat, t: CGFloat) {
-        let tx = sin(t * 38) * r * 0.018
-        let ty = cos(t * 44) * r * 0.018
-        let pop = 1.08 + sin(t * 12) * 0.06
-
-        ctx.saveGState()
-        ctx.translateBy(x: r * 0.56 + tx, y: r * 0.34 + ty)
-        ctx.scaleBy(x: pop, y: pop)
-
-        let rIn = r * 0.032, rOut = r * 0.095
-        BudSkin.rose.setStroke()
-        for i in 0..<4 {
-            ctx.saveGState()
-            ctx.rotate(by: CGFloat(i) * .pi / 2 + .pi / 4)
-            let p = NSBezierPath()
-            p.move(to: NSPoint(x: -rOut * 0.55, y: rIn))
-            p.curve(to: NSPoint(x: rOut * 0.55, y: rIn),
-                    controlPoint1: NSPoint(x: -rOut * 0.1833, y: rIn * 0.667),
-                    controlPoint2: NSPoint(x: rOut * 0.1833, y: rIn * 0.667))
-            p.lineWidth = max(2, r * 0.035)
-            p.lineCapStyle = .round
-            p.stroke()
-            ctx.restoreGState()
-        }
-        ctx.restoreGState()
-    }
-
-    private func metalQuestionMark(_ ctx: CGContext, r: CGFloat, t: CGFloat) {
-        let bob = sin(t * 5.2) * r * 0.035
-        ctx.saveGState()
-        ctx.translateBy(x: r * 0.54, y: r * 0.33 + bob)
-        ctx.rotate(by: -sin(t * 3.8) * 0.14)
-
-        let q = r * 0.068
-        BudSkin.indigo.setStroke()
-        BudSkin.indigo.setFill()
-        let p = NSBezierPath()
-        // Canvas : arc 0,95π → 0,28π en y descendant ; ici 0,05π → 0,72π
-        p.appendArc(withCenter: NSPoint(x: 0, y: q * 0.4), radius: q,
-                    startAngle: 189, endAngle: 50, clockwise: true)
-        p.curve(to: NSPoint(x: 0, y: -q * 0.72),
-                controlPoint1: NSPoint(x: q * 0.9, y: -q * 0.45),
-                controlPoint2: NSPoint(x: q * 0.6, y: -q * 0.60))
-        p.line(to: NSPoint(x: 0, y: -q * 1.12))
-        p.lineWidth = max(2.2, r * 0.038)
-        p.lineCapStyle = .round
-        p.stroke()
-
-        let d = max(1.8, r * 0.024)
-        NSBezierPath(ovalIn: NSRect(x: -d, y: -q * 1.56 - d, width: d * 2, height: d * 2)).fill()
-        ctx.restoreGState()
-    }
-
-    private func metalSweat(r: CGFloat) {
-        let xs: [CGFloat] = [0.26, 0.34, 0.21]
-        let ys: [CGFloat] = [0.25, 0.17, 0.17]
-        for i in 0..<3 {
-            let p0 = drops[i]
-            let fade: CGFloat = p0 < 0.2 ? p0 / 0.2 : (p0 > 0.78 ? (1 - p0) / 0.22 : 1)
-            let x = xs[i] * r * 1.25
-            let y = ys[i] * r * 0.75 - p0 * r * 0.16
-            let rr = r * 0.04 * dropSize[i]
-
-            let p = NSBezierPath()
-            p.move(to: NSPoint(x: x, y: y + rr * 1.4))
-            p.curve(to: NSPoint(x: x, y: y - rr),
-                    controlPoint1: NSPoint(x: x + rr, y: y + rr * 0.1),
-                    controlPoint2: NSPoint(x: x + rr * 0.9, y: y - rr))
-            p.curve(to: NSPoint(x: x, y: y + rr * 1.4),
-                    controlPoint1: NSPoint(x: x - rr * 0.9, y: y - rr),
-                    controlPoint2: NSPoint(x: x - rr, y: y + rr * 0.1))
-            p.close()
-            NSColor(calibratedRed: 0.220, green: 0.741, blue: 0.972,
-                    alpha: max(0, min(1, fade))).setFill()
-            p.fill()
-        }
     }
 
     // ── Le corps ──

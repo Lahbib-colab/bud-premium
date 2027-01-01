@@ -966,7 +966,12 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
     private func observeStore() {
         NotificationCenter.default.addObserver(forName: .budChatChanged, object: nil, queue: .main) { [weak self] _ in
             guard let s = self else { return }
-            if s.window != nil && !s.isHiddenOrHasHiddenAncestor { s.rebuild() } else { s.stale = true }
+            guard s.window != nil && !s.isHiddenOrHasHiddenAncestor else { s.stale = true; return }
+            // Une question et sa réponse arrivent dans le même tour : un seul
+            // redessin du fil pour les deux.
+            guard !s.rebuildPending else { return }
+            s.rebuildPending = true
+            DispatchQueue.main.async { s.rebuildPending = false; s.rebuild() }
         }
     }
 
@@ -1216,7 +1221,7 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         }
     }
 
-    /// Un message que BUD prend l'initiative de dire (automatisation) :
+    /// Un message que BUD prend l'initiative de dire (agent, Orkestral) :
     /// écrit dans le fil, et lu à voix haute si la voix n'est pas coupée.
     func announce(_ text: String) {
         append(ChatMsg(fromBud: true, text: text, date: Date()))
@@ -1668,67 +1673,15 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         // remercie, fier d'un compliment, triste d'un reproche…).
         let social = Conversation.shared.takeMood()
         VoiceLoop.shared.socialMood = social?.0
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        // Un tour de boucle suffit pour que la question s'affiche avant la
+        // réponse (26.59 : l'attente artificielle d'un quart de seconde a
+        // été retirée).
+        DispatchQueue.main.async { [weak self] in
             self?.budSays(answer, lost: lost)
             self?.onSpoke?(!lost)
             if let m = social { self?.onMood?(m.0, m.1) }
         }
         onStatus?("BUD réfléchit…")
-    }
-
-    // ═══════════ Fichiers déposés ═══════════
-    //
-    //  Des PDF ou des images lâchés sur le chat : BUD les prend, dit ce
-    //  qu'il a reçu, et propose ce qu'il sait vraiment en faire — fusionner
-    //  seulement s'il y a au moins deux PDF. Chaque bouton lance l'agent
-    //  Fichiers sur ces fichiers-là, sans repasser par un sélecteur.
-
-    private let dropGlow = DropGlowView()
-
-    private func droppedURLs(_ info: NSDraggingInfo) -> [URL] {
-        (info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
-                                             options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let ok = droppedURLs(sender).contains { FileToolkitAgent.usable($0) }
-        if ok && dropGlow.superview == nil {
-            dropGlow.frame = bounds
-            addSubview(dropGlow)
-        }
-        return ok ? .copy : []
-    }
-    override func draggingExited(_ sender: NSDraggingInfo?) { dropGlow.removeFromSuperview() }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        dropGlow.removeFromSuperview()
-        let all = droppedURLs(sender)
-        let fk = FileToolkitAgent.shared
-        guard fk.accept(files: all) else {
-            append(ChatMsg(fromBud: true, text: "Je ne sais traiter que des PDF et des images.", date: Date()))
-            return false
-        }
-        let kept = fk.files
-        let pdfs = kept.filter { FileToolkitAgent.pdfExt.contains($0.pathExtension.lowercased()) }.count
-        var ops: [FileOp] = [.ocr]
-        if pdfs >= 2 { ops.append(.merge) }
-        ops.append(.compress)
-        let names = kept.prefix(3).map { $0.lastPathComponent }.joined(separator: ", ")
-        var text = "\(kept.count) fichier\(kept.count > 1 ? "s" : "") reçu\(kept.count > 1 ? "s" : "") : \(names)\(kept.count > 3 ? "…" : "")."
-        if kept.count < all.count { text += " \(all.count - kept.count) ignoré\(all.count - kept.count > 1 ? "s" : "") (ni PDF ni image)." }
-        var m = ChatMsg(fromBud: true, text: text + " Que voulez-vous en faire ?", date: Date())
-        m.tool = ToolBubble(icon: "tray.and.arrow.down.fill", tint: fk.tint, phase: .ok)
-        m.actions = ops.map { op in
-            ChatAction(title: op.title, icon: op.icon, perform: { [weak self] in
-                self?.run(BudToolCatalog.agentTool(id: "dropped-\(op.rawValue)", agent: fk.id, title: op.title,
-                                                   subtitle: "", icon: op.icon, tint: fk.tint, phrases: [],
-                                                   category: .files,
-                                                   prepare: { fk.op = op; return !fk.files.isEmpty }))
-            })
-        }
-        append(m)
-        BudToolManager.shared.onExpression?(.reflection, 4)
-        return true
     }
 
     // ═══════════ Les outils ═══════════
@@ -1889,14 +1842,42 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
         ChatStore.shared.append(m)
     }
 
-    func rebuild() {
-        bubbles.forEach { $0.removeFromSuperview() }
-        bubbles.removeAll()
+    /// Les bulles déjà construites, par message : une bulle inchangée est
+    /// reprise telle quelle au lieu d'être mesurée et recréée. Avant 26.59,
+    /// chaque message reconstruisait les soixante bulles du fil.
+    private var bubbleCache: [UUID: (key: String, height: CGFloat, view: ChatBubble)] = [:]
+    private var rebuildPending = false
 
+    /// Ce qui change l'aspect d'une bulle : son contenu, sa largeur, le thème.
+    private func bubbleKey(_ m: ChatMsg, _ width: CGFloat) -> String {
+        let tool = m.tool.map { "\($0.icon)|\($0.phase)|\($0.tint)" } ?? "-"
+        return "\(Int(width))|\(TH.dark)|\(TH.accent)|\(m.text)|\(tool)|\(m.image.map { "\($0.size)" } ?? "-")|"
+            + "\(m.tapLabel ?? "-")|\(m.actions.map { $0.title }.joined(separator: ","))|\(m.mono)"
+    }
+
+    func rebuild() {
         let W = scroll.bounds.width - 6
         let maxW = W * 0.82
+        var keep = Set<UUID>()
         var heights: [CGFloat] = []
-        for m in messages { heights.append(ChatBubble.height(for: m, width: maxW)) }
+        var views: [ChatBubble?] = []
+        for m in messages {
+            let key = bubbleKey(m, maxW)
+            if let c = bubbleCache[m.id], c.key == key {
+                heights.append(c.height)
+                views.append(c.view)
+            } else {
+                heights.append(ChatBubble.height(for: m, width: maxW))
+                views.append(nil)
+            }
+            keep.insert(m.id)
+        }
+        // Les bulles sorties du fil (au-delà de soixante, ou effacées).
+        for (id, c) in bubbleCache where !keep.contains(id) {
+            c.view.removeFromSuperview()
+            bubbleCache[id] = nil
+        }
+        bubbles.removeAll()
         let gap: CGFloat = 10
         // Une marge sous la dernière bulle, à la hauteur du fondu : la bulle
         // la plus récente n'est jamais rognée par l'effacement du bas.
@@ -1910,8 +1891,18 @@ final class ChatPanelView: NSView, NSTextFieldDelegate {
             let h = heights[i]
             y -= h + gap
             let x = m.fromBud ? 0 : (W - maxW)
-            let b = ChatBubble(frame: NSRect(x: x, y: y, width: maxW, height: h), msg: m)
-            listHost.addSubview(b)
+            let f = NSRect(x: x, y: y, width: maxW, height: h)
+            let b: ChatBubble
+            if let v = views[i] {
+                b = v
+                if b.frame != f { b.frame = f }
+            } else {
+                // Contenu changé : l'ancienne bulle de ce message s'en va.
+                bubbleCache[m.id]?.view.removeFromSuperview()
+                b = ChatBubble(frame: f, msg: m)
+                listHost.addSubview(b)
+                bubbleCache[m.id] = (bubbleKey(m, maxW), h, b)
+            }
             bubbles.append(b)
         }
         listHost.scroll(NSPoint(x: 0, y: 0))

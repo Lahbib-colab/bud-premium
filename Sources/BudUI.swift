@@ -1189,13 +1189,37 @@ final class NotchChrome: NSView {
         if playerShown && musicPlaying && state == .glance { needsDisplay = true }
 
         let r = budRect()
-        var dirty = sprite.step(follow: follow, in: self, anchor: NSPoint(x: r.midX + ear, y: r.midY))
-        if !runningTints.isEmpty && state == .collapsed { dirty = true }
+        // Le dessin animé du compagnon ne compte que s'il est peint ici :
+        // quand l'avatar 3D (Core Animation) est posé dans le notch, c'est
+        // lui qui s'anime, sans redessiner l'île.
+        let spriteMoved = sprite.step(follow: follow, in: self, anchor: NSPoint(x: r.midX + ear, y: r.midY))
+        var dirty = avatarView == nil && spriteMoved
         if dropActive || state != .collapsed { dirty = true }
-        if state == .collapsed && frames % 2 == 0 { dirty = true }
         if musicPlaying { dirty = true }
+        // Replié et au repos, l'île ne change qu'avec l'heure : un redessin
+        // par minute au lieu de quinze par seconde (26.59). Les pulsations
+        // (agents au travail, alerte, pastille) gardent 15 images par
+        // seconde, le temps qu'elles durent.
+        let pulsing = state == .collapsed && (!runningTints.isEmpty || alertCount > 0 || badge != nil)
+        if pulsing {
+            if frames % 2 == 0 { dirty = true }
+        } else if state == .collapsed {
+            let clock = clockString()
+            if clock != shownClock { shownClock = clock; dirty = true }
+        }
+        // Une transition (dépli, fin d'alerte, fin de pulsation) se termine
+        // toujours : quelques images de plus après le dernier changement.
+        if !pulsing {
+            if dirty { settleFrames = 8 } else if settleFrames > 0 { settleFrames -= 1; dirty = true }
+        } else {
+            settleFrames = 8
+        }
         if dirty && state != .open { needsDisplay = true }
     }
+
+    /// L'heure affichée au dernier redessin du notch replié.
+    private var shownClock = ""
+    private var settleFrames = 8
 
     func wave() { sprite.wave() }
     func poke() { sprite.poke() }

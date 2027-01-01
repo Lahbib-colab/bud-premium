@@ -21,7 +21,6 @@ struct BudState: Codable {
     var moodIndex: Int = 0
     var notchEnabled: Bool = true
     /// 26.25 : BUD en pilule flottante libre au lieu du notch.
-    var pillMode: Bool = false
     var soundEnabled: Bool = true
     var autoCoucou: Bool = true
     var breakReminder: Bool = false
@@ -121,7 +120,6 @@ struct BudState: Codable {
         posY = try c.decodeIfPresent(Double.self, forKey: .posY)
         moodIndex = try c.decodeIfPresent(Int.self, forKey: .moodIndex) ?? z.moodIndex
         notchEnabled = try c.decodeIfPresent(Bool.self, forKey: .notchEnabled) ?? z.notchEnabled
-        pillMode = try c.decodeIfPresent(Bool.self, forKey: .pillMode) ?? z.pillMode
         soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? z.soundEnabled
         autoCoucou = try c.decodeIfPresent(Bool.self, forKey: .autoCoucou) ?? z.autoCoucou
         breakReminder = try c.decodeIfPresent(Bool.self, forKey: .breakReminder) ?? z.breakReminder
@@ -732,7 +730,7 @@ func formatBytes(_ b: Int64) -> String {
 }
 
 /// Version de l'application, affichée dans la barre latérale.
-let budVersion = "26.58"
+let budVersion = "26.59"
 let budSignature = "by Lahbib.AI"
 
 @discardableResult

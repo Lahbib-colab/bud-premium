@@ -136,13 +136,13 @@ jobs:
           pkill dns-sd || true
           exit "$ST"
 
-      # Le lecteur Lottie de BUD sur les vraies animations : chargement,
-      # fonctions toutes rendues, mouvement, coût ; planche d'images réelle.
-      - name: Test des animations (30 expressions et Lottie)
+      # Les 30 expressions 3D, seul habillage de BUD : présentes,
+      # détourées, alignées.
+      - name: Test des 30 expressions 3D
         if: matrix.os == 'macos-latest'
         run: |
-          xcrun swiftc -O Sources/BudLottie.swift Tests/lottie/main.swift -o "$RUNNER_TEMP/lottietest"
-          "$RUNNER_TEMP/lottietest" Art "$RUNNER_TEMP/lottie-sheet.png"
+          xcrun swiftc -O Tests/poses/main.swift -o "$RUNNER_TEMP/posetest"
+          "$RUNNER_TEMP/posetest" Art
 
       - name: Test du mouvement de BUD (ressorts, sauts, clignements)
         if: matrix.os == 'macos-latest'
@@ -179,14 +179,6 @@ jobs:
         run: |
           xcrun swiftc -O Sources/BudMacHealthModel.swift Tests/machealth/main.swift -o "$RUNNER_TEMP/healthtest"
           "$RUNNER_TEMP/healthtest"
-
-      - name: Planche des animations
-        if: matrix.os == 'macos-latest' && always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: lottie-sheet
-          path: ${{ runner.temp }}/lottie-sheet.png
-          if-no-files-found: ignore
 
       # L'installeur d'un seul fichier est versionné dans dist/. On vérifie
       # qu'il correspond aux sources du commit, sinon un utilisateur

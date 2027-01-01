@@ -225,7 +225,7 @@ fi
 FRAMEWORKS=(-framework Cocoa -framework IOKit -framework Carbon
             -framework Security -framework Network -framework CoreImage
             -framework Speech -framework AVFoundation
-            -framework CoreAudio -framework AudioToolbox -framework SceneKit -framework WebKit -framework Contacts)
+            -framework CoreAudio -framework AudioToolbox -framework WebKit -framework Contacts)
 
 # Matter : compilé si le SDK le fournit (macOS 14 ou plus récent), et lié
 # faiblement, pour que BUD démarre aussi sur Monterey, où il n'existe pas.
@@ -308,9 +308,9 @@ fi
 if [ -d "$ART_DIR" ]; then
   cp -f "$ART_DIR"/*.png "$ART_DIR"/*.wav "$APP_DIR/Contents/Resources/" 2>/dev/null \
     && echo "Illustrations et son copiés." || echo "Rien à copier depuis Art." 
-  # Les animations Lottie du compagnon (habillage « Animé »).
+  # Les repères des yeux de l'avatar 3D et la vidéo du démarrage.
   N_ANIM=0
-  for J in "$ART_DIR"/bud_*.json "$ART_DIR"/budx-*.json "$ART_DIR"/bud-splash.mp4 "$ART_DIR"/bud-splash-poster.jpg; do
+  for J in "$ART_DIR"/budx-*.json "$ART_DIR"/bud-splash.mp4 "$ART_DIR"/bud-splash-poster.jpg; do
     [ -f "$J" ] || continue
     cp -f "$J" "$APP_DIR/Contents/Resources/"
     N_ANIM=$((N_ANIM + 1))

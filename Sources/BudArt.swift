@@ -2,156 +2,17 @@ import Cocoa
 import AVFoundation
 
 // ═══════════════════════════════════════════════════════════
-//  BUDs — le compagnon rendu
+//  Les illustrations de BUD
 //
-//  Sept expressions, rendues une à une : neutre, content,
-//  réfléchi, déçu, en colère, étourdi, cool. Chacune est une
-//  image complète, visage compris — on ne repeint plus rien en
-//  code, on choisit le bon rendu et on l'anime.
-//
-//  Les sept partagent exactement le même cadrage, au pixel
-//  près. C'est ce qui rend les transitions possibles : en
-//  posant le nouveau visage par-dessus l'ancien, en fondu, la
-//  silhouette ne bouge pas, seul le visage change.
-//
-//  Trois calques par dessin : la bille gauche, la bille
-//  droite, le corps. Les billes sont séparées l'une de
-//  l'autre pour rebondir chacune avec son déphasage — deux
-//  antennes qui bougent ensemble ont l'air d'un seul objet,
-//  décalées elles ont l'air vivantes.
+//  Depuis 26.59, le compagnon n'a plus qu'un habillage : l'avatar
+//  3D animé (BudAvatarView, poses budx-*). Les anciens rendus
+//  « BUDs » à sept visages ont été retirés ; ce fichier garde le
+//  chargement des images et l'écran de démarrage.
 // ═══════════════════════════════════════════════════════════
 
-/// Les sept rendus, par leur nom de fichier.
-enum BudsFace: String, CaseIterable {
-    case neutral, happy, thinking, sad, angry, dizzy, cool
-}
-
 enum BudArt {
-
     /// Le suffixe d'encre des pièces du mot, pour le démarrage.
     static var ink: String { TH.dark ? "light" : "dark" }
-
-    static func body(_ f: BudsFace) -> NSImage? { letter("buds-\(f.rawValue)") }
-    static var dotL: NSImage? { letter("buds-dotL") }
-    static var dotR: NSImage? { letter("buds-dotR") }
-
-    /// Vrai quand le paquet porte les neuf calques. Sinon l'habillage
-    /// retombe sur le dessin vectoriel, jamais sur une case vide.
-    static var hasCompanion: Bool {
-        dotL != nil && dotR != nil && BudsFace.allCases.allSatisfy { body($0) != nil }
-    }
-
-    /// Rapport largeur / hauteur de la toile commune (282 × 320).
-    static let ratio: CGFloat = 282.0 / 320.0
-
-    // ─────────────────────────────────────────────────────────
-    //  Quelle tête pour quelle humeur
-    //
-    //  Treize humeurs, sept rendus. Le visage dit l'émotion, la
-    //  posture dit le reste : « écoute » et « alerte » partagent
-    //  le visage neutre, mais l'une se dresse et l'autre tremble.
-    //
-    //  Au repos, BUDs sourit. Le rendu neutre, avec sa bouche
-    //  plate, est un visage d'attention — le montrer en
-    //  permanence donnerait un compagnon qui boude.
-    // ─────────────────────────────────────────────────────────
-
-    static func face(for mood: BudMood, music: Bool) -> BudsFace {
-        switch mood {
-        case .calm, .happy, .wink, .speaking:
-            // La musique met les lunettes. C'est le seul cas où le décor
-            // décide du visage : une humeur passagère — une colère, un
-            // échec — reste prioritaire pendant qu'elle dure.
-            return music ? .cool : .happy
-        case .proud:               return .cool
-        case .listening, .alert, .working: return .neutral
-        case .thinking, .confused: return .thinking
-        case .sad, .sleepy:        return .sad
-        case .angry:               return .angry
-        case .dizzy:               return .dizzy
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────
-    //  Le dessin
-    // ─────────────────────────────────────────────────────────
-
-    struct Pose {
-        var face: BudsFace = .happy
-        /// Le visage d'avant, et l'avancement du fondu vers le nouveau.
-        var previous: BudsFace = .happy
-        var mix: CGFloat = 1
-        /// Rebond des billes, 0 à 1, et leur décalage l'une par rapport à
-        /// l'autre.
-        var liftL: CGFloat = 0
-        var liftR: CGFloat = 0
-        /// Inclinaison de la tête, en degrés, autour du haut du corps.
-        var tilt: CGFloat = 0
-        /// Tassement du corps, 0 à 0,16. Négatif : il s'étire.
-        var squash: CGFloat = 0
-    }
-
-    static func drawBuds(in rect: NSRect, pose p: Pose) {
-        guard let dl = dotL, let dr = dotR,
-              let now = body(p.face) else { return }
-
-        // L'ombre, en thème clair seulement. Les rendus sont blancs : sur
-        // un fond clair, sans elle, le corps se confond avec le panneau et
-        // on ne voit plus que le visage. En thème sombre elle salirait le
-        // contour au lieu de le détacher.
-        let shadow: NSShadow? = TH.dark ? nil : {
-            let s = NSShadow()
-            s.shadowColor = NSColor.black.withAlphaComponent(0.26)
-            s.shadowBlurRadius = max(2, rect.height * 0.05)
-            s.shadowOffset = NSSize(width: 0, height: -max(1, rect.height * 0.018))
-            return s
-        }()
-
-        NSGraphicsContext.current?.saveGraphicsState()
-        shadow?.set()
-
-        // Le corps se tasse par le bas : pieds au sol. Négatif, il
-        // s'étire vers le haut — c'est le petit bond d'un changement
-        // d'expression.
-        let s = max(-0.08, min(0.16, p.squash))
-        let bodyRect = NSRect(x: rect.minX - rect.width * s * 0.5,
-                              y: rect.minY,
-                              width: rect.width * (1 + s),
-                              height: rect.height * (1 - s))
-
-        // Le fondu. L'ancien visage est posé plein, le nouveau par-dessus
-        // avec une opacité croissante. Fondre les deux à demi creuserait
-        // la silhouette au milieu de la transition ; comme elles sont
-        // identiques, poser l'une sur l'autre la garde pleine.
-        if p.mix < 1, p.previous != p.face, let before = body(p.previous) {
-            before.draw(in: bodyRect, from: .zero, operation: .sourceOver, fraction: 1)
-            now.draw(in: bodyRect, from: .zero, operation: .sourceOver,
-                     fraction: Double(max(0, min(1, p.mix))))
-        } else {
-            now.draw(in: bodyRect, from: .zero, operation: .sourceOver, fraction: 1)
-        }
-
-        // Les billes : chacune monte de son côté, puis toutes deux
-        // suivent l'inclinaison de la tête autour du haut du corps.
-        let pivot = CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.62)
-        for (img, lift) in [(dl, p.liftL), (dr, p.liftR)] {
-            let up = lift * rect.height * 0.055
-            let dest = NSRect(x: rect.minX, y: rect.minY + up,
-                              width: rect.width, height: rect.height)
-            NSGraphicsContext.current?.saveGraphicsState()
-            if abs(p.tilt) > 0.01 {
-                let t = NSAffineTransform()
-                t.translateX(by: pivot.x, yBy: pivot.y)
-                t.rotate(byDegrees: p.tilt)
-                t.translateX(by: -pivot.x, yBy: -pivot.y)
-                t.concat()
-            }
-            img.draw(in: dest, from: .zero, operation: .sourceOver, fraction: 1)
-            NSGraphicsContext.current?.restoreGraphicsState()
-        }
-
-        NSGraphicsContext.current?.restoreGraphicsState()
-    }
 }
 // ═══════════════════════════════════════════════════════════
 //  L'écran de démarrage

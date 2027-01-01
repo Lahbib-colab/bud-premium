@@ -2,6 +2,30 @@
 
 Les numéros suivent `budVersion` dans `Sources/BudCore.swift`.
 
+## 26.59 — Plus léger, plus rapide, Orkestral d'abord
+
+**Orkestral d'abord, BUD en secours**
+- Le ménage du courrier, le rangement des documents et le nettoyage sont confiés à Orkestral quand il est **installé et coché** dans « Applications reliées ». Sinon BUD les fait lui-même, sans message d'erreur. Avant, un Orkestral coché puis désinstallé donnait « Je ne trouve pas Orkestral » au lieu de faire la tâche.
+- La liste des applications reliées signale celles qui ne sont pas installées.
+- Les manifestes ne sont plus relus sur le disque à chaque message du chat, seulement quand le dossier `links` change.
+
+**Retiré (superflu)**
+- **La pilule flottante** : un second mode d'affichage qui doublait le notch. Le bouton du menu de la barre ouvre désormais le chat.
+- **La maison 3D et le plan** (même moteur) : la grille et l'onglet Homekits restent. SceneKit n'est plus chargé au démarrage.
+- **Les automatisations (règles)** : un troisième système d'automatisation, à côté du Flux et du Workspace. Le Flux n'a plus que le graphe des agents.
+- **Les anciens habillages de l'avatar** (à plat, nacré, métal, BUDs, Lottie) : seul l'avatar 3D animé reste. Le dessin simple sert de secours si les images 3D manquent. Réglages › Avatar a un bouton « Voir ses humeurs ».
+- En tout, environ 6 000 lignes et 16 fichiers d'animation en moins.
+
+**Doublons corrigés**
+- Une seule fonction de nom libre (« fichier 2.pdf ») pour le rangement, le nettoyage et les fichiers. Il y en avait deux, identiques.
+- Retiré : deux gestionnaires de glisser-déposer (chat et Flux) jamais appelés, puisque seule la zone de dépôt de BUD reçoit les fichiers, et une fonction de parcours des dépôts devenue inutile.
+- Le générateur aléatoire de Matter ne laisse plus passer un échec du système (même règle que celui de HomeKit).
+
+**Plus rapide**
+- **Le notch replié ne se redessine plus 15 fois par seconde en permanence.** Au repos, il change avec l'heure, une fois par minute. Les pulsations (agents au travail, alerte, pastille) gardent leur animation le temps qu'elles durent. C'était la principale charge de fond sur un Mac Intel.
+- **Le chat ne reconstruit plus tout le fil à chaque message.** Les bulles inchangées sont gardées, et une question et sa réponse ne demandent qu'un seul redessin. L'attente artificielle d'un quart de seconde avant chaque réponse est retirée.
+- Démarrage plus léger : SceneKit et les animations Lottie ne sont plus chargés.
+
 ## 26.58 — BUD confie le ménage à Orkestral
 
 - **Applications reliées** (menu de la barre, ou « applications reliées » dans le chat) : cochez les applications à qui BUD peut confier des tâches.

@@ -29,10 +29,8 @@ struct MenuBarContext {
     var focusLine: () -> String? = { nil }
     var unread: () -> Int = { -1 }
     var pending: () -> Int = { 0 }
-    var pillMode: () -> Bool = { false }
     var openDashboard: (_ tab: String?) -> Void = { _ in }
     var openChat: (_ prompt: String?) -> Void = { _ in }
-    var togglePill: () -> Void = {}
 }
 
 final class MenuBarController: NSObject, NSPopoverDelegate {
@@ -363,7 +361,6 @@ final class ProfilePanelController: NSViewController {
         let u = ctx.unread()
         if u > 0 { chips.append(("envelope.fill", "\(u) non lu\(u > 1 ? "s" : "")", warnColor)) }
         if BudAI.shared.settings.enabled { chips.append(("sparkles", "IA en renfort", TH.accent)) }
-        chips.append((ctx.pillMode() ? "capsule.fill" : "macwindow", ctx.pillMode() ? "Pilule" : "Notch", TH.dim(0.6)))
 
         var x = pad
         for (icon, text, c) in chips {
@@ -427,16 +424,6 @@ final class ProfilePanelController: NSViewController {
         } else {
             row(v, icon: "checklist", text: "Aucune tâche en attente", &y, tint: NodeStatus.success.color)
         }
-        let rules = AutomationEngine.shared.rules.filter { $0.enabled }
-        if !rules.isEmpty {
-            let next = rules.compactMap { r in AutomationEngine.shared.nextFire(r).map { (r.name, $0) } }.min { $0.1 < $1.1 }
-            if let n = next {
-                let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR")
-                f.dateFormat = Calendar.current.isDateInToday(n.1) ? "HH:mm" : "EEE HH:mm"
-                row(v, icon: "bolt.horizontal.fill", text: "\(n.0) à \(f.string(from: n.1))", &y,
-                    tint: NodeStatus.needsApproval.color)
-            }
-        }
     }
 
     private func quick(_ v: NSView, _ y: inout CGFloat) {
@@ -469,11 +456,10 @@ final class ProfilePanelController: NSViewController {
                                title: "Tableau de bord", icon: "square.grid.2x2.fill", prominent: true)
         dash.onClick = { [weak self] _ in self?.go { self?.ctx.openDashboard(nil) } }
         v.addSubview(dash)
-        let pill = GlassButton(frame: NSRect(x: pad + half + 8, y: y, width: half, height: 34),
-                               title: ctx.pillMode() ? "Revenir au notch" : "Pilule flottante",
-                               icon: ctx.pillMode() ? "macwindow" : "capsule")
-        pill.onClick = { [weak self] _ in self?.go { self?.ctx.togglePill() } }
-        v.addSubview(pill)
+        let chat = GlassButton(frame: NSRect(x: pad + half + 8, y: y, width: half, height: 34),
+                               title: "Parler à BUD", icon: "bubble.left.and.bubble.right.fill")
+        chat.onClick = { [weak self] _ in self?.go { self?.ctx.openChat(nil) } }
+        v.addSubview(chat)
         y += 42
         let more = mkLabel("« Que sais-tu de moi ? » pour tout voir · « Oublie tout ce que tu sais de moi » pour effacer",
                            NSRect(x: pad, y: y, width: W - pad * 2, height: 28), 10, .medium, alpha: 0.42, .center)
